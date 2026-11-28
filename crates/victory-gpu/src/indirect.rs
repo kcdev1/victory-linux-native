@@ -32,7 +32,11 @@
 //! of any list that ask for more than the title draws or dispatches
 //! ([`clamp_strict`]). The budget buffer's next words count records cut
 //! or left empty, by why (`victory_shader::emit::ours::CLAMP_NOTES`), for
-//! the frame line.
+//! the frame line; words after the tally count dispatch and mesh dispatch
+//! records with a zero group count beside one that is not
+//! (`victory_shader::emit::ours::CLAMP_ZERO_NOTES`), which with
+//! [`launch_guard`] (the default) are written wholly empty: no launch
+//! with a zero dimension and another not zero reaches the driver.
 //!
 //! shortcut: the bounds (2^24 vertices, 2^26 vertex instances, 65,535
 //! groups per dimension and 2^20 per dispatch, one-dimensional mesh
@@ -61,11 +65,13 @@ cbuffer Record : register(b0) {
     // strict, the wants for records ahead hold for any record, and a
     // dispatch or mesh dispatch past 2^22 groups a dimension is left empty,
     // not cut. Bit 4: the tally (what the records charge, by kind, from
-    // word 16). Bits 8 to 12: the list's budget's power of two (0: 27).
-    // Named has_count before bit 2, flags before bit 3, rules before bit
-    // 4 and asks before bits 8 to 12: the name tells the sources' DXBC
-    // apart.
-    uint wants;
+    // word 16). Bit 6: the launch guard, a dispatch or mesh dispatch with
+    // a zero count beside one that is not is written wholly empty (counted
+    // from word 27 either way). Bits 8 to 12: the list's budget's power of
+    // two (0: 27). Named has_count before bit 2, flags before bit 3, rules
+    // before bit 4, asks before bits 8 to 12 and wants before bit 6: the
+    // name tells the sources' DXBC apart.
+    uint terms;
     uint count_offset;
 };
 // Byte offsets and the stride are multiples of 4: indexed in words.
@@ -79,12 +85,13 @@ RWStructuredBuffer<uint> budget : register(u1);
 static const uint GROUPS = 1u << 20;
 [numthreads(64, 1, 1)]
 void main(uint3 id : SV_DispatchThreadID) {
-    uint power = (wants >> 8) & 31u;
+    uint power = (terms >> 8) & 31u;
     uint BUDGET = 1u << (power == 0u ? 27u : power);
     uint eff_count = records;
-    bool ahead = (wants & 2u) != 0;
-    bool strict = (wants & 8u) != 0;
-    if ((wants & 1u) != 0) {
+    bool ahead = (terms & 2u) != 0;
+    bool strict = (terms & 8u) != 0;
+    bool whole = (terms & 64u) != 0;
+    if ((terms & 1u) != 0) {
         eff_count = min(eff_count, count_buf[count_offset / 4]);
     }
     if (id.x >= eff_count) return;
@@ -104,7 +111,7 @@ void main(uint3 id : SV_DispatchThreadID) {
         if ((ahead || strict) && (asked.x > (1u << 24) || asked.y > (1u << 24))) {
             asked = uint2(0, 0);
             note = 3;
-        } else if (((ahead && (wants & 4u) != 0 && id.x != 0) || strict) && asked.y > most) {
+        } else if (((ahead && (terms & 4u) != 0 && id.x != 0) || strict) && asked.y > most) {
             // A slot of a pool the title keeps other words in, read as a
             // draw: cut, it would still charge about 2^26.
             asked = uint2(0, 0);
@@ -130,6 +137,16 @@ void main(uint3 id : SV_DispatchThreadID) {
         if (strict && max(asked.x, max(asked.y, asked.z)) > (1u << 22)) {
             g = uint3(0, 0, 0);
         }
+        // A zero count beside one that is not runs nothing: counted, and
+        // with the launch guard written wholly empty.
+        if (g.x == 0u && (g.y | g.z) != 0u) {
+            note = 27;
+        } else if (g.x != 0u && (g.y == 0u || g.z == 0u)) {
+            note = 28;
+        }
+        if (whole && note >= 27u) {
+            g = uint3(0, 0, 0);
+        }
         cost = g.x * g.y * g.z * 64u;
         groups = g;
     } else {
@@ -150,6 +167,14 @@ void main(uint3 id : SV_DispatchThreadID) {
         InterlockedMax(budget[1], g.x, was);
         InterlockedAdd(budget[2], min(g.x, 1u << 24), was);
         g = uint3(min(g.x, 65535u), min(g.y, 1u), min(g.z, 1u));
+        if (g.x == 0u && (g.y | g.z) != 0u) {
+            note = 29;
+        } else if (g.x != 0u && (g.y == 0u || g.z == 0u)) {
+            note = 30;
+        }
+        if (whole && note >= 29u) {
+            g = uint3(0, 0, 0);
+        }
         cost = g.x * g.y * g.z * 128u;
         groups = g;
     }
@@ -175,7 +200,7 @@ void main(uint3 id : SV_DispatchThreadID) {
             InterlockedAdd(budget[10], 1u, was);
         }
     }
-    if (cost > 0 && !over && (wants & 16u) != 0) {
+    if (cost > 0 && !over && (terms & 16u) != 0) {
         // The tally: by kind (draws, dispatches, mesh dispatches) the
         // records that charged, the largest charge, the work (at most the
         // budget in all); the largest count and instances a charging draw
@@ -304,17 +329,19 @@ fn pipeline(device: &ID3D12Device, root: &ID3D12RootSignature, code: &[u8]) -> w
 /// Names of [`SOURCE`]'s resources and constants that its DXBC's reflection
 /// chunk holds and the earlier sources' do not.
 #[cfg(not(windows))]
-const SOURCE_NAMES: [&[u8]; 4] = [b"src_args\0", b"count_buf\0", b"dst_args\0", b"wants\0"];
+const SOURCE_NAMES: [&[u8]; 4] = [b"src_args\0", b"count_buf\0", b"dst_args\0", b"terms\0"];
 
 /// Whether DXBC `code` is of this [`SOURCE`]: [`SOURCE_NAMES`] are in its
 /// reflection chunk. The clamp's first source clamped its records in place
 /// through other bindings (`args`, `budget`): its DXBC would read and write
-/// the wrong buffers. The next (`has_count` for the constant now `wants`)
+/// the wrong buffers. The next (`has_count` for the constant now `terms`)
 /// ignores bit 2 and never writes the notes' words: a stale clamp would
 /// turn the pool rule off and log no cut records. The one after (`flags`)
 /// ignores bit 3: strict would do nothing. The next (`rules`) ignores
 /// bit 4: the tally would read nothing charged. The next (`asks`) ignores
-/// bits 8 to 12: the budget would stay 2^27. A launcher that compiles
+/// bits 8 to 12: the budget would stay 2^27. The next (`wants`) ignores
+/// bit 6 and never counts the records with a zero dimension: the launch
+/// guard would do nothing in the lists it clamps. A launcher that compiles
 /// another tree's source still hands either in. A change to what SOURCE
 /// does renames one of these, so the stale DXBC is refused and the emitted
 /// clamp taken.
@@ -721,7 +748,7 @@ pub(crate) fn record_ahead(
             D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,
         ));
     }
-    let flags = pool_bit(charge_old()) | strict_bit() | tally_bit() | power_bits();
+    let flags = pool_bit(charge_old()) | strict_bit() | tally_bit() | whole_bit() | power_bits();
     // Folded (the fold clamp is made only with `clamp_fold`): the runs the
     // per-run loop below would clamp, in its order.
     let folded = c.fold.as_ref().and_then(|(fold_root, fold_pso)| {
@@ -761,7 +788,9 @@ pub(crate) fn record_ahead(
                 l.SetComputeRootShaderResourceView(1, run.src.GetGPUVirtualAddress().wrapping_add(group.base));
                 l.SetComputeRootShaderResourceView(2, table_gpu + group.entries.start as u64 * 16);
                 l.SetComputeRootUnorderedAccessView(3, buffer.GetGPUVirtualAddress());
-                l.Dispatch(records.div_ceil(64), 1, 1);
+                if crate::launches::ours_sent([records.div_ceil(64), 1, 1], "folded argument clamp") {
+                    l.Dispatch(records.div_ceil(64), 1, 1);
+                }
                 fold_sized(u64::from(records));
             }
         } else {
@@ -778,7 +807,9 @@ pub(crate) fn record_ahead(
                 l.SetComputeRootShaderResourceView(1, src_gpu);
                 l.SetComputeRootShaderResourceView(2, src_gpu);
                 l.SetComputeRootUnorderedAccessView(3, dst_gpu);
-                l.Dispatch(run.records.div_ceil(64), 1, 1);
+                if crate::launches::ours_sent([run.records.div_ceil(64), 1, 1], "prelude argument clamp") {
+                    l.Dispatch(run.records.div_ceil(64), 1, 1);
+                }
             }
         }
         l.ResourceBarrier(&second);
@@ -1142,6 +1173,37 @@ fn tally_bit() -> u32 {
     if clamp_tally() { victory_shader::emit::ours::CLAMP_TALLY } else { 0 }
 }
 
+/// Whether no launch with a zero group count, and no pipeline whose thread
+/// group the API does not allow, reaches the driver (`VICTORY_LAUNCH_GUARD`,
+/// on unless 0): the clamp writes a dispatch or mesh dispatch record with a
+/// zero count beside one that is not wholly empty
+/// (`victory_shader::emit::ours::CLAMP_WHOLE`); the title's direct
+/// dispatches and mesh dispatches and ours with a zero count are not sent
+/// (`crate::draw::unfit_sent`, `crate::launches::ours_sent`). Each of
+/// those runs nothing on the APIs' terms, so off changes only what the
+/// driver is handed. A host compute or mesh pipeline whose thread group has
+/// a zero dimension or more threads than D3D12 allows is not made
+/// (`crate::pipeline::host::shape_unfit`): D3D12 refuses such a program,
+/// vkd3d-proton does not look; off makes it, and its launches run as the
+/// driver takes them. Direct launches past the group limits are counted
+/// and sent as before either way. The counts are kept either way (the frame
+/// line's 'launches with a zero or out-of-range group count').
+pub(crate) fn launch_guard() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("VICTORY_LAUNCH_GUARD").as_deref() != Ok("0");
+        if !on {
+            tracing::info!("launches with a zero or out-of-range group count reach the driver (VICTORY_LAUNCH_GUARD=0)");
+        }
+        on
+    })
+}
+
+/// The clamp's flag bit for [`launch_guard`].
+fn whole_bit() -> u32 {
+    if launch_guard() { victory_shader::emit::ours::CLAMP_WHOLE } else { 0 }
+}
+
 /// [`record_clamp_as`] in a host list of ours: the scratch buffer an
 /// execution left in `INDIRECT_ARGUMENT` ([`done`]) is moved on from there.
 #[allow(clippy::too_many_arguments)]
@@ -1172,6 +1234,9 @@ fn record_on(
         narrow: narrow(),
     };
     let recorded = record_clamp_as(c, &list.list, dst, budget, src, count, spec, ahead, around);
+    if recorded && spec.2 > 0 {
+        crate::launches::note(list, crate::launches::Kind::Ours("argument clamp"), 0, [spec.2.div_ceil(64), 1, 1]);
+    }
     if !recorded && let Some(b) = left {
         list.leave_indirect(&b);
     }
@@ -1393,8 +1458,13 @@ fn record_clamp_as(
         }
         None => (src_gpu, 0u32, 0u32),
     };
-    let flags =
-        has_count | (u32::from(ahead) << 1) | pool_bit(charge_old()) | strict_bit() | tally_bit() | power_bits();
+    let flags = has_count
+        | (u32::from(ahead) << 1)
+        | pool_bit(charge_old())
+        | strict_bit()
+        | tally_bit()
+        | whole_bit()
+        | power_bits();
     let constants = [kind, stride, records, args_offset, flags, count_offset];
     // SAFETY: an open list; our root signature and pipeline; live source,
     // count, scratch destination, and budget buffers. `src` and `count` stay
@@ -1583,8 +1653,11 @@ mod tests {
         let before_power = b"DXBC....RDEF....src_args\0count_buf\0dst_args\0budget\0Record\0\
             kind\0uint\0stride\0records\0args_offset\0asks\0count_offset\0";
         assert!(!of_this_source(before_power));
-        let new = b"DXBC....RDEF....src_args\0count_buf\0dst_args\0budget\0Record\0\
+        let before_guard = b"DXBC....RDEF....src_args\0count_buf\0dst_args\0budget\0Record\0\
             kind\0uint\0stride\0records\0args_offset\0wants\0count_offset\0";
+        assert!(!of_this_source(before_guard));
+        let new = b"DXBC....RDEF....src_args\0count_buf\0dst_args\0budget\0Record\0\
+            kind\0uint\0stride\0records\0args_offset\0terms\0count_offset\0";
         assert!(of_this_source(new));
         // Each name is one SOURCE declares.
         for name in SOURCE_NAMES {
@@ -1700,6 +1773,7 @@ mod tests {
                 if strict && asked.iter().any(|&a| a > 1 << 22) {
                     g = [0; 3];
                 }
+                let (g, note) = zero_dimension(g, note, flags, 27);
                 (g, g[0] * g[1] * g[2] * 64, note)
             }
             _ => {
@@ -1711,14 +1785,31 @@ mod tests {
                     note = 9;
                 }
                 let g = [g[0].min(65535), g[1].min(1), g[2].min(1)];
+                let (g, note) = zero_dimension(g, note, flags, 29);
                 (g, g[0] * g[1] * g[2] * 128, note)
             }
         }
     }
 
+    /// [`record`]'s rule for bounded group counts `g` with a zero beside a
+    /// count that is not: noted in word `at` (0 in x) or `at + 1` (0 in y
+    /// or z) in place of `note`, and with the launch guard's bit written
+    /// (0, 0, 0).
+    fn zero_dimension(g: [u32; 3], note: usize, flags: u32, at: usize) -> ([u32; 3], usize) {
+        let note = if g[0] == 0 && (g[1] | g[2]) != 0 {
+            at
+        } else if g[0] != 0 && (g[1] == 0 || g[2] == 0) {
+            at + 1
+        } else {
+            note
+        };
+        let whole = flags & victory_shader::emit::ours::CLAMP_WHOLE != 0;
+        (if whole && note >= at { [0; 3] } else { g }, note)
+    }
+
     /// One pass of the clamp over `records` (lanes in order) against the
     /// list's budget `words`: the words written for each record.
-    fn pass(words: &mut [u32; CLAMP_WORDS], kind: u32, records: &[[u32; 3]], flags: u32) -> Vec<[u32; 3]> {
+    fn pass(words: &mut [u32; CLAMP_ALL_WORDS], kind: u32, records: &[[u32; 3]], flags: u32) -> Vec<[u32; 3]> {
         let power = (flags >> 8) & 31;
         let budget: u32 = 1 << if power == 0 { 27 } else { power };
         let mut out = Vec::new();
@@ -1746,7 +1837,7 @@ mod tests {
         out
     }
 
-    use victory_shader::emit::ours::{CLAMP_NOTES, CLAMP_POOL, CLAMP_STRICT, CLAMP_WORDS};
+    use victory_shader::emit::ours::{CLAMP_NOTES, CLAMP_POOL, CLAMP_STRICT, CLAMP_WHOLE, CLAMP_WORDS};
 
     /// The budget's power in the flags: none is 2^27; 2^28 lets twice the
     /// work through, and the records after it run.
@@ -1761,7 +1852,7 @@ mod tests {
         let mut list = vec![[4091, 4091, 0]; 9];
         list.push([600, 1, 0]);
         for (flags, ran, spent) in [(0, 8, 2), (28 << 8, 10, 0), (31 << 8, 10, 0)] {
-            let mut words = [0; CLAMP_WORDS];
+            let mut words = [0; CLAMP_ALL_WORDS];
             let out = pass(&mut words, 1, &list, flags);
             assert_eq!(out.iter().filter(|r| r[0] != 0).count(), ran, "flags {flags}");
             assert_eq!(words[CLAMP_WORDS - 1], spent, "flags {flags}");
@@ -1819,7 +1910,7 @@ mod tests {
         // records after them run.
         let list = [[0xd39f, 0x3b0168, 0], [0xd39f, 0x3b0168, 0], [0xd39f, 0x3b0168, 0], [600, 1, 0]];
         for (flags, last, spent) in [(0, [0, 0, 0], 2), (CLAMP_STRICT, [600, 1, 0], 0)] {
-            let mut words = [0; CLAMP_WORDS];
+            let mut words = [0; CLAMP_ALL_WORDS];
             let out = pass(&mut words, 1, &list, flags);
             assert_eq!((out[3], words[CLAMP_WORDS - 1]), (last, spent), "flags {flags}");
         }
@@ -1842,7 +1933,7 @@ mod tests {
         // alone, and the next window.
         let window = [[3000, 4, 7], slot, slot, slot, [600, 1, 9]];
         for (flags, emptied) in [(old, 5), (new, 0)] {
-            let mut words = [0; CLAMP_WORDS];
+            let mut words = [0; CLAMP_ALL_WORDS];
             let drawn = pass(&mut words, 1, &window, flags);
             let alone = pass(&mut words, 1, &[[36, 1, 0]], 0);
             let next = pass(&mut words, 1, &[[3000, 4, 0], [600, 1, 0]], flags);
@@ -1902,6 +1993,37 @@ mod tests {
         assert_eq!(record(10, [40, 1, 1], 2 | CLAMP_POOL, 3), ([40, 1, 1], 40 * 128, 0));
     }
 
+    /// A dispatch or mesh dispatch record whose bounded counts hold a zero
+    /// beside a count that is not runs nothing: counted by kind and
+    /// dimension from `CLAMP_ZERO_AT` in place of a cut, and with the
+    /// launch guard's bit written (0, 0, 0), as the emitted clamp does
+    /// (`victory_shader::emit::ours`' test of it); all zero or none, as
+    /// before.
+    #[test]
+    fn a_zero_dimension_beside_another_is_written_wholly_empty() {
+        use victory_shader::emit::ours::{CLAMP_ALL_WORDS, CLAMP_ZERO_AT};
+        for whole in [0, CLAMP_WHOLE] {
+            let w = |asked: [u32; 3]| if whole != 0 { [0; 3] } else { asked };
+            assert_eq!(record(2, [5, 0, 3], whole, 0), (w([5, 0, 3]), 0, CLAMP_ZERO_AT + 1));
+            assert_eq!(record(2, [0, 4, 1], whole, 0), (w([0, 4, 1]), 0, CLAMP_ZERO_AT));
+            assert_eq!(record(2, [70000, 0, 1], whole, 0), (w([65535, 0, 1]), 0, CLAMP_ZERO_AT + 1));
+            assert_eq!(record(2, [0, 0, 0], whole, 0), ([0; 3], 0, 0));
+            assert_eq!(record(2, [7, 2, 1], whole, 0), ([7, 2, 1], 7 * 2 * 64, 0));
+            assert_eq!(record(10, [40, 0, 1], whole, 0), (w([40, 0, 1]), 0, CLAMP_ZERO_AT + 3));
+            assert_eq!(record(10, [0, 1, 1], whole, 0), (w([0, 1, 1]), 0, CLAMP_ZERO_AT + 2));
+            assert_eq!(record(10, [0, 5, 0], whole, 0), (w([0, 1, 0]), 0, CLAMP_ZERO_AT + 2));
+            assert_eq!(record(10, [40, 2, 1], whole, 0), ([40, 1, 1], 40 * 128, 9));
+            // Ahead and unfilled: empty as before, noted as before.
+            assert_eq!(record(10, [u32::MAX, 0, 1], whole | 2, 0), ([0; 3], 0, 8));
+        }
+        // In a list: they cost nothing, the records after them run.
+        let mut words = [0; CLAMP_ALL_WORDS];
+        let out = pass(&mut words, 2, &[[5, 0, 3], [0, 4, 1], [2, 2, 2]], CLAMP_WHOLE);
+        assert_eq!(out, [[0; 3], [0; 3], [2, 2, 2]]);
+        assert_eq!(words[CLAMP_ZERO_AT..], [1, 1, 0, 0]);
+        assert_eq!(words[0], 8 * 64);
+    }
+
     /// [`SOURCE`] has the rules [`record`] models, each with the word the
     /// notes name, and the bit the host sets.
     #[test]
@@ -1912,19 +2034,28 @@ mod tests {
         for note in 3..CLAMP_WORDS - 1 {
             assert!(SOURCE.contains(&format!("note = {note};")), "note {note}");
         }
-        assert!(SOURCE.contains("(wants & 4u) != 0 && id.x != 0) || strict) && asked.y > most"));
-        assert!(SOURCE.contains(&format!("bool strict = (wants & {CLAMP_STRICT}u) != 0;")));
-        assert!(SOURCE.contains("uint power = (wants >> 8) & 31u;"));
+        assert!(SOURCE.contains("(terms & 4u) != 0 && id.x != 0) || strict) && asked.y > most"));
+        assert!(SOURCE.contains(&format!("bool strict = (terms & {CLAMP_STRICT}u) != 0;")));
+        assert!(SOURCE.contains(&format!("bool whole = (terms & {CLAMP_WHOLE}u) != 0;")));
+        assert!(SOURCE.contains("uint power = (terms >> 8) & 31u;"));
         assert!(SOURCE.contains("uint BUDGET = 1u << (power == 0u ? 27u : power);"));
         // The tally's words, as the emitted clamp has them.
         use victory_shader::emit::ours::{CLAMP_ALL_WORDS, CLAMP_TALLY, CLAMP_TALLY_AT};
-        assert!(SOURCE.contains(&format!("if (cost > 0 && !over && (wants & {CLAMP_TALLY}u) != 0) {{")));
+        assert!(SOURCE.contains(&format!("if (cost > 0 && !over && (terms & {CLAMP_TALLY}u) != 0) {{")));
         for (word, n) in [("16 + slot", 0), ("19 + slot", 3), ("22 + slot", 6), ("25", 9), ("26", 10)] {
             assert!(SOURCE.contains(&format!("budget[{word}]")), "{word}");
             let first: usize = word.split(' ').next().unwrap().parse().unwrap();
             assert_eq!(first, CLAMP_TALLY_AT + n);
         }
-        assert!(CLAMP_ALL_WORDS * 4 <= 256 && CLAMP_ALL_WORDS == 27);
+        assert!(CLAMP_ALL_WORDS * 4 <= 256 && CLAMP_ALL_WORDS == 31);
+        // The words of the records with a zero dimension, as the emitted
+        // clamp has them: dispatches from 27, mesh dispatches from 29.
+        use victory_shader::emit::ours::CLAMP_ZERO_AT;
+        assert_eq!(CLAMP_ZERO_AT, 27);
+        for note in CLAMP_ZERO_AT..CLAMP_ALL_WORDS {
+            assert!(SOURCE.contains(&format!("note = {note};")), "note {note}");
+        }
+        assert!(SOURCE.contains("if (whole && note >= 27u) {") && SOURCE.contains("if (whole && note >= 29u) {"));
         assert!(SOURCE.contains("if ((ahead && g.x > 65535u) || (strict && g.x > (1u << 22))) {"));
         assert!(SOURCE.contains("if (strict && max(asked.x, max(asked.y, asked.z)) > (1u << 22)) {"));
         assert!(SOURCE.contains("uint most = (1u << 26) / max(min(asked.x, 1u << 24), 1u);"));
@@ -1944,7 +2075,7 @@ mod tests {
         assert_eq!((CLAMP_FOLD, CLAMP_FOLD_DWORDS, CLAMP_FOLD_LANE_SHIFT), (32, 4, 8));
         let others = 1 | 2 | CLAMP_POOL | CLAMP_STRICT | CLAMP_TALLY | (31 << 8);
         assert_eq!(CLAMP_FOLD & others, 0);
-        assert!(!SOURCE.contains("32u") && !SOURCE.contains("lane") && SOURCE.contains("uint wants;"));
+        assert!(!SOURCE.contains("32u") && !SOURCE.contains("lane") && SOURCE.contains("uint terms;"));
         // A record's fourth word: its words below the shift, its place above.
         let runs = [RunShape { copy: 1, offset: 0, kind: 0, step: 20, records: 300, at: 0 }];
         let table = fold_table(&runs, &fold_groups(&runs));

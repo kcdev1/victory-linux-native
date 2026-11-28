@@ -915,7 +915,10 @@ fn run_pass(
         l.SetPipelineState(pso);
         l.SetComputeRoot32BitConstants(0, constants.len() as u32, constants.as_ptr().cast(), 0);
         let group = victory_shader::emit::ours::AMBIENT_GROUP;
-        l.Dispatch(width.div_ceil(group), d.Height.div_ceil(group), 1);
+        let groups = [width.div_ceil(group), d.Height.div_ceil(group), 1];
+        if crate::launches::ours_sent(groups, "ambient pass") {
+            l.Dispatch(groups[0], groups[1], groups[2]);
+        }
     }
     // Ours, before whatever reads or writes the image next.
     uav_barrier(l);
@@ -1330,7 +1333,10 @@ fn run_gi(list: &HostList, light: This, level: f32, history: &std::sync::Arc<cra
         l.SetPipelineState(apply);
         l.SetComputeRoot32BitConstants(0, apply_constants.len() as u32, apply_constants.as_ptr().cast(), 0);
         let group = victory_shader::emit::ours::GI_GROUP;
-        l.Dispatch(width.div_ceil(group), height.div_ceil(group), 1);
+        let groups = [width.div_ceil(group), height.div_ceil(group), 1];
+        if crate::launches::ours_sent(groups, "GI apply") {
+            l.Dispatch(groups[0], groups[1], groups[2]);
+        }
     }
     // Ours, before whatever reads or writes the image next.
     uav_barrier(l);

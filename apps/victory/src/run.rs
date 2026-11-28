@@ -87,9 +87,11 @@ pub fn run(
             &dir.display().to_string(),
         );
     }
-    if let Ok(text) = std::env::var("VICTORY_TITLE_RESOLUTION") {
-        set_title_resolution(&image, &storage, &text);
+    let title_resolution = std::env::var("VICTORY_TITLE_RESOLUTION").ok();
+    if let Some(text) = &title_resolution {
+        set_title_resolution(&image, &storage, text);
     }
+    set_output_size(&image, &hash, title_resolution.is_some());
     pin_render_scale(&image, &hash);
     victory_hle::runtime::set_title(victory_hle::runtime::Title { storage, ..title });
     let console = match console {
@@ -328,6 +330,112 @@ fn set_title_resolution(image: &victory_loader::LoadedImage, storage: &Path, tex
             path.display()
         ),
     }
+}
+
+/// `VICTORY_OUTPUT=<width>x<height>` (one of the title's modes): the
+/// title's output size, written into its live settings where it applies
+/// them ([`victory_game::output`]), so the screen size, the back buffers,
+/// our swap chain and the render size all follow (the world at the render
+/// scale of it). Unset, nothing is written. Only the Series X 1.0.2.1
+/// executable is patched, and only when every site holds the build's
+/// bytes; a line for each site says what was done there. Refused next to
+/// `VICTORY_TITLE_RESOLUTION`, another route to the output size, which
+/// also takes out the pool check's `int3`.
+#[cfg(any(windows, target_os = "linux"))]
+fn set_output_size(image: &victory_loader::LoadedImage, hash: &str, title_resolution: bool) {
+    use victory_game::{output, scale};
+    let Some(text) = std::env::var("VICTORY_OUTPUT")
+        .ok()
+        .filter(|t| !t.trim().is_empty())
+    else {
+        return;
+    };
+    let size = match output::parse(&text) {
+        Ok(size) => size,
+        Err(why) => {
+            eprintln!("VICTORY_OUTPUT ignored: {why}");
+            return;
+        }
+    };
+    if title_resolution {
+        eprintln!(
+            "VICTORY_OUTPUT ignored: VICTORY_TITLE_RESOLUTION is set too; both set the output \
+             size, take one"
+        );
+        return;
+    }
+    if !scale::is_1_0_2_1(hash) {
+        eprintln!(
+            "VICTORY_OUTPUT ignored: the executable ({}) is not the Series X 1.0.2.1 build ({})",
+            &hash[..hash.len().min(16)],
+            scale::BUILD_1_0_2_1
+        );
+        return;
+    }
+    struct Title<'a>(&'a victory_loader::LoadedImage);
+    impl output::Image for Title<'_> {
+        fn read(&self, rva: usize, len: usize) -> Option<Vec<u8>> {
+            let end = rva.checked_add(len)?;
+            // SAFETY: inside the mapped image (its code section in this build).
+            (end <= self.0.info().size_of_image as usize).then(|| unsafe {
+                std::slice::from_raw_parts((self.0.base() + rva) as *const u8, len).to_vec()
+            })
+        }
+        fn write(&mut self, rva: usize, bytes: &[u8]) -> Result<(), String> {
+            self.0.write_bytes(rva, bytes).map_err(|e| format!("{e:#}"))
+        }
+    }
+    let patches = output::patches(size);
+    let outcomes = output::apply(&patches, &mut Title(image));
+    let done = outcomes.iter().all(|o| *o == output::Outcome::Patched);
+    // The pool check comes first and is harmless alone: the size is the
+    // title's own whenever the applier (the last site) is not written.
+    if done {
+        println!("output size    {}x{} (VICTORY_OUTPUT)", size.0, size.1);
+    } else {
+        eprintln!(
+            "output size    {}x{} NOT set (VICTORY_OUTPUT): the title keeps its own",
+            size.0, size.1
+        );
+    }
+    for (p, outcome) in patches.iter().zip(&outcomes) {
+        let line = match outcome {
+            output::Outcome::Patched => format!("  patched      {:#x}: {}", p.rva, p.what),
+            output::Outcome::Differs(at) => format!(
+                "  left alone   {:#x}: {}: byte {at} is {:#04x}, the build's {:#04x}",
+                p.rva,
+                p.what,
+                image_byte(image, p.rva + at),
+                p.expect[*at]
+            ),
+            output::Outcome::Outside => {
+                format!("  left alone   {:#x}: {}: outside the image", p.rva, p.what)
+            }
+            output::Outcome::OtherSiteDiffers => format!(
+                "  left alone   {:#x}: {}: another site of the set differs",
+                p.rva, p.what
+            ),
+            output::Outcome::Failed(why) => {
+                format!("  failed       {:#x}: {}: {why}", p.rva, p.what)
+            }
+            output::Outcome::NotTried => format!(
+                "  not tried    {:#x}: {}: a write before it failed",
+                p.rva, p.what
+            ),
+        };
+        if done {
+            println!("{line}");
+        } else {
+            eprintln!("{line}");
+        }
+    }
+}
+
+/// The image's byte at `rva` (inside it), for the log.
+#[cfg(any(windows, target_os = "linux"))]
+fn image_byte(image: &victory_loader::LoadedImage, rva: usize) -> u8 {
+    // SAFETY: the caller read this byte through the same image a moment ago.
+    unsafe { *((image.base() + rva) as *const u8) }
 }
 
 /// The title patches of [`victory_game::scale`], each asked for in the

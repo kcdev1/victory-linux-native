@@ -650,6 +650,63 @@ pub(crate) struct HostPipeline {
 }
 
 /// Logs a pipeline that gets no host pipeline, once per reason.
+/// Host pipelines not made because a program's thread group is one the API
+/// does not allow ([`shape_unfit`]), in all.
+static SHAPES_REFUSED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// [`SHAPES_REFUSED`] (in all, not taken).
+pub(crate) fn shapes_refused() -> u64 {
+    SHAPES_REFUSED.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Compute and mesh host pipelines made although their thread group could
+/// not be read from the container ([`psv_threads`] none), so
+/// [`shape_unfit`] never saw it, in all. Xid 13's
+/// `SKEDCHECK16_CTA_THREAD_DIMENSION_ZERO` is about the thread group (run
+/// xr, launch guard on); this counter says whether such a pipeline was
+/// made at all (it must be 0).
+static SHAPES_UNREAD: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// [`SHAPES_UNREAD`] (in all, not taken).
+pub(crate) fn shapes_unread() -> u64 {
+    SHAPES_UNREAD.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// The thread group (`numthreads`) a DXIL container's runtime info says,
+/// from PSV0 runtime info version 2 on (the size at least 48 bytes), as our
+/// translations write it beside the same numbers in the DXIL metadata;
+/// none when it has no such part.
+pub(crate) fn psv_threads(container: &[u8]) -> Option<[u32; 3]> {
+    let c = victory_shader::Container::parse(container).ok()?;
+    let d = c.part(victory_shader::FourCC::PSV0)?.data;
+    let word = |at: usize| d.get(at..at + 4).map(|w| u32::from_le_bytes([w[0], w[1], w[2], w[3]]));
+    if word(0)? < 48 {
+        return None;
+    }
+    Some([word(4 + 36)?, word(4 + 40)?, word(4 + 44)?])
+}
+
+/// Why a compute (or, with `mesh`, a mesh) program's thread group of
+/// `threads` is one D3D12 does not allow, none if it is allowed: a zero
+/// dimension, or for compute past 1,024 in x or y, 64 in z or 1,024 in all
+/// (`D3D12_CS_THREAD_GROUP_MAX_*`), for mesh past 128 in all
+/// (`D3D12_MS_THREAD_GROUP_MAX_THREAD_COUNT`). The card checks the same
+/// when it schedules a launch (Xid 13 `SKEDCHECK16_CTA_THREAD_DIMENSION_ZERO`,
+/// `SKEDCHECK11_TOTAL_THREADS`); vkd3d-proton does not.
+pub(crate) fn shape_unfit(threads: [u32; 3], mesh: bool) -> Option<&'static str> {
+    // Saturating: three u32 can pass u64 (and a debug build would panic).
+    let all = threads.iter().fold(1u64, |all, &n| all.saturating_mul(u64::from(n)));
+    if threads.contains(&0) {
+        Some("a thread group with a zero dimension")
+    } else if mesh && all > 128 {
+        Some("a mesh thread group past 128 threads")
+    } else if !mesh && (threads[0] > 1024 || threads[1] > 1024 || threads[2] > 64 || all > 1024) {
+        Some("a compute thread group past 1024 threads, 1024 in x or y or 64 in z")
+    } else {
+        None
+    }
+}
+
 fn refuse(reason: &'static str, shaders: &[Arc<Shader>]) -> Option<HostPipeline> {
     static SEEN: std::sync::Mutex<Vec<&str>> = std::sync::Mutex::new(Vec::new());
     let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
@@ -892,6 +949,7 @@ impl HostPipeline {
     /// A host pipeline for vertex and pixel shaders with the graphics
     /// state `g`, or for one compute shader.
     pub(crate) fn new(shaders: &[Arc<Shader>], g: Option<&GraphicsState>) -> Option<HostPipeline> {
+        crate::host::ending_guard(victory_loader::ending::Site::Pipelines);
         // For the report when the host device is removed: what this thread
         // has in the library from here on.
         super::library::label(format!("{shaders:?}"));
@@ -904,6 +962,32 @@ impl HostPipeline {
         }
         for (s, _) in &stages {
             s.translated()?;
+        }
+        // The program that sets the thread group: the compute or the mesh
+        // stage, first in `stages`.
+        if compute || mesh {
+            let threads = stages.first().and_then(|(s, _)| s.translated()).and_then(|t| psv_threads(&t.host.dxil));
+            if threads.is_none() {
+                static SAID: std::sync::Once = std::sync::Once::new();
+                SAID.call_once(|| tracing::warn!(?shaders, "a host pipeline whose thread group could not be read (said once)"));
+                SHAPES_UNREAD.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+            if let Some(why) = threads.and_then(|t| shape_unfit(t, mesh)) {
+                static SAID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+                let guard = crate::indirect::launch_guard();
+                SHAPES_REFUSED.fetch_add(u64::from(guard), std::sync::atomic::Ordering::Relaxed);
+                if SAID.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 32 {
+                    tracing::warn!(
+                        ?threads,
+                        ?shaders,
+                        made = !guard,
+                        "a host pipeline with {why}, which D3D12 does not allow (VICTORY_LAUNCH_GUARD; said for the first 32)"
+                    );
+                }
+                if guard {
+                    return None;
+                }
+            }
         }
         let host = host()?;
         let Bindings {
@@ -1492,6 +1576,37 @@ mod tests {
             t[0] = uint3(0, 1, 2);
         }";
     const PS: &str = "float4 main() : SV_Target { return 1; }";
+
+    /// The thread group our emitter writes is read back from its runtime
+    /// info: the card compare's 64 by 1 by 1, the ambient pass's 8 by 8 by
+    /// 1; a pixel shader's is all zeros (never judged: not compute or
+    /// mesh); bytes that are no container give none.
+    #[test]
+    fn the_thread_group_is_read_from_the_runtime_info() {
+        assert_eq!(psv_threads(&victory_shader::emit::ours::card_compare_cs()), Some([64, 1, 1]));
+        let group = victory_shader::emit::ours::AMBIENT_GROUP;
+        assert_eq!(psv_threads(&victory_shader::emit::ours::ambient_cs(false, false)), Some([group, group, 1]));
+        assert_eq!(psv_threads(&victory_shader::emit::ours::present_ps()), Some([0, 0, 0]));
+        assert_eq!(psv_threads(b"not a container"), None);
+    }
+
+    /// A thread group with a zero dimension, or more threads than D3D12
+    /// allows (compute 1,024 in all, 1,024 in x or y, 64 in z; mesh 128 in
+    /// all), is unfit; the title's and ours are not.
+    #[test]
+    fn thread_groups_the_api_does_not_allow_are_unfit() {
+        for ok in [[64, 1, 1], [8, 8, 1], [16, 9, 1], [1024, 1, 1], [1, 1024, 1], [16, 1, 64], [32, 32, 1]] {
+            assert_eq!(shape_unfit(ok, false), None, "{ok:?}");
+        }
+        for bad in [[0, 1, 1], [64, 0, 1], [8, 8, 0], [1025, 1, 1], [1, 1, 65], [64, 32, 1], [u32::MAX, u32::MAX, 2]] {
+            assert!(shape_unfit(bad, false).is_some(), "{bad:?}");
+        }
+        assert_eq!(shape_unfit([128, 1, 1], true), None);
+        assert_eq!(shape_unfit([32, 1, 1], true), None);
+        assert!(shape_unfit([0, 1, 1], true).is_some());
+        assert!(shape_unfit([129, 1, 1], true).is_some());
+        assert!(shape_unfit([64, 2, 2], true).is_some());
+    }
 
     /// The PC `dxc.exe` (`VICTORY_PC_DXC`, else the newest Windows SDK's).
     fn dxc() -> Option<PathBuf> {

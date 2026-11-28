@@ -927,13 +927,32 @@ pub(crate) fn upload(list: &HostList, resource: This, texture: &ID3D12Resource) 
 /// brought up to date with that memory then too).
 fn note_first_fill(list: &HostList, resource: This, texture: &ID3D12Resource) {
     use windows::core::Interface;
-    if !crate::standin::on() {
+    // `VICTORY_TEXTURE_SWAP` changes a slot over to a fresh copy once its
+    // first fill has run (`crate::swap::decide`).
+    if !crate::standin::on() && !crate::swap::on() {
         return;
     }
     if let Some(copy) = crate::resource::host_copy_now(resource).filter(|c| c.texture.as_raw() == texture.as_raw()) {
         let span = crate::resource::texture_span(resource);
-        list.defer_host(move || copy.note_fill(span));
+        let swap = crate::swap::on();
+        list.defer_host(move || {
+            copy.note_fill(span);
+            if swap {
+                copy.note_source(span);
+            }
+        });
     }
+}
+
+/// Whether an upload on the filled path (`upload_filled`) of `open` of a
+/// texture's `subresources` notes the print of its title memory (`rule`:
+/// `VICTORY_STANDIN_COPY=1`): only when all of them come from there. A
+/// copy any subresource of which a copy on the card filled holds what no
+/// title memory holds: its print would say nothing of it, and a write must
+/// not show it by one (nor upload it from title memory: this notes, it
+/// uploads nothing). Pure, for testing.
+pub(crate) fn filled_print(rule: bool, open: usize, subresources: usize) -> bool {
+    rule && open > 0 && open == subresources
 }
 
 /// `VICTORY_PED_WATCH`: `list` records an upload into `texture`, the host
@@ -1107,9 +1126,29 @@ fn upload_filled(list: &HostList, resource: This, texture: &ID3D12Resource) {
             });
             #[cfg(feature = "diagnostics")]
             list.watch_upload(key, &copy);
-            if crate::standin::on() {
+            // Its first fill; with `VICTORY_STANDIN_COPY=1`, also the print
+            // of the memory it is made from when every subresource comes
+            // from there ([`filled_print`]), so that a title write of a
+            // view of it can show it at once (`crate::resource::copy_shows`).
+            // Without one no write ever did: every upload took this path.
+            if crate::standin::on() || crate::swap::on() {
                 let copy = copy.clone();
-                list.defer_host(move || copy.note_fill(None));
+                let span = filled_print(crate::standin::copy_rule(), open.len() as usize, staging.footprints.len())
+                    .then(|| crate::resource::texture_span(resource))
+                    .flatten();
+                // `VICTORY_TEXTURE_SWAP`: the print of what it is made from,
+                // by the same rule, for that rule alone
+                // (`crate::resource::pictures`).
+                let source = (crate::swap::on() && filled_print(true, open.len() as usize, staging.footprints.len()))
+                    .then(|| crate::resource::texture_span(resource))
+                    .flatten();
+                let swap = crate::swap::on();
+                list.defer_host(move || {
+                    copy.note_fill(span);
+                    if swap {
+                        copy.note_source(source);
+                    }
+                });
             }
             list.prelude_upload(PreludeUpload {
                 resource: key,
@@ -1769,12 +1808,31 @@ pub(crate) fn staged_memory(resource: This) -> Option<(u64, u64)> {
 /// (a texture streams in whole mips; the small ones lie first). Read
 /// through the kernel, so pages not there count as zeros.
 pub(crate) fn fingerprint(at: u64, len: u64) -> u64 {
-    const WINDOW: usize = 16 << 10;
+    print_of(at, len, false).0
+}
+
+/// [`fingerprint`], and whether every byte it read is zero: a source that
+/// is still blank where the fingerprint looks (`crate::relook`). The same
+/// read; the print is the one [`fingerprint`] gives.
+pub(crate) fn fingerprint_and_zeros(at: u64, len: u64) -> (u64, bool) {
+    print_of(at, len, true)
+}
+
+/// The bytes the fingerprint of `[at, at + len)` reads ([`fingerprint`]).
+pub(crate) fn fingerprint_bytes(len: u64) -> u64 {
+    len.min(FINGERPRINT_WINDOW as u64 * 3)
+}
+
+const FINGERPRINT_WINDOW: usize = 16 << 10;
+
+fn print_of(at: u64, len: u64, test_zeros: bool) -> (u64, bool) {
+    const WINDOW: usize = FINGERPRINT_WINDOW;
     thread_local! {
         static READ: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
     }
     let len = len as usize;
     let mut hasher = blake3::Hasher::new();
+    let mut zeros = test_zeros;
     READ.with(|read| {
         let mut read = read.borrow_mut();
         read.resize(3 * WINDOW, 0);
@@ -1782,6 +1840,7 @@ pub(crate) fn fingerprint(at: u64, len: u64) -> u64 {
             read[..bytes].fill(0);
             crate::host::copy_mapped(read.as_mut_ptr(), (at as usize + from) as *const u8, bytes, false);
             hasher.update(&read[..bytes]);
+            zeros = zeros && only_zeros(&read[..bytes]);
         };
         if len <= 3 * WINDOW {
             take(0, len);
@@ -1794,7 +1853,13 @@ pub(crate) fn fingerprint(at: u64, len: u64) -> u64 {
     let hash = hasher.finalize();
     let mut first = [0u8; 8];
     first.copy_from_slice(&hash.as_bytes()[..8]);
-    u64::from_le_bytes(first) | 1
+    (u64::from_le_bytes(first) | 1, zeros)
+}
+
+/// Whether every byte of `bytes` is zero (by runs of 256 bytes, which the
+/// compiler folds wide; it stops at the first run that is not).
+pub(crate) fn only_zeros(bytes: &[u8]) -> bool {
+    bytes.chunks(256).all(|run| run.iter().fold(0u8, |a, &b| a | b) == 0)
 }
 
 /// Whether a title texture has a staging buffer: a list recorded its
@@ -2155,6 +2220,25 @@ pub(crate) fn upload_whole(
     // Detiled at submission, before the list runs (it is dirty).
     list.defer_texture(staging);
     true
+}
+
+#[cfg(test)]
+mod filled_print_tests {
+    use super::filled_print;
+
+    #[test]
+    fn a_print_is_noted_only_for_a_copy_all_from_title_memory() {
+        // `VICTORY_STANDIN_COPY=1`, every subresource uploaded from title
+        // memory: the print says what the copy holds.
+        assert!(filled_print(true, 3, 3));
+        // The mosaic class: a subresource a copy on the card filled is
+        // not in title memory; no print, so no write shows the copy by
+        // it, and nothing here uploads it from title memory.
+        assert!(!filled_print(true, 2, 3));
+        assert!(!filled_print(true, 0, 3));
+        // Off: none, as before.
+        assert!(!filled_print(false, 3, 3));
+    }
 }
 
 #[cfg(test)]

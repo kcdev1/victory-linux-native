@@ -322,6 +322,27 @@ impl std::fmt::Write for Line {
     }
 }
 
+/// The file names of the host driver's libraries: NVIDIA's (the Vulkan ICD
+/// libGLX_nvidia and the libnvidia-* it loads), the Vulkan loader, and
+/// vkd3d-proton (`victory_shader::hostlib`).
+const DRIVER_MODULES: [&[u8]; 5] = [b"libnvidia-", b"libGLX_nvidia", b"libEGL_nvidia", b"libvulkan", b"libvkd3d"];
+
+/// Tests: libc counts as a driver library, so that a fault in it stands for
+/// one in the driver.
+#[cfg(test)]
+static LIBC_AS_DRIVER: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether the module at `path` (as dladdr names it) is one of the host
+/// driver's libraries ([`DRIVER_MODULES`]).
+fn driver_module(path: &[u8]) -> bool {
+    let name = path.rsplit(|&b| b == b'/').next().unwrap_or(path);
+    #[cfg(test)]
+    if LIBC_AS_DRIVER.load(std::sync::atomic::Ordering::Relaxed) && name.starts_with(b"libc.so") {
+        return true;
+    }
+    DRIVER_MODULES.iter().any(|m| name.starts_with(m))
+}
+
 /// A fault that is not a title exception: say so, then pass it to the
 /// handler before ours, or the default action.
 ///
@@ -421,6 +442,27 @@ unsafe fn host_fault(signal: i32, info: *mut libc::siginfo_t, raw: *mut libc::c_
             libc::write(2, SAYS.as_ptr().cast(), SAYS.len());
             libc::write(2, work.as_ptr().cast(), n);
             libc::write(2, b"\n".as_ptr().cast(), 1);
+        }
+    }
+    // After a removed host device was latched (`crate::ending`), a fault
+    // inside the host driver's libraries comes from a call that was already
+    // in the driver (runs xa and xr: libnvidia-eglcore at +0x9f8aa0 and
+    // +0xa88b49, a null base, then status 139): said, and the process ends
+    // with the loss's status once its evidence is written. Any other fault
+    // is never hidden, a fault in libc's memcpy or strlen called from our
+    // own code (runs ab-base2, glasslive, nvcold) among them: it goes on as
+    // below.
+    // SAFETY: dladdr's string lives as long as the module.
+    let in_driver = found
+        && !dl.dli_fname.is_null()
+        && driver_module(unsafe { std::ffi::CStr::from_ptr(dl.dli_fname) }.to_bytes());
+    if let Some(code) = crate::ending::after_loss(!in_driver, 5_000) {
+        const SAYS: &[u8] =
+            b"VIctory: this fault came after the host device was lost; the run ends with the loss's status\n";
+        // SAFETY: write(2) of our buffer, then the end of the process.
+        unsafe {
+            libc::write(2, SAYS.as_ptr().cast(), SAYS.len());
+            libc::_exit(code)
         }
     }
     let index = SIGNALS.iter().position(|&s| s == signal).unwrap_or(0);
@@ -566,5 +608,99 @@ mod tests {
         assert_eq!(read().1, 160);
         clear_work();
         assert_eq!(read().1, 0);
+    }
+
+    /// In a child process: our handler, then per `VICTORY_FAULT_CHILD` a
+    /// latch of a removed device (or none) and a fault in libc (standing
+    /// for one in the driver for "driver"), or in our own code.
+    #[test]
+    fn fault_child() {
+        let Some(case) = std::env::var_os("VICTORY_FAULT_CHILD") else {
+            return;
+        };
+        install();
+        let case = case.to_string_lossy().into_owned();
+        LIBC_AS_DRIVER.store(case == "driver", std::sync::atomic::Ordering::Relaxed);
+        if case != "unlatched" {
+            // Latched by another thread, which writes its evidence a moment
+            // after the fault: the handler waits for it.
+            std::thread::spawn(|| {
+                assert!(crate::ending::latch(true));
+                std::thread::sleep(std::time::Duration::from_millis(200));
+                crate::ending::written(crate::ending::DEVICE_REMOVED);
+                std::thread::sleep(std::time::Duration::from_secs(10));
+            });
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        eprintln!("FAULTING");
+        let at = std::hint::black_box(0x10usize);
+        if case == "ours" {
+            // SAFETY: a deliberate fault in our own code (an unmapped page).
+            unsafe { std::ptr::write_volatile(at as *mut u8, 1) };
+        } else {
+            // SAFETY: a deliberate fault inside libc (its result kept, so
+            // that the call is made).
+            std::hint::black_box(unsafe { libc::strlen(at as *const libc::c_char) });
+        }
+        eprintln!("NO FAULT");
+    }
+
+    fn fault_case(case: &str) -> (std::process::ExitStatus, String) {
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "linux::signals::tests::fault_child", "--nocapture"])
+            .env("VICTORY_FAULT_CHILD", case)
+            .output()
+            .unwrap();
+        (out.status, String::from_utf8_lossy(&out.stderr).into_owned())
+    }
+
+    /// After a removed device is latched, a fault in a driver library ends
+    /// the process with the loss's status (5) once the evidence is written,
+    /// and says so.
+    #[test]
+    fn a_driver_fault_after_a_latched_loss_ends_with_the_loss_status() {
+        let (status, text) = fault_case("driver");
+        assert_eq!(status.code(), Some(5), "{status:?} {text}");
+        assert!(text.contains("FAULTING") && text.contains("this fault came after the host device was lost"), "{text}");
+        assert!(text.contains("a fault in our own code, not a title exception"), "the fault is still printed: {text}");
+    }
+
+    /// A fault in our own code is never hidden, latch or not.
+    #[test]
+    fn a_fault_in_our_own_code_after_a_latched_loss_is_still_a_fault() {
+        use std::os::unix::process::ExitStatusExt;
+        let (status, text) = fault_case("ours");
+        assert_eq!(status.signal(), Some(libc::SIGSEGV), "{status:?} {text}");
+        assert!(!text.contains("this fault came after"), "{text}");
+    }
+
+    /// After a latched loss, a fault in a library that is not the driver's
+    /// (libc's strlen called from our own code, say) is still a fault.
+    #[test]
+    fn a_libc_fault_after_a_latched_loss_is_still_a_fault() {
+        use std::os::unix::process::ExitStatusExt;
+        let (status, text) = fault_case("library");
+        assert_eq!(status.signal(), Some(libc::SIGSEGV), "{status:?} {text}");
+        assert!(text.contains("FAULTING") && !text.contains("this fault came after"), "{text}");
+    }
+
+    #[test]
+    fn the_driver_libraries_are_named_by_file_name() {
+        assert!(driver_module(b"/usr/lib/libnvidia-eglcore.so.580.95.05"));
+        assert!(driver_module(b"/usr/lib/libGLX_nvidia.so.0"));
+        assert!(driver_module(b"/opt/vkd3d/lib/libvkd3d-proton-d3d12core.so"));
+        assert!(driver_module(b"libvulkan.so.1"));
+        assert!(!driver_module(b"/usr/lib/libc.so.6"));
+        assert!(!driver_module(b"/home/u/target/diag/victory"));
+        assert!(!driver_module(b"/usr/lib/nvidia/libfoo.so"));
+    }
+
+    /// Without a latch a library fault is a fault, as before.
+    #[test]
+    fn a_library_fault_without_a_latch_is_still_a_fault() {
+        use std::os::unix::process::ExitStatusExt;
+        let (status, text) = fault_case("unlatched");
+        assert_eq!(status.signal(), Some(libc::SIGSEGV), "{status:?} {text}");
+        assert!(text.contains("FAULTING") && !text.contains("this fault came after"), "{text}");
     }
 }

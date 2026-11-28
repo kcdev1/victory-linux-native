@@ -706,7 +706,8 @@ extern "win64" fn free(at: *mut std::ffi::c_void, _: u64) {
 
 fn failed(what: &str) -> ! {
     eprintln!("VIctory replay: host GPU failure at {}: {what}", watch::position());
-    std::process::exit(3)
+    // `_exit`, as the runtime's ending (`victory_loader::ending`).
+    victory_loader::ending::end(3)
 }
 
 /// Bytes in byte-precise ranges the replay never writes pages over.

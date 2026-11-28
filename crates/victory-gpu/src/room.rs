@@ -216,21 +216,180 @@ pub(crate) struct Candidate {
     /// Texture feedback saw a shader read one of its slots lately
     /// (`crate::feedback::seen_keep`): it stays, served or not.
     pub(crate) sampled: bool,
+    /// Nothing asked for it within [`idle`]. Always so without
+    /// [`unread_on`]: only such copies are looked at then.
+    pub(crate) long_idle: bool,
+    /// With texture feedback on: none of its slots was read lately, through
+    /// a table ([`READ_FRAMES`]) or as feedback saw
+    /// (`crate::feedback::keep_frames`). For [`unread_on`].
+    pub(crate) unread: bool,
+    /// Texture feedback never saw one of its slots read at all: it may be
+    /// read only in ways feedback cannot mark (a per-lane or fetched
+    /// descriptor, a size or level query, a program it could not mark),
+    /// which [`unread_on`] cannot tell from no read. Such a copy never goes
+    /// by that rule.
+    pub(crate) unseen: bool,
 }
 
 impl Candidate {
     /// Whether it may go at all.
     fn free(&self) -> bool {
-        !self.held && !self.read && !self.served && !self.sampled && self.bytes > 0
+        self.long_idle && !self.held && !self.read && !self.served && !self.sampled && self.bytes > 0
     }
 
     /// Whether it may go for room slots seen read ask
     /// (`crate::feedback::seen_size`), though [`Candidate::free`] says no:
     /// the pass served it lately, and no slot seen read lately shows it.
     fn free_for_seen(&self) -> bool {
-        !self.held && !self.read && self.served && !self.sampled && self.bytes > 0
+        self.long_idle && !self.held && !self.read && self.served && !self.sampled && self.bytes > 0
+    }
+
+    /// Whether it may go by [`unread_on`], though the two above say no:
+    /// unasked for within [`unread_idle`] only, or served lately, and no
+    /// slot of it read lately (the pass's serving is no read).
+    /// [`Candidate::free_unread`], for the count of what it passes over.
+    pub(crate) fn may_go_unread(&self) -> bool {
+        self.free_unread()
+    }
+
+    fn free_unread(&self) -> bool {
+        !self.held
+            && self.unread
+            && !self.unseen
+            && !self.read
+            && !self.sampled
+            && self.bytes > 0
+            && !self.free()
+            && !self.free_for_seen()
     }
 }
+
+/// Whether room is also made of host copies that only slots nobody read
+/// lately hold (`VICTORY_ROOM_UNREAD=1`; off unless set, and only with
+/// texture feedback on, which is what tells a read by index). A slot's
+/// hold on the copy it shows is no use of it: a copy whose slots no draw
+/// read through a table within [`READ_FRAMES`] and texture feedback did not
+/// see read within `crate::feedback::keep_frames`, unasked for within
+/// [`unread_idle`], may go for the room refused slots read lately ask,
+/// after the copies idle for [`idle`], with what the card is over the line
+/// by first ([`unread_need`]; room for slots nobody reads is not made of
+/// others nobody reads); its slots are made null and wait as let go for room, due again
+/// after the frames of [`unread_idle`] (`TextureQueue::let_go_until`): a
+/// draw that reads one through a table makes it, feedback that sees one
+/// read by index makes it due at once (`HostHeap::texture_slots_seen`),
+/// the title's next write of its view queues it, and failing all of those
+/// the pass serves it again: feedback does not see every read by index (a
+/// descriptor chosen per lane or fetched is not marked, `lower.rs`
+/// `mark_seen`), and a slot so read must not stay null for good. Why: slot records that stay the same across the title's
+/// rewrites of words nothing reads (`descriptor::placed_clean`) keep such
+/// slots made, and their copies held; before, such a rewrite of a table's
+/// slot made it null and its copy went with the sweep a second later
+/// unless a draw read it again. With the records kept the card stayed over
+/// the room line after the diner cut and the refused slots did not drain
+/// (k1, k2 against k0; the likely link, not proven: [`lately`] counts the
+/// copies held so). For any texture slot, placed or of an object. Off: as
+/// before.
+pub(crate) fn unread_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        if std::env::var_os("VICTORY_ROOM_UNREAD").is_none_or(|v| v != "1") {
+            return false;
+        }
+        if !crate::feedback::on() {
+            tracing::warn!("VICTORY_ROOM_UNREAD=1 does nothing without VICTORY_TEXTURE_FEEDBACK=1 or 2");
+            return false;
+        }
+        tracing::info!(
+            read_frames = READ_FRAMES,
+            keep_frames = crate::feedback::keep_frames(),
+            "textures picked by index: room is also made of host copies only slots nobody read lately hold, once \
+             unasked for as long (VICTORY_ROOM_UNREAD)"
+        );
+        true
+    })
+}
+
+/// Most bytes [`unread_on`] lets go at one asking for room.
+pub(crate) const UNREAD_MOST: u64 = 256 << 20;
+
+/// The bytes [`unread_on`] lets go of at an asking for room (pure, for
+/// testing): room for the `read` bytes that refused slots read lately
+/// want, with the `over` bytes the card is over the line by first (with
+/// the card over it the pass hands out no room at all, [`fits`]), less the
+/// `pending` bytes let go and not freed yet; nothing if no slot read lately
+/// was refused, or if the `available` bytes of copies that may go could
+/// not make that room; at most [`UNREAD_MOST`].
+///
+/// It was at most `read` alone, folded into [`need`]'s whole ask: the card
+/// sat 15-150 MB over its line while the refused slots read lately wanted
+/// 0.1-23 MB, so `need` saw the idle copies (none, in a run of 72 s) plus
+/// at most `read` unable to cover the line and every refused slot's bytes,
+/// and gave 0 at every asking ('times the idle copies could not bring the
+/// card under the line' = 'times' in every report of k4), with 1.5-4.4 GB
+/// of copies only unread slots hold.
+pub(crate) fn unread_need(over: u64, read: u64, pending: u64, available: u64) -> u64 {
+    if read == 0 {
+        return 0;
+    }
+    let whole = over.saturating_add(read).saturating_sub(pending);
+    if whole == 0 || available < whole {
+        return 0;
+    }
+    whole.min(UNREAD_MOST)
+}
+
+/// How long a copy must have gone unasked for to go by [`unread_on`]: the
+/// idle sweep's milliseconds (`crate::resource::sweep_idle`, as for a copy
+/// no slot holds) and the frames of the read windows ([`READ_FRAMES`],
+/// `crate::feedback::keep_frames`), both: a copy uploaded ahead of its
+/// first read keeps it for as long as a read would.
+pub(crate) fn unread_idle() -> (u64, u64) {
+    (crate::resource::sweep_idle().0, READ_FRAMES.max(crate::feedback::keep_frames()))
+}
+
+/// The window the copies are looked at by when [`unread_on`] or
+/// [`unread_census`] widens the look: the shorter of [`idle`]'s and
+/// [`unread_idle`]'s in each field, so the copies idle for long are all
+/// among them whatever the frame rate (a copy unasked for 60 s but for
+/// fewer frames than [`unread_idle`]'s was left out). Pure, for testing.
+pub(crate) fn look_window(idle: (u64, u64), unread: (u64, u64)) -> (u64, u64) {
+    (idle.0.min(unread.0), idle.1.min(unread.1))
+}
+
+/// Without [`unread_on`]: whether the copies it would take are to be
+/// counted at `now_ms` ([`UNREAD_AVAILABLE`]), once in five seconds (a
+/// walk of the heap's slots).
+pub(crate) fn unread_census(now_ms: u64) -> bool {
+    static LAST: AtomicU64 = AtomicU64::new(0);
+    let last = LAST.load(Relaxed);
+    (last == 0 || now_ms.saturating_sub(last) >= 5_000)
+        && LAST.compare_exchange(last, now_ms.max(1), Relaxed, Relaxed).is_ok()
+}
+
+/// The `candidates` that may go only by [`unread_on`]
+/// ([`Candidate::free_unread`]), in the order to let them go: those no slot
+/// shows first, then the least recently asked for or served, the largest
+/// first among equals. None of them is in [`order`]'s or
+/// [`order_for_seen`]'s. Pure, for testing.
+pub(crate) fn order_unread(candidates: &[Candidate]) -> Vec<usize> {
+    let mut order: Vec<usize> = (0..candidates.len()).filter(|&i| candidates[i].free_unread()).collect();
+    order.sort_by_key(|&i| {
+        let c = &candidates[i];
+        (c.shown != 0, c.used, std::cmp::Reverse(c.bytes), i)
+    });
+    order
+}
+
+/// [`unread_on`], since the last five-second line: host copies let go by
+/// it, their bytes, the title slots made null with them, and of its slots
+/// those feedback saw read again before they were due (each a slot it was
+/// wrong about, null or a stand-in while read); and, at the last time room
+/// was asked (without it: at the last [`unread_census`]), the bytes of the
+/// copies it could take, and of those it may not take because a slot that
+/// shows them was never seen read ([`Candidate::unseen`]).
+pub(crate) static UNREAD: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+pub(crate) static UNREAD_AVAILABLE: AtomicU64 = AtomicU64::new(0);
+pub(crate) static UNREAD_UNSEEN: AtomicU64 = AtomicU64::new(0);
 
 /// The `candidates` that may go, in the order to let them go: none held,
 /// read or served lately; those no slot shows first, then the least
@@ -356,12 +515,275 @@ impl Guard {
 /// The [`Guard`] of the run.
 pub(crate) static GUARD: std::sync::Mutex<Guard> = std::sync::Mutex::new(Guard { since: None, paused_until: 0 });
 
+/// The pass over textures picked by index (`draw.rs` `heap_textures`) and
+/// its room, by whether texture feedback saw each slot read lately (within
+/// `crate::feedback::seen_frames`): refusals, the slots refused, room asked,
+/// the due slots by age and the frames from a slot's first being due to
+/// its first upload. For the five-second line [`lately::line`]; counted
+/// whatever the switches say, so a run with a rule and one without compare.
+pub(crate) mod lately {
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+
+    /// Since the last line, each as the pair (read lately, not): refusals
+    /// for want of room; slots refused, once a frame each; times room was
+    /// asked with slots read lately among the refused, and by slots not
+    /// read lately alone; the bytes those asked.
+    pub(crate) static COUNTS: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
+    pub(crate) const REFUSED: usize = 0;
+    pub(crate) const DISTINCT: usize = 2;
+    pub(crate) const ROOM_TIMES: usize = 4;
+    pub(crate) const ROOM_BYTES: usize = 6;
+
+    /// At the last pass that looked (once in 30 frames): the due slots by
+    /// `crate::descriptor::host::age_band`, read lately, then not.
+    pub(crate) static DUE_AGES: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
+
+    /// Whether title slot `index` counts as read lately: texture feedback
+    /// is on, and the pass served it first for being seen read (`seen`) or
+    /// feedback saw it read within `crate::feedback::seen_frames`.
+    pub(crate) fn read(index: u32, seen: bool) -> bool {
+        crate::feedback::on()
+            && (seen || crate::feedback::sampled_within(index, crate::feedback::seen_frames()))
+    }
+
+    /// The slots seen so far in one frame: whether a slot is new to it.
+    #[derive(Default)]
+    pub(crate) struct Distinct {
+        frame: u64,
+        slots: std::collections::HashSet<u32>,
+    }
+
+    impl Distinct {
+        /// Whether `index` is the first sighting of the slot in `frame`
+        /// (a later frame starts afresh).
+        pub(crate) fn first(&mut self, frame: u64, index: u32) -> bool {
+            if frame != self.frame {
+                self.frame = frame;
+                self.slots.clear();
+            }
+            self.slots.insert(index)
+        }
+    }
+
+    static REFUSED_SLOTS: std::sync::Mutex<Option<Distinct>> = std::sync::Mutex::new(None);
+
+    /// Slots `refused` (each with whether it was read lately) were refused
+    /// for want of room in a pass of `frame`: one lock a pass, not one a
+    /// refusal (thousands a frame after a cut).
+    pub(crate) fn refused(frame: u64, refused: &[(u32, bool)]) {
+        if refused.is_empty() {
+            return;
+        }
+        let mut slots = REFUSED_SLOTS.lock().unwrap_or_else(|e| e.into_inner());
+        let slots = slots.get_or_insert_with(Distinct::default);
+        let (mut counts, mut distinct) = ([0u64; 2], [0u64; 2]);
+        for &(index, read) in refused {
+            let at = usize::from(!read);
+            counts[at] += 1;
+            if slots.first(frame, index) {
+                distinct[at] += 1;
+            }
+        }
+        for at in 0..2 {
+            COUNTS[REFUSED + at].fetch_add(counts[at], Relaxed);
+            COUNTS[DISTINCT + at].fetch_add(distinct[at], Relaxed);
+        }
+    }
+
+    /// Room was asked for the refused slots of a pass: `wanted` bytes in
+    /// all, `read` of them by slots read lately.
+    pub(crate) fn room_asked(wanted: u64, read: u64) {
+        let at = usize::from(read == 0);
+        COUNTS[ROOM_TIMES + at].fetch_add(1, Relaxed);
+        COUNTS[ROOM_BYTES].fetch_add(read, Relaxed);
+        COUNTS[ROOM_BYTES + 1].fetch_add(wanted.saturating_sub(read), Relaxed);
+    }
+
+    /// The most waits kept for a line, of each kind.
+    const WAITS_MOST: usize = 1 << 16;
+
+    /// Since the last line: the frames from first due to first upload of
+    /// the slots read lately, and of the others (at most [`WAITS_MOST`]
+    /// each; past it only the worst is kept), and how many there were.
+    static WAITS: std::sync::Mutex<[(Vec<u32>, u64, u64); 2]> =
+        std::sync::Mutex::new([(Vec::new(), 0, 0), (Vec::new(), 0, 0)]);
+
+    /// A slot's first upload since it was written came `frames` frames
+    /// after its first being due.
+    pub(crate) fn uploaded(frames: u64, read: bool) {
+        let mut waits = WAITS.lock().unwrap_or_else(|e| e.into_inner());
+        let (kept, count, worst) = &mut waits[usize::from(!read)];
+        let frames32 = frames.min(u64::from(u32::MAX)) as u32;
+        if kept.len() < WAITS_MOST {
+            kept.push(frames32);
+        }
+        *count += 1;
+        *worst = (*worst).max(frames);
+    }
+
+    /// The median of `waits` (the lower of the middle two), or `None`.
+    pub(crate) fn median(waits: &mut [u32]) -> Option<u32> {
+        if waits.is_empty() {
+            return None;
+        }
+        let middle = (waits.len() - 1) / 2;
+        Some(*waits.select_nth_unstable(middle).1)
+    }
+
+    /// The five-second line (`crate::host`), over `frames` frames; takes
+    /// the counts since the last one.
+    pub(crate) fn line(frames: f64) -> String {
+        use crate::room::{UNREAD, UNREAD_AVAILABLE, UNREAD_UNSEEN, unread_on};
+        let c: Vec<u64> = COUNTS.iter().map(|a| a.swap(0, Relaxed)).collect();
+        let a: Vec<u64> = DUE_AGES.iter().map(|a| a.load(Relaxed)).collect();
+        let per = |n: u64| n as f64 / frames;
+        let mb = |n: u64| n as f64 / 1048576.0 / frames;
+        let waits = std::mem::take(&mut *WAITS.lock().unwrap_or_else(|e| e.into_inner()));
+        let wait = |(mut kept, count, worst): (Vec<u32>, u64, u64)| match median(&mut kept) {
+            Some(m) => format!("{count} uploads, median {m}, worst {worst}"),
+            None => "0 uploads".to_owned(),
+        };
+        let [read_waits, other_waits] = waits;
+        let held = crate::resource::HELD_IDLE.each_ref().map(|a| a.load(Relaxed));
+        let unread = UNREAD.each_ref().map(|a| a.swap(0, Relaxed));
+        format!(
+            "textures picked by index, by whether texture feedback saw the slot read in the last {} frames, per frame \
+             since the last such line: refused {:.1} read lately, {:.1} not (slots refused, each once a frame: {:.1} \
+             read lately, {:.1} not); room asked {:.2} times with slots read lately among the refused ({:.1} MB of \
+             theirs), {:.2} times by slots not read lately alone ({:.1} MB); due at the last look by frames since \
+             first due, read lately: {} under 10, {} under 100, {} under 1000, {} more; not read lately: {} under 10, \
+             {} under 100, {} under 1000, {} more; frames from first due to first upload since the last line, read \
+             lately: {}; not read lately: {}; host copies idle but held at the last sweep (by slots that show them or \
+             retired objects): {} copies {} MB; room of copies only slots not read lately hold (VICTORY_ROOM_UNREAD \
+             {}): {:.2} copies {:.2} MB let go a frame, {:.1} slots made null with them, {} of its slots seen read again \
+             before due, {} MB of such copies at the last count (each ask for room with it on, once in 5 s with it off), \
+             {} MB more never seen read (not taken)",
+            crate::feedback::seen_frames(),
+            per(c[REFUSED]),
+            per(c[REFUSED + 1]),
+            per(c[DISTINCT]),
+            per(c[DISTINCT + 1]),
+            per(c[ROOM_TIMES]),
+            mb(c[ROOM_BYTES]),
+            per(c[ROOM_TIMES + 1]),
+            mb(c[ROOM_BYTES + 1]),
+            a[0],
+            a[1],
+            a[2],
+            a[3],
+            a[4],
+            a[5],
+            a[6],
+            a[7],
+            wait(read_waits),
+            wait(other_waits),
+            held[0],
+            held[1] >> 20,
+            if unread_on() { "on" } else { "off" },
+            per(unread[0]),
+            mb(unread[1]),
+            per(unread[2]),
+            unread[3],
+            UNREAD_AVAILABLE.load(Relaxed) >> 20,
+            UNREAD_UNSEEN.load(Relaxed) >> 20,
+        )
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     fn copy(bytes: u64, used: u64) -> Candidate {
-        Candidate { bytes, used, shown: 1, held: false, read: false, served: false, sampled: false }
+        Candidate {
+            bytes,
+            used,
+            shown: 1,
+            held: false,
+            read: false,
+            served: false,
+            sampled: false,
+            long_idle: true,
+            unread: false,
+            unseen: false,
+        }
+    }
+
+    /// The wide look (`VICTORY_ROOM_UNREAD`, or its count with it off)
+    /// takes in every copy the look of copies idle for long would, at any
+    /// frame rate, and every one the rule's window would.
+    #[test]
+    fn the_wide_look_holds_every_copy_idle_for_long() {
+        // 60 s and 30 frames against 1 s and 120: a copy unasked for 60 s
+        // over 40 frames (under a frame a second) is idle for long, and in
+        // the wide look.
+        let (idle, unread) = ((60_000, 30), (1_000, 120));
+        let window = look_window(idle, unread);
+        assert_eq!(window, (1_000, 30));
+        let within = |(ms, frames): (u64, u64), at: (u64, u64)| at.0 >= ms && at.1 >= frames;
+        for at in [(60_000, 40), (60_000, 30), (90_000, 500), (1_000, 120), (5_000, 30)] {
+            assert!(!within(idle, at) || within(window, at), "{at:?}");
+            assert!(!within(unread, at) || within(window, at), "{at:?}");
+        }
+    }
+
+    /// Without the rule its copies are counted once in five seconds.
+    #[test]
+    fn the_unread_census_runs_once_in_five_seconds() {
+        assert!(unread_census(10_000));
+        assert!(!unread_census(10_001));
+        assert!(!unread_census(14_999));
+        assert!(unread_census(15_000));
+        assert!(!unread_census(15_000));
+    }
+
+    /// A slot refused in every pass of a frame counts once that frame, and
+    /// again in the next; the median is the lower middle one.
+    #[test]
+    fn refused_slots_count_once_a_frame_and_waits_have_a_median() {
+        let mut d = lately::Distinct::default();
+        assert!(d.first(7, 3));
+        assert!(!d.first(7, 3), "a second pass of frame 7");
+        assert!(d.first(7, 4));
+        assert!(d.first(8, 3), "the next frame");
+        assert!(!d.first(8, 3));
+        assert_eq!(lately::median(&mut []), None);
+        assert_eq!(lately::median(&mut [9]), Some(9));
+        assert_eq!(lately::median(&mut [40, 1, 7, 3]), Some(3));
+        assert_eq!(lately::median(&mut [5, 100, 2, 8, 1]), Some(5));
+    }
+
+    /// `VICTORY_ROOM_UNREAD`: a copy only slots not read lately hold goes
+    /// once unasked for within `unread_idle`, served lately or not, after the
+    /// copies idle for long; one a slot read lately shows (through a table
+    /// or as feedback saw), or that something else holds, stays. Without
+    /// the rule (every candidate idle for long, none marked unread) the
+    /// orders are as before. The copy the rule is for is the one the order
+    /// without it never takes.
+    #[test]
+    fn copies_only_unread_slots_hold_go_by_the_rule_only() {
+        let short = |bytes, used| Candidate { long_idle: false, unread: true, ..copy(bytes, used) };
+        let c = [
+            short(1 << 20, 5),
+            Candidate { served: true, ..short(2 << 20, 3) },
+            Candidate { read: true, ..short(1 << 20, 0) },
+            Candidate { sampled: true, ..short(1 << 20, 0) },
+            Candidate { held: true, ..short(1 << 20, 0) },
+            Candidate { unread: false, ..short(1 << 20, 0) },
+            Candidate { unread: true, ..copy(1 << 20, 9) },
+            Candidate { shown: 0, ..short(1 << 20, 50) },
+        ];
+        // The idle copy for long goes first by the old order, and only it.
+        assert_eq!(order(&c), [6]);
+        assert!(order_for_seen(&c).is_empty(), "served copies idle for long only");
+        // The rule's: unread, not held, idle short or served; none twice.
+        assert_eq!(order_unread(&c), [7, 1, 0]);
+        // What fails without the rule: the copy no slot read holds stays.
+        assert!(!order(&c).contains(&0) && !order_for_seen(&c).contains(&0));
+        // A served copy idle for long that only unread slots show goes by
+        // the seen tier, not twice.
+        let seen = [Candidate { served: true, unread: true, ..copy(1 << 20, 1) }];
+        assert_eq!((order_for_seen(&seen), order_unread(&seen)), (vec![0], vec![]));
     }
 
     /// `order` then `take_until` with every copy going.
@@ -458,6 +880,54 @@ mod tests {
         assert_eq!((went, asked), (2, vec![0, 1, 2]));
         // None can go: nothing freed, every one asked once.
         assert_eq!(take_until(&order(&c), 5, MOST, |_| None), (0, 0));
+    }
+
+    #[test]
+    fn the_unread_rule_makes_room_for_slots_read_lately_with_the_line_first() {
+        const MB: u64 = 1 << 20;
+        let plenty = 4096 * MB;
+        // k4's case: 100 MB over the line, 0.2 MB of refused slots read
+        // lately, gigabytes of copies only unread slots hold. The old rule
+        // took at most the 0.2 MB, under the line by nothing: this fails
+        // with `unread_need` returning `read` alone.
+        let read = MB / 5;
+        assert_eq!(unread_need(100 * MB, read, 0, plenty), 100 * MB + read);
+        assert!(unread_need(100 * MB, read, 0, plenty) > read);
+        // What is let go and not freed yet counts as made.
+        assert_eq!(unread_need(100 * MB, read, 40 * MB, plenty), 60 * MB + read);
+        assert_eq!(unread_need(100 * MB, read, 200 * MB, plenty), 0);
+        // No slot read lately refused: nothing (no room for unread slots
+        // made of other unread slots' copies).
+        assert_eq!(unread_need(100 * MB, 0, 0, plenty), 0);
+        // Not enough copies to bring them in: nothing.
+        assert_eq!(unread_need(100 * MB, read, 0, 50 * MB), 0);
+        // At most `UNREAD_MOST` at one asking.
+        assert_eq!(unread_need(2048 * MB, read, 0, plenty), UNREAD_MOST);
+        // Under the line already: the read slots' bytes.
+        assert_eq!(unread_need(0, 3 * MB, 0, plenty), 3 * MB);
+    }
+
+    #[test]
+    fn the_unread_rule_never_takes_a_copy_read_lately_or_held() {
+        // Whatever its need, the rule's order holds no copy a slot read
+        // lately shows (through a table or as feedback saw), none held by
+        // anything else.
+        let mut c = vec![copy(10, 1); 4];
+        for x in c.iter_mut() {
+            x.long_idle = false;
+            x.unread = true;
+        }
+        c[1].read = true;
+        c[1].unread = false;
+        c[2].sampled = true;
+        c[2].unread = false;
+        c[3].held = true;
+        assert_eq!(order_unread(&c), vec![0]);
+        // A copy a slot never seen read shows: it may be read in ways
+        // feedback cannot mark; never taken (fails without `unseen` in
+        // `free_unread`).
+        c[0].unseen = true;
+        assert!(order_unread(&c).is_empty());
     }
 
     #[test]

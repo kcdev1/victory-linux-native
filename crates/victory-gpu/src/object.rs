@@ -96,6 +96,44 @@ pub(crate) extern "win64" fn release(this: This) -> u32 {
     refs.load(Ordering::Relaxed)
 }
 
+/// A reference of our own to an object found by address in one of our
+/// tables, for as long as the guard lives: the title may release its last
+/// reference meanwhile, and the object then lives on until the guard goes.
+/// Taken by [`Kept::take`] under the lock of the table the object was
+/// found in, which the object leaves (in its `Drop`) before it is freed.
+pub(crate) struct Kept {
+    object: This,
+    release: fn(This) -> u32,
+}
+
+impl Kept {
+    /// A reference to `object`, given back through `release` (the
+    /// object's own release, e.g. [`release_boxed`]); `None` if its count
+    /// is already 0: its last release is under way and it is about to be
+    /// freed, still in the table only because its `Drop` waits for the
+    /// table's lock that the caller holds. A plain [`add_ref`] there would
+    /// bring it back from 0, and it would be freed under the guard.
+    pub(crate) fn take(object: This, release: fn(This) -> u32) -> Option<Kept> {
+        // SAFETY: `object` is one of ours and not freed yet (the caller
+        // holds the lock its `Drop` takes before it is).
+        let refs = &unsafe { &*object }.refs;
+        refs.fetch_update(Ordering::Acquire, Ordering::Relaxed, |n| (n > 0).then(|| n + 1))
+            .ok()?;
+        Some(Kept { object, release })
+    }
+
+    /// The object kept.
+    pub(crate) fn this(&self) -> This {
+        self.object
+    }
+}
+
+impl Drop for Kept {
+    fn drop(&mut self) {
+        (self.release)(self.object);
+    }
+}
+
 /// Answers an interface query (or any call handing out an object): a new
 /// reference to `found`, or null and `E_NOINTERFACE`.
 pub(crate) fn answer(kind: usize, iid: *const Iid, found: Option<This>, out: *mut This) -> HRESULT {
@@ -150,10 +188,18 @@ pub(crate) fn hand_out<T>(
 
 /// Release for objects made by [`hand_out`]: the last reference frees it.
 pub(crate) fn release_boxed<T>(this: This) -> u32 {
+    release_boxed_then::<T>(this, || {})
+}
+
+/// [`release_boxed`], calling `last` once the last reference is gone and
+/// before the box is freed: to take the object off a list other threads
+/// read it from under that list's lock.
+pub(crate) fn release_boxed_then<T>(this: This, last: impl FnOnce()) -> u32 {
     // SAFETY: `this` is the header of a boxed `T`.
     let refs = &unsafe { &*this }.refs;
     match refs.fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_sub(1)) {
         Ok(1) => {
+            last();
             let address = this as usize;
             let keys = (address, [u8::MIN; 16])..=(address, [u8::MAX; 16]);
             {
@@ -536,6 +582,46 @@ mod tests {
             assert_eq!(set_private_data(this, &id, 1, b"a".as_ptr()), S_OK);
         }
         assert_eq!(release_boxed::<OwnedObject>(this), 0);
+    }
+
+    /// A kept reference keeps an object the title lets go of alive until
+    /// the guard goes, and none is taken on an object whose count is 0
+    /// (its last release under way): that one is neither counted up again
+    /// nor released by the guard.
+    #[test]
+    fn a_kept_reference_outlives_the_titles_and_refuses_at_zero() {
+        use std::sync::atomic::AtomicUsize;
+        static FREED: AtomicUsize = AtomicUsize::new(0);
+        #[repr(C)]
+        struct Counted(Object);
+        impl Drop for Counted {
+            fn drop(&mut self) {
+                FREED.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        static TABLE: Table<0> = Table([]);
+        let new = || -> This { Box::into_raw(Box::new(Counted(Object::new(&TABLE)))).cast() };
+        // SAFETY: read only while the object is not freed.
+        let count = |this: This| unsafe { &*this }.refs.load(Ordering::Relaxed);
+
+        let this = new();
+        assert_eq!(add_ref(this), 1);
+        let kept = Kept::take(this, release_boxed::<Counted>).expect("a live object");
+        assert_eq!(kept.this(), this);
+        assert_eq!(count(this), 2);
+        // The title's last release: still alive under the guard.
+        assert_eq!(release_boxed::<Counted>(this), 1);
+        assert_eq!(FREED.load(Ordering::Relaxed), 0);
+        drop(kept);
+        assert_eq!(FREED.load(Ordering::Relaxed), 1);
+
+        // A count of 0: refused, left at 0, and nothing released.
+        let dying = new();
+        assert!(Kept::take(dying, |_| panic!("released a refused hold")).is_none());
+        assert_eq!(count(dying), 0);
+        // SAFETY: made above as a `Box<Counted>`, never handed out.
+        drop(unsafe { Box::from_raw(dying.cast_mut().cast::<Counted>()) });
+        assert_eq!(FREED.load(Ordering::Relaxed), 2);
     }
 
     #[test]

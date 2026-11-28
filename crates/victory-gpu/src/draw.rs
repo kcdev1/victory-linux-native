@@ -770,6 +770,65 @@ pub(crate) fn take_frame() -> Vec<String> {
 pub(crate) fn take_dropped() -> u64 {
     DROPPED.swap(0, Ordering::Relaxed)
 }
+
+/// The title's direct dispatches and mesh dispatches with a zero or
+/// out-of-range group count as sent (a mesh dispatch as x by 1 by 1), by
+/// kind, as [`unfit`] says. D3D12 runs no group for a zero count: with
+/// `crate::indirect::launch_guard` (the default) such a launch is not sent
+/// to the driver, which runs the same nothing. Out of range (past 65,535
+/// groups a dimension, and for a mesh dispatch past 2^22 groups in all:
+/// D3D12's `D3D12_CS_DISPATCH_MAX_THREAD_GROUPS_PER_DIMENSION`,
+/// `D3D12_MS_DISPATCH_MAX_THREAD_GROUPS_PER_GRID`) is only counted and sent
+/// as before: vkd3d-proton passes such a dispatch on purpose (native
+/// drivers run it), and dropping it would drop work.
+pub(crate) const UNFIT_NOTES: [&str; 4] = [
+    "direct dispatches with a zero group count",
+    "direct dispatches past 65535 groups a dimension",
+    "direct mesh dispatches with a zero group count",
+    "direct mesh dispatches past 65535 groups a dimension or 2^22 in all",
+];
+
+static UNFIT: [AtomicU64; UNFIT_NOTES.len()] = [const { AtomicU64::new(0) }; UNFIT_NOTES.len()];
+
+/// [`UNFIT_NOTES`]' counts since the last call.
+pub(crate) fn take_unfit() -> [u64; UNFIT_NOTES.len()] {
+    UNFIT.each_ref().map(|n| n.swap(0, Ordering::Relaxed))
+}
+
+/// Which of [`UNFIT_NOTES`] a direct launch of `groups` is (a mesh
+/// dispatch or a dispatch), none if the driver may be handed it.
+pub(crate) fn unfit(groups: [u32; 3], mesh: bool) -> Option<usize> {
+    let base = if mesh { 2 } else { 0 };
+    if groups.contains(&0) {
+        return Some(base);
+    }
+    let all: u64 = groups.iter().map(|&g| u64::from(g)).product();
+    if groups.iter().any(|&g| g > 65535) || (mesh && all > 1 << 22) {
+        return Some(base + 1);
+    }
+    None
+}
+
+/// Whether a direct launch [`unfit`] for `why` goes to the driver with the
+/// launch guard on or off: only one with a zero count is held back, and
+/// only with the guard.
+pub(crate) fn unfit_sent(why: Option<usize>, guard: bool) -> bool {
+    match why {
+        Some(0 | 2) => !guard,
+        _ => true,
+    }
+}
+
+/// Whether a direct launch of `groups` (as sent) goes to the driver:
+/// counted if it is [`unfit`], then as [`unfit_sent`] says.
+fn launch_sent(groups: [u32; 3], mesh: bool) -> bool {
+    let why = unfit(groups, mesh);
+    if let Some(why) = why {
+        UNFIT[why].fetch_add(1, Ordering::Relaxed);
+    }
+    unfit_sent(why, crate::indirect::launch_guard())
+}
+
 /// A root SRV's dynamic slot in a list, and the host copy it shows.
 type RootSlot = (u32, Option<std::sync::Arc<crate::shadow::Shadow>>);
 
@@ -1012,7 +1071,7 @@ fn refused_at_cap(has_host_copy: bool, title_fills: bool) -> bool {
 
 /// Frames after a whole upload of a texture picked by index at which its
 /// memory is looked at again, each counted from the look before.
-const RECHECK_FRAMES: [u64; 5] = [4, 12, 40, 120, 400];
+pub(crate) const RECHECK_FRAMES: [u64; 5] = [4, 12, 40, 120, 400];
 
 /// Looks at uploaded textures picked by index that found the memory as it
 /// was, and that found it changed (uploaded again), since the start.
@@ -1172,6 +1231,98 @@ fn upgrades(heap: &crate::descriptor::Heap, left: &mut u64) -> Vec<(This, usize)
         }
     }
     chosen
+}
+
+/// Blank sources (`crate::relook`), at the first pass of a frame: the
+/// looks at slots called done (`VICTORY_TEXTURE_DONE_LOOKS`, the census
+/// `VICTORY_TEXTURE_STALE_CENSUS`; unless `full`, the pass's bytes spent
+/// already), and every 128 frames the queue's blank slots for the line.
+/// Returns the bytes the looks read, which the pass counts as its own.
+fn relook_frame(
+    heap: &crate::descriptor::Heap,
+    host: &crate::descriptor::host::HostHeap,
+    frame: u64,
+    full: bool,
+) -> u64 {
+    static FRAME: AtomicU64 = AtomicU64::new(u64::MAX);
+    // The ring holds one host heap's slots (slot numbers are per heap): the
+    // first pass of a frame over that heap looks.
+    if !crate::relook::ring_heap(std::ptr::from_ref(host) as usize, false)
+        || FRAME.swap(frame, Ordering::Relaxed) == frame
+    {
+        return 0;
+    }
+    // What slot `index`'s view shows now (a replay capture is not told of
+    // the ring's views): where its memory starts, whose contents its
+    // texture holds, and whether the memory it was uploaded from is all
+    // mapped, asked as the pass asks before it reads (`mapped_bytes`).
+    #[cfg(feature = "diagnostics")]
+    let view = crate::descriptor::view_quiet;
+    #[cfg(not(feature = "diagnostics"))]
+    let view = crate::descriptor::view;
+    let probe = |index: u32, e: &crate::relook::Entry| {
+        let (at, texture) = match heap.handle(index).and_then(view) {
+            Some(View::Placed(false, resource, desc)) => {
+                let at = u64::from(desc[10]) | u64::from(desc[11]) << 32;
+                (Some(at), crate::resource::placed_known(at, &resource).map(|t| t as usize))
+            }
+            Some(View::Shader(object, _)) => {
+                let at = crate::resource::texture_span(object as This).map(|(at, _)| at as u64);
+                (at, Some(object))
+            }
+            _ => (None, None),
+        };
+        // A copy on the GPU wrote it (`VICTORY_GPU_FILLED`: GPU-filled
+        // now), or the host renders to it: never brought up to date from
+        // title memory by the looks.
+        crate::relook::classify(
+            at,
+            texture,
+            e,
+            &crate::texture::host_wrote,
+            &|t| crate::resource::title_fills(t as This),
+            &|at, len| crate::texture::mapped_bytes(at as *const u8, len as usize),
+        )
+    };
+    let mut read = |e: &crate::relook::Entry, window: crate::relook::Window| match window {
+        crate::relook::Window::Print => crate::texture::fingerprint_and_zeros(e.at, e.len),
+        crate::relook::Window::Spot(spot) => (crate::relook::spot_print(e.at, e.len, spot), false),
+    };
+    // A find put back in the queue is one more find of the slot's for the
+    // pop-out census's live class (`crate::popout::found_put_back`): a
+    // change of the write it was called done as, not a title write.
+    let mut again = |index: u32, e: &crate::relook::Entry, print: u64| {
+        let write = host.texture_slot_again(index, frame, (e.at, e.len), print, e.uploaded);
+        if let Some(write) = write
+            && crate::popout::on()
+        {
+            let object = matches!(heap.handle(index).and_then(view), Some(View::Shader(..)));
+            crate::popout::found_put_back(index, e.write, write, frame, object);
+        }
+        write.is_some()
+    };
+    let sampled = |index: u32| crate::feedback::sampled_within(index, crate::relook::SAMPLED_FRAMES);
+    // `VICTORY_TEXTURE_SWAP`: a slot keeping its old copy is not read.
+    let swapping = |index: u32| host.swap_pending(index);
+    let bytes = if full {
+        0
+    } else {
+        crate::relook::census_turn(frame, crate::relook::Hooks {
+            queued: &|index| host.texture_slot_queued(index, frame),
+            probe: &probe,
+            sampled: &sampled,
+            read: &mut read,
+            again: &mut again,
+            swapping: &swapping,
+        })
+    };
+    static GAUGED: AtomicU64 = AtomicU64::new(0);
+    if frame >= GAUGED.load(Ordering::Relaxed) {
+        GAUGED.store(frame + 128, Ordering::Relaxed);
+        let (now, past) = host.texture_slots_printed(crate::relook::BLANK, RECHECK_FRAMES.len() as u8);
+        crate::relook::gauge(now, past);
+    }
+    bytes
 }
 
 /// Texture feedback's pass mark, once a frame (with
@@ -1965,6 +2116,7 @@ impl State {
     /// False if the draw or dispatch must not run: a root SRV it reads
     /// could not be given a view.
     pub(crate) fn bind(&mut self, list: &HostList, p: &HostPipeline, compute: bool) -> bool {
+        crate::host::ending_guard(victory_loader::ending::Site::Bind);
         let l = &list.list;
         // What it writes, the indirect clamp after it waits for.
         if compute || p.stages.iter().any(|stage| stage.translated().stores) {
@@ -2758,7 +2910,7 @@ impl State {
             // Whether the device was there before the pass: a view that removes
             // it is named below.
             static GONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-            let mut alive = !GONE.load(Ordering::Relaxed) && crate::descriptor::host::device_removed().is_none();
+            let alive = !GONE.load(Ordering::Relaxed) && crate::descriptor::host::device_removed().is_none();
             for (n, &index) in slots.iter().enumerate() {
                 ranges.remove(&index);
                 let Some(handle) = heap.handle(index) else {
@@ -2772,7 +2924,6 @@ impl State {
                     && n % 64 == 63
                     && let Some(why) = crate::descriptor::host::device_removed()
                 {
-                    alive = false;
                     GONE.store(true, Ordering::Relaxed);
                     let last: Vec<String> = slots[n - 63..=n]
                         .iter()
@@ -2781,6 +2932,9 @@ impl State {
                         .collect();
                     tracing::error!(why, slot = index, "the host device went while buffer views of the heap were made; one of: {last:#?}");
                     crate::host::log_removal_context();
+                    // The run ends here (`crate::host::fail`), not after
+                    // more calls into the lost device.
+                    crate::host::fail(format_args!("the host device went while buffer views of the heap were made"));
                 }
                 // The copy the slot shows (`buffer_copy`), not the one the
                 // view's range alone would find; a slot that shows another
@@ -3050,6 +3204,12 @@ impl State {
         if standin {
             host.standin_finish(frame);
         }
+        // `VICTORY_TEXTURE_SWAP` (`crate::swap`): slots that kept their old
+        // copy change over to the new one once its upload has run.
+        let swap = crate::swap::on();
+        if swap {
+            host.swap_finish(frame);
+        }
         // No more of them are made while the card has no room
         // (`resource::room_balance`): by what is alive now, not by what was
         // ever staged (4 GB in all, after which later textures stayed empty
@@ -3064,8 +3224,10 @@ impl State {
         let mut left = balance.left;
         let room = left > 0;
         let make_room = crate::room::on();
-        // The bytes the slots refused for want of room would take.
+        // The bytes the slots refused for want of room would take, and of
+        // them those of slots read lately (`crate::room::lately`).
         let mut wanted = 0u64;
+        let mut read_wanted = 0u64;
         if !room {
             HEAP_TEXTURES_FULL.fetch_add(1, Ordering::Relaxed);
             once!("textures picked by index: the card has no room for more; they wait");
@@ -3125,6 +3287,21 @@ impl State {
         let unbounded = false;
         let (due, census, ahead, seen_ahead) =
             host.texture_slots_due(frame, if unbounded { usize::MAX } else { 4096 });
+        // The due slots by age and by whether they were read lately, once in
+        // `AGES_FRAMES` frames (`crate::room::lately`): a walk of the whole
+        // queue, tens of thousands of slots after a cut.
+        {
+            const AGES_FRAMES: u64 = 30;
+            static AGES_FRAME: AtomicU64 = AtomicU64::new(u64::MAX);
+            let last = AGES_FRAME.load(Ordering::Relaxed);
+            if frame.abs_diff(last) >= AGES_FRAMES
+                && AGES_FRAME.compare_exchange(last, frame, Ordering::Relaxed, Ordering::Relaxed).is_ok()
+            {
+                for (count, now) in crate::room::lately::DUE_AGES.iter().zip(host.texture_due_ages(frame)) {
+                    count.store(now, Ordering::Relaxed);
+                }
+            }
+        }
         // Texture feedback: what the slots shaders were last seen reading
         // are here, for its log line.
         crate::feedback::census(|slots| host.feedback_census(slots, frame));
@@ -3183,10 +3360,42 @@ impl State {
         let began = std::time::Instant::now();
         let pass = |i: usize| HEAP_PASS[i].fetch_add(1, Ordering::Relaxed);
         pass(HEAP_PASS_PASSES);
+        // Blank sources (`crate::relook`): told apart while watched, looked
+        // at until filled with the rule; the census's looks of the frame,
+        // and the queue's blank slots every 128 frames.
+        let (watching, relook) = (crate::relook::watching(), crate::relook::on());
+        if watching {
+            // The looks at slots called done take of the pass's bytes and
+            // time, and none once those are spent.
+            let full = !unbounded && SPENT.load(Ordering::Relaxed) >= bytes_at_most;
+            SPENT.fetch_add(relook_frame(heap, host, frame, full), Ordering::Relaxed);
+        }
+        // The slots refused for want of room, and whether each was read
+        // lately, counted after the pass (`crate::room::lately::refused`).
+        let mut refused_slots: Vec<(u32, bool)> = Vec::new();
         for (n, (index, write, class)) in due.into_iter().enumerate() {
             if !unbounded && (SPENT.load(Ordering::Relaxed) >= bytes_at_most || began.elapsed() > span) {
                 pass(HEAP_PASS_STOPPED);
                 break;
+            }
+            // A look of the rule's own at a blank source (`crate::relook`)
+            // over the frame's caps: put off, and neither served nor noted
+            // as served.
+            let checked = host.texture_slot_checked(index);
+            if let Some((at, len, print, looks, uploaded)) = checked
+                && let Some(due) = crate::relook::put_off_before(
+                    relook,
+                    &RECHECK_FRAMES,
+                    print,
+                    looks,
+                    len,
+                    frame,
+                    index,
+                    &mut |bytes| crate::relook::take(frame, bytes),
+                )
+            {
+                host.texture_slot_relook(index, write, due, (at, len), print, looks, uploaded);
+                continue;
             }
             pass(HEAP_PASS_SERVED + class);
             if n < ahead {
@@ -3216,18 +3425,67 @@ impl State {
             // first look for the rest of the run. The look reads 48 KiB;
             // only a changed texture is uploaded again.
             // `VICTORY_HEAP_RECHECK=0`: uploaded once, as before.
-            if let Some((at, len, print, looks, uploaded)) = host.texture_slot_checked(index) {
-                if crate::texture::fingerprint(at, len) == print {
-                    HEAP_TEXTURES_RECHECKED[0].fetch_add(1, Ordering::Relaxed);
-                    match RECHECK_FRAMES.get(usize::from(looks) + 1) {
-                        Some(wait) => {
-                            host.texture_slot_recheck(index, write, frame + wait, (at, len), print, looks + 1, uploaded)
+            // A slot whose source read blank at the upload has those looks
+            // too, and past them is looked at for as long as it stays so
+            // (`crate::relook`, `VICTORY_TEXTURE_RELOOK=1`), within a cap a
+            // frame.
+            if watching {
+                crate::relook::census_served(std::ptr::from_ref(host) as usize, index);
+            }
+            if let Some((at, len, print, looks, uploaded)) = checked {
+                let now = if watching {
+                    crate::texture::fingerprint_and_zeros(at, len)
+                } else {
+                    (crate::texture::fingerprint(at, len), false)
+                };
+                let age = frame.saturating_sub(uploaded);
+                use crate::relook::Step;
+                match crate::relook::decide(relook, watching, &RECHECK_FRAMES, print, looks, frame, now, most) {
+                    Step::Again { due, looks, served, still_blank } => {
+                        if let Some(past) = still_blank {
+                            crate::relook::still_blank(past);
                         }
-                        None => host.texture_slot_done(index, write, None),
+                        HEAP_TEXTURES_RECHECKED[0].fetch_add(1, Ordering::Relaxed);
+                        // Where the schedule would have called it done, the
+                        // pass no longer serves it as far as room goes.
+                        if served {
+                            host.texture_slot_recheck(index, write, due, (at, len), print, looks, uploaded);
+                        } else {
+                            host.texture_slot_relook(index, write, due, (at, len), print, looks, uploaded);
+                        }
+                        continue;
                     }
-                    continue;
+                    Step::Done { blank } => {
+                        HEAP_TEXTURES_RECHECKED[0].fetch_add(1, Ordering::Relaxed);
+                        if blank {
+                            crate::relook::still_blank(false);
+                            crate::relook::count(crate::relook::DONE_BLANK, 1);
+                        }
+                        crate::relook::census_done(
+                            std::ptr::from_ref(host) as usize,
+                            index,
+                            (at, len),
+                            print,
+                            frame,
+                            uploaded,
+                            write,
+                        );
+                        host.texture_slot_done(index, write, None);
+                        continue;
+                    }
+                    // Found filled: counted once; the upload below may wait.
+                    Step::Changed { found: Some((found, past)) } => {
+                        crate::relook::found_filled(age, past);
+                        host.texture_slot_reprint(index, write, found);
+                    }
+                    Step::Changed { found: None } => {}
                 }
                 let n = HEAP_TEXTURES_RECHECKED[1].fetch_add(1, Ordering::Relaxed);
+                // The pop-out census's live class (`crate::popout`).
+                if crate::popout::on() {
+                    let object = matches!(heap.handle(index).and_then(crate::descriptor::view), Some(View::Shader(..)));
+                    crate::popout::found_changed(index, write, frame, object);
+                }
                 if n < 200 || n.is_multiple_of(1000) {
                     tracing::warn!(
                         slot = index,
@@ -3341,6 +3599,8 @@ impl State {
             let mut small = false;
             // Seen read lately, for the sizing (`crate::feedback::seen_size`).
             let seen_slot = size && (seen || crate::feedback::sampled_within(index, seen_frames));
+            // The same with feedback on, sizing or not, for the counts.
+            let read_lately = crate::room::lately::read(index, seen);
             if !fits {
                 let has_its_texture = reupload_when_full()
                     && heap.handle(index).is_some_and(|handle| host.texture_slot_made_from(index, handle));
@@ -3361,7 +3621,11 @@ impl State {
                         if seen_slot {
                             seen_wanted = seen_wanted.saturating_add(bytes.unwrap_or(0));
                         }
+                        if read_lately {
+                            read_wanted = read_wanted.saturating_add(bytes.unwrap_or(0));
+                        }
                     }
+                    refused_slots.push((index, read_lately));
                     refused += 1;
                     if refused == 1 {
                         pass(HEAP_PASS_REFUSING);
@@ -3467,6 +3731,7 @@ impl State {
                 }
             }) {
                 refused += 1;
+                refused_slots.push((index, read_lately));
                 pass(HEAP_PASS_REFUSED);
                 pass(HEAP_PASS_REFUSED_BY + class);
                 if seen {
@@ -3530,7 +3795,10 @@ impl State {
                 let text: String = format!("{view:?}").chars().take(300).collect();
                 tracing::error!(why, slot = index, "the host device went while textures picked by index were made ready; last: {text}");
                 crate::host::log_removal_context();
-                return;
+                // The run ends here (`crate::host::fail`): run xr's
+                // recording thread went on into SetDescriptorHeaps and
+                // faulted in the driver.
+                crate::host::fail(format_args!("the host device went while textures picked by index were made ready"));
             }
             let (bytes, whole) = crate::texture::staged(resource).unwrap_or((0, true));
             // Not all of it there: looked at again next frame, and from
@@ -3550,11 +3818,17 @@ impl State {
                 // next draw that reads the texture through a table stage,
                 // detile and upload all of it once more.
                 HEAP_TEXTURES_TABLED.fetch_add(1, Ordering::Relaxed);
+                if watching {
+                    crate::relook::tabled(std::ptr::from_ref(host) as usize, index);
+                }
                 // Its upload is on `list` (`readable`) or on one submitted
                 // before it: a slot showing a stand-in switches once this
                 // list's submission has run.
                 if standin {
                     host.standin_switch(list, index);
+                }
+                if swap {
+                    host.swap_switch(list, index);
                 }
                 host.texture_slot_done(index, write, again);
                 continue;
@@ -3584,21 +3858,51 @@ impl State {
             HEAP_TEXTURE_BYTES.fetch_add(bytes, Ordering::Relaxed);
             HEAP_TEXTURES.fetch_add(1, Ordering::Relaxed);
             pass(HEAP_PASS_UPLOADED + class);
+            // One the looks at slots called done put back (`crate::relook`):
+            // a copy was recorded when the upload made a staging buffer
+            // (`bytes`; none when `crate::texture::upload` found the texture
+            // host-written, used on the list already, or all GPU-filled).
+            if watching {
+                crate::relook::uploaded(std::ptr::from_ref(host) as usize, index, bytes > 0, frame);
+            }
+            // The slot showed a stand-in, which switches to this copy.
+            let over_standin = watching && standin && host.standins_among(&[index]) > 0;
             if standin {
                 host.standin_switch(list, index);
             }
+            if swap {
+                host.swap_switch(list, index);
+            }
             if let Some(frames) = host.texture_slot_uploaded(index, write, frame) {
                 pass(HEAP_PASS_WAITS + crate::descriptor::host::wait_class(frames));
+                crate::room::lately::uploaded(frames, read_lately);
             }
             match memory {
-                // Whole and uploaded: looked at again (see above).
+                // Whole and uploaded: looked at again (see above). A source
+                // blank where the fingerprint reads keeps the blank print
+                // while watched (`crate::relook`).
                 Some((at, len)) => {
-                    let print = crate::texture::fingerprint(at, len);
+                    let (print, blank) = if watching {
+                        crate::texture::fingerprint_and_zeros(at, len)
+                    } else {
+                        (crate::texture::fingerprint(at, len), false)
+                    };
+                    if blank {
+                        use crate::relook::{BLANK_OBJECT, BLANK_OVER_STANDIN, BLANK_PLACED, count};
+                        let placed = matches!(heap.handle(index).and_then(crate::descriptor::view), Some(View::Placed(..)));
+                        count(if placed { BLANK_PLACED } else { BLANK_OBJECT }, 1);
+                        if over_standin {
+                            count(BLANK_OVER_STANDIN, 1);
+                        }
+                    }
+                    // Its first look at the schedule's frame, rule or not.
+                    let print = crate::relook::upload_print(print, blank);
                     host.texture_slot_recheck(index, write, frame + RECHECK_FRAMES[0], (at, len), print, 0, frame);
                 }
                 None => host.texture_slot_done(index, write, again),
             }
         }
+        crate::room::lately::refused(frame, &refused_slots);
         // Copies made small of slots seen read made whole with what is
         // left under the line (`crate::feedback::seen_upgrade`), once a
         // frame; and the upgrades whose upload has run put in place.
@@ -3639,11 +3943,12 @@ impl State {
             use crate::room::{MADE, MADE_WANTED};
             MADE[MADE_WANTED].fetch_add(wanted, Ordering::Relaxed);
             if crate::room::once_in(frame) {
+                crate::room::lately::room_asked(wanted, read_wanted.min(wanted));
                 let wanted = wanted.min(per_frame);
                 if seen_wanted > 0 {
                     crate::feedback::SEEN[crate::feedback::SEEN_WANTED].fetch_add(seen_wanted, Ordering::Relaxed);
                 }
-                host.make_room(balance, wanted, wanted, frame, seen_wanted.min(wanted));
+                host.make_room(balance, wanted, wanted, frame, seen_wanted.min(wanted), read_wanted.min(wanted));
             }
         }
     }
@@ -3760,9 +4065,14 @@ impl State {
         }
         #[cfg(feature = "diagnostics")]
         self.light_before(list);
-        // SAFETY: an open list with everything set.
-        unsafe { list.list.Dispatch(x, y, z) };
-        DISPATCHED.fetch_add(1, Ordering::Relaxed);
+        // A zero count runs nothing: not sent with the launch guard; one
+        // out of range is sent as before (counted either way).
+        if launch_sent([x, y, z], false) {
+            crate::launches::note(list, crate::launches::Kind::Dispatch, self.pipeline, [x, y, z]);
+            // SAFETY: an open list with everything set.
+            unsafe { list.list.Dispatch(x, y, z) };
+            DISPATCHED.fetch_add(1, Ordering::Relaxed);
+        }
         #[cfg(feature = "diagnostics")]
         {
             self.light_noted(list, true, None);
@@ -4915,9 +5225,12 @@ impl State {
         }
     }
 
-    /// Runs a mesh dispatch of `x` groups on the host (the title's mesh
-    /// programs are one-dimensional).
-    pub(crate) fn dispatch_mesh(&mut self, list: &HostList, x: u32) {
+    /// Runs a mesh dispatch of `groups` on the host, as `x` by 1 by 1 (the
+    /// title's mesh programs are one-dimensional; a y or z other than 1 is
+    /// warned of once, `list.rs`); with the launch guard one of 0 groups in
+    /// x is not sent ([`unfit_sent`]).
+    pub(crate) fn dispatch_mesh(&mut self, list: &HostList, groups: [u32; 3]) {
+        let x = groups[0];
         self.draw_ends_window();
         #[cfg(feature = "diagnostics")]
         self.trace("mesh", x, 0);
@@ -4934,8 +5247,12 @@ impl State {
                         self.dump_ped_albedo(list, &format!("mesh {x}"));
                     }
                     self.mesh_scissor(list, true);
-                    // SAFETY: an open list with everything set.
-                    unsafe { l6.DispatchMesh(x, 1, 1) };
+                    // Judged as sent: x by 1 by 1, as before, whatever y and z.
+                    if launch_sent([x, 1, 1], true) {
+                        crate::launches::note(list, crate::launches::Kind::Mesh, self.pipeline, [x, 1, 1]);
+                        // SAFETY: an open list with everything set.
+                        unsafe { l6.DispatchMesh(x, 1, 1) };
+                    }
                     self.mesh_scissor(list, false);
                     #[cfg(feature = "diagnostics")]
                     {
@@ -5348,6 +5665,14 @@ impl State {
                             host.texture_slot_tabled(title + k, kind.is_some());
                             if kind.is_some() {
                                 host.mirror(title + k, table + u64::from(k) * 32, true);
+                                // `VICTORY_TEXTURE_SWAP`: a stand-in or an
+                                // old copy the slot keeps changes over once
+                                // this list, which uploads the texture
+                                // (`readable` above), has run.
+                                if crate::swap::on() {
+                                    host.standin_switch(list, title + k);
+                                    host.swap_switch(list, title + k);
+                                }
                             }
                         }
                     }
@@ -6122,6 +6447,7 @@ impl State {
         if kind == DISPATCH {
             self.light_before(list);
         }
+        crate::launches::note(list, crate::launches::Kind::Indirect(kind, max), self.pipeline, [0; 3]);
         // SAFETY: an open list with everything set; the scratch buffer and
         // host copies are kept alive by the list, and the signature is cached.
         unsafe {
@@ -6340,9 +6666,10 @@ fn readable_on(list: &HostList, kind: ResourceType, view: &View, copy: Option<Vi
         (View::Shader(resource, _), ResourceType::Srv) => {
             // A view the title placed, in another format, in the memory of
             // a texture the host writes: that texture's texels, copied on
-            // the host (title memory does not have them).
+            // the host (title memory does not have them). The source is
+            // held while the copy is recorded (the list holds it after).
             let aliased = crate::resource::alias_of(*resource as This)
-                .is_some_and(|source| crate::texture::alias(list, *resource as This, source));
+                .is_some_and(|source| crate::texture::alias(list, *resource as This, source.this()));
             if !aliased
                 && let Some(t) = crate::resource::host_resource(*resource as This)
                 && crate::texture::title_written(t)
@@ -7341,5 +7668,48 @@ mod census_tests {
         assert_eq!(census_match(&spans, None, Some((0x4800, 0))), None);
         // A target of no known memory matches only as the object.
         assert_eq!(census_match(&spans, None, Some((0, 0x10))), None);
+    }
+}
+
+#[cfg(test)]
+mod launch_tests {
+    use super::unfit;
+
+    /// A direct launch with a zero count, or past 65,535 groups a
+    /// dimension (a mesh dispatch also past 2^22 in all), is unfit, by
+    /// kind; any other is sent.
+    #[test]
+    fn zero_and_out_of_range_launches_are_unfit() {
+        assert_eq!(unfit([1, 1, 1], false), None);
+        assert_eq!(unfit([2590, 800, 30], false), None);
+        assert_eq!(unfit([65535, 65535, 65535], false), None);
+        assert_eq!(unfit([0, 1, 1], false), Some(0));
+        assert_eq!(unfit([4, 0, 1], false), Some(0));
+        assert_eq!(unfit([4, 1, 0], false), Some(0));
+        assert_eq!(unfit([65536, 1, 1], false), Some(1));
+        assert_eq!(unfit([1, 1, u32::MAX], false), Some(1));
+        // Mesh dispatches: the title's are x by 1 by 1.
+        assert_eq!(unfit([39, 1, 1], true), None);
+        assert_eq!(unfit([0, 1, 1], true), Some(2));
+        assert_eq!(unfit([39, 0, 1], true), Some(2));
+        assert_eq!(unfit([65536, 1, 1], true), Some(3));
+        assert_eq!(unfit([65535, 64, 1], true), None);
+        assert_eq!(unfit([65535, 65, 1], true), Some(3));
+        // A zero is a zero whatever else is out of range.
+        assert_eq!(unfit([u32::MAX, 0, u32::MAX], true), Some(2));
+    }
+
+    /// With the launch guard only a zero count is held back; one out of
+    /// range is sent as it was before the guard; without it all are sent.
+    #[test]
+    fn only_a_zero_count_is_held_back() {
+        use super::unfit_sent;
+        for mesh in [false, true] {
+            for (groups, guarded) in [([1, 1, 1], true), ([0, 1, 1], false), ([7, 0, 3], false), ([65536, 1, 1], true), ([70000, 70000, 1], true)] {
+                let why = unfit(groups, mesh);
+                assert_eq!(unfit_sent(why, true), guarded, "{groups:?} mesh {mesh}");
+                assert!(unfit_sent(why, false), "{groups:?} mesh {mesh}");
+            }
+        }
     }
 }

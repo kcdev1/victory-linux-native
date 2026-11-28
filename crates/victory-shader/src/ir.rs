@@ -21,7 +21,8 @@ use crate::gfx10::{self, Fields, Flow, Instruction, Operand};
 /// One register dword. Scalar codes as in [`Operand::Scalar`]: 0-105 SGPRs,
 /// 106/107 VCC, 108-123 trap temporaries, 124 M0, 126/127 EXEC. Codes from
 /// [`PARKED`] up are scalars the compiler parked in VGPR lanes (`unspill`):
-/// no machine instruction names them.
+/// no valid machine instruction names them (a malformed one can, through
+/// an 8-bit destination field: see [`Operand::Scalar`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Reg {
     S(u8),
@@ -449,6 +450,20 @@ fn place_parts(list: &mut Vec<gfx10::Instruction>, h: &Hosted) -> Result<(), Sha
     Ok(())
 }
 
+/// The scalar codes a parked scalar may take (`unspill`), of those a
+/// program names (`used`): the user SGPRs below 105, the trap temporaries
+/// and the codes from [`PARKED`] up to 254 that it does not name. A code
+/// past the machine's is named by no real program, but an operand field
+/// of 8 bits can name one (a compare's VOP3 destination), and a parked
+/// scalar given it would read and write the same register.
+fn spare_codes(used: &[bool; 256]) -> [bool; 256] {
+    let mut free = [false; 256];
+    for c in (0..105).chain(108..=123).chain(usize::from(PARKED)..255) {
+        free[c] = !used[c];
+    }
+    free
+}
+
 /// Scalar registers the compiler parked in lanes of a VGPR, as scalar moves.
 ///
 /// When it runs out of SGPRs the console compiler saves one in a lane of a
@@ -457,7 +472,7 @@ fn place_parts(list: &mut Vec<gfx10::Instruction>, h: &Hosted) -> Result<(), Sha
 /// of those two forms with a constant lane is such a store: lane K of it is a
 /// scalar register by another name. Each (VGPR, lane) gets a register code
 /// the program does not use (the trap temporaries first, then SGPRs it never
-/// names, then codes from [`PARKED`] up, which no machine word can hold), and
+/// names, then codes from [`PARKED`] up, which no 7-bit field can hold), and
 /// the save and the restore become `s_mov_b32` to and from it. Returns those
 /// moves (index in `list`, destination code, source code) in order, for
 /// `build` to put the codes into the decoded fields. They are then copies for
@@ -500,7 +515,9 @@ fn unspill(
     // per instruction the scalar codes it writes.
     let mut stores = [false; 256];
     let mut other = [false; 256];
-    let mut used = [false; 128];
+    // By every scalar code an operand can hold: a compare's VOP3 form names
+    // its destination with all 8 bits of the field, up to 255.
+    let mut used = [false; 256];
     let mut parks: Vec<Option<(bool, u8, u8, u32)>> = Vec::with_capacity(list.len());
     let mut written: Vec<Vec<u8>> = Vec::with_capacity(list.len());
     let mut read: Vec<Vec<u8>> = Vec::with_capacity(list.len());
@@ -626,14 +643,11 @@ fn unspill(
     // Codes for the parked scalars: the trap temporaries (108..=123), then
     // user SGPRs the program never names, from the top, then the codes past
     // the machine's (`PARKED`..=254; 255 stays unused so that the code after a
-    // parked one always exists). A material resolve program parks up to 63
-    // scalars and leaves about 20 machine codes unused.
+    // parked one always exists), each only if the program does not name it
+    // ([`spare_codes`]). A material resolve program parks up to 63 scalars and
+    // leaves about 20 machine codes unused.
     let past = usize::from(PARKED);
-    let mut free = [false; 256];
-    for c in (0..105).chain(108..=123) {
-        free[c] = !used[c];
-    }
-    free[past..255].fill(true);
+    let mut free = spare_codes(&used);
     let mut codes: Vec<((u8, u32), u8)> = Vec::new();
     for &(reg, lane) in &pairs {
         let at = (108..123).chain((0..104).rev()).chain(past..254).find(|&c| free[c] && free[c + 1]);
@@ -2350,5 +2364,46 @@ mod tests {
         assert_eq!(header.insts[0].read(Reg::S(2)), Some(lp_s2));
         assert_eq!(exit.insts[0].read(Reg::S(1)), Some(next_s1));
         assert_eq!(exit.insts[0].read(Reg::S(2)), Some(lp_s2));
+    }
+
+    /// A compare in its VOP3 form names its destination with the field's
+    /// 8 bits: codes up to 255, past the machine's 128, which the search for
+    /// parking registers once kept in a table of 128 (an index out of
+    /// bounds). The codes at both ends of the range build; a pair that
+    /// would end past 255 is refused.
+    #[test]
+    fn compare_destinations_up_to_code_255_build() {
+        // v_cmp_eq_u64_e64 s<code>, s[12:13], v[4:5]
+        let cmp = |code: u32| [0xD4E2_0000 | code, 0x0002_080C, S_ENDPGM];
+        let cases = [(127, false), (128, false), (200, false), (255, false), (128, true), (254, true)];
+        for (code, wave64) in cases {
+            let p = build_words(&cmp(code), wave64);
+            let insts = &p.blocks[0].insts;
+            assert!(insts[0].write(Reg::S(code as u8)).is_some(), "s{code}, wave64 {wave64}");
+            if wave64 {
+                assert!(insts[0].write(Reg::S(code as u8 + 1)).is_some(), "s{code}, wave64");
+            }
+        }
+        let code: Vec<u8> = cmp(255).iter().flat_map(|w| w.to_le_bytes()).collect();
+        assert!(build(&code, true, 256).is_err(), "s[255:256] does not exist");
+    }
+
+    /// Parked scalars take only codes the program does not name, past the
+    /// machine's too; 255 is never one (the code after a parked one must
+    /// exist), nor VCC, M0 or EXEC.
+    #[test]
+    fn parked_scalars_take_only_codes_the_program_does_not_name() {
+        let mut used = [false; 256];
+        for c in [0, 104, 108, 128, 200, 254] {
+            used[c] = true;
+        }
+        let free = spare_codes(&used);
+        for c in [0, 104, 108, 128, 200, 254, 255, 105, 106, 107, 124, 125, 126, 127] {
+            assert!(!free[c], "code {c}");
+        }
+        for c in [1, 103, 109, 123, 129, 199, 201, 253] {
+            assert!(free[c], "code {c}");
+        }
+        assert_eq!(free.iter().filter(|&&f| f).count(), 105 + 16 + 127 - 6);
     }
 }

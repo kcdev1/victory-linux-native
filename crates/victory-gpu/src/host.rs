@@ -10,7 +10,9 @@
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Mutex, OnceLock};
 
-use victory_shader::emit::ours::{CLAMP_ALL_WORDS, CLAMP_NOTES, CLAMP_TALLY_AT, CLAMP_TALLY_WORDS, CLAMP_WAVE_AT};
+use victory_shader::emit::ours::{
+    CLAMP_ALL_WORDS, CLAMP_NOTES, CLAMP_TALLY_AT, CLAMP_TALLY_WORDS, CLAMP_WAVE_AT, CLAMP_ZERO_AT, CLAMP_ZERO_NOTES,
+};
 use windows::Win32::Foundation::{HANDLE, RECT};
 #[cfg(windows)]
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
@@ -910,6 +912,7 @@ fn card_clock_watch(clock: &'static CardClock) {
     };
     let mut seen = 0;
     loop {
+        ending_guard(victory_loader::ending::Site::Watches);
         let target = {
             let mut state = clock.state.lock().unwrap_or_else(|e| e.into_inner());
             while state.0 == seen {
@@ -1070,12 +1073,30 @@ pub fn on_failure(report: fn(&str) -> !) {
 /// Ends the run on a host GPU failure: what failed, the removal reason and
 /// the debug layer's first error, if any (`VICTORY_D3D12_DEBUG=1` in a
 /// diagnostics build names the command).
+///
+/// The one ending of the process (`victory_loader::ending`): the first
+/// thread here latches and writes the line; a second finder parks without a
+/// line, and the paths into the host device taken every frame park at
+/// their entry once latched ([`ending_guard`]; the ones that do not are
+/// named in `victory_loader::ending`). The line ends with how many threads the
+/// latch stopped, a moment later. Runs xa and xr: the relay's ending ran
+/// while two title threads were in the driver, which faulted.
 pub(crate) fn fail(what: std::fmt::Arguments) -> ! {
+    use victory_loader::ending;
+    if !ending::latch(false) {
+        ending::park(ending::Site::Finder);
+    }
+    // If a lock this thread needs is held by a parked thread, the run still
+    // ends.
+    ending::backstop(10);
     let mut text = what.to_string();
     if let Some(host) = host() {
         // SAFETY: a plain query.
         if let Err(e) = unsafe { host.device.GetDeviceRemovedReason() } {
-            text.push_str(&format!("; device removed: {e}"));
+            ending::found_removed();
+            // SAFETY: a plain query.
+            let completed = unsafe { host.fence.GetCompletedValue() };
+            text.push_str(&format!("; device removed: {e}; {}", loss_text(completed)));
             log_removal_context();
         }
         match host.log_messages() {
@@ -1086,6 +1107,11 @@ pub(crate) fn fail(what: std::fmt::Arguments) -> ! {
             None => {}
         }
     }
+    // The threads that reach a guard meanwhile park there; a call already
+    // in the driver that faults ends with the loss's status (the signal
+    // handler waits for this line).
+    std::thread::sleep(std::time::Duration::from_millis(ENDING_SETTLE_MS));
+    text.push_str(&format!("; host GPU ending: {}", ending::stopped_text()));
     tracing::error!("{text}");
     // Tests have no log: the reason goes to their output.
     #[cfg(test)]
@@ -1094,6 +1120,18 @@ pub(crate) fn fail(what: std::fmt::Arguments) -> ! {
         Some(report) => report(&text),
         None => std::process::abort(),
     }
+}
+
+/// How long the ending waits, after the latch, for the other threads to
+/// reach a guard before it counts them (milliseconds).
+const ENDING_SETTLE_MS: u64 = 200;
+
+/// At the entry of a path into the host device: parks the thread for good
+/// once a host GPU failure is being ended ([`fail`]); one atomic load
+/// while running.
+#[inline]
+pub(crate) fn ending_guard(site: victory_loader::ending::Site) {
+    victory_loader::ending::guard(site);
 }
 
 /// The host GPU, created on first use; `None` without one (a run then
@@ -1495,6 +1533,10 @@ pub(crate) struct HostList {
     /// data without marker texts), with the host GPU range a copy reads.
     #[cfg(feature = "diagnostics")]
     notes: Mutex<Vec<Note>>,
+    /// Its last launches since its reset, for the line that says the host
+    /// device went ([`crate::launches`]).
+    #[cfg(feature = "diagnostics")]
+    launches: crate::launches::Shared,
     /// With `VICTORY_GPU_TIMING`: a GPU timestamp before each noted command
     /// and at the end, and where they are read back.
     #[cfg(feature = "diagnostics")]
@@ -2121,6 +2163,14 @@ static MESH_GROUPS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atom
 static CLAMP_NOTED: [std::sync::atomic::AtomicU64; CLAMP_NOTES.len() + 1] =
     [const { std::sync::atomic::AtomicU64::new(0) }; CLAMP_NOTES.len() + 1];
 
+/// Indirect dispatch and mesh dispatch records with a zero group count
+/// beside one that is not, since the last frame line, by
+/// `victory_shader::emit::ours::CLAMP_ZERO_NOTES` (from the lists' budget
+/// buffers, a run late); with `crate::indirect::launch_guard` each was
+/// written wholly empty.
+static CLAMP_ZEROS: [std::sync::atomic::AtomicU64; CLAMP_ZERO_NOTES.len()] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; CLAMP_ZERO_NOTES.len()];
+
 /// The tally of the list that charged the most since the last frame line
 /// (`crate::indirect::clamp_tally`): what it charged, then its tally words
 /// (`victory_shader::emit::ours::CLAMP_TALLY`); and the lists that spent
@@ -2159,6 +2209,40 @@ fn clamp_fullest_line() {
     );
 }
 
+/// The frame line of launches with a zero or out-of-range group count, a
+/// frame: the title's direct dispatches and mesh dispatches
+/// (`crate::draw::take_unfit`) and the indirect records the clamp found
+/// with a zero count beside one that is not ([`CLAMP_ZEROS`]); with
+/// `VICTORY_LAUNCH_GUARD` on (the default) none of them reached the driver
+/// as asked: the direct ones were not sent, the records were written
+/// (0, 0, 0). Taken.
+fn launch_guard_line(frames: f64) {
+    use std::fmt::Write;
+    let unfit = crate::draw::take_unfit();
+    let mut line = String::new();
+    for (why, n) in crate::draw::UNFIT_NOTES.iter().zip(unfit) {
+        let _ = write!(line, "{why} {:.1}; ", n as f64 / frames);
+    }
+    for (why, zeros) in CLAMP_ZERO_NOTES.iter().zip(&CLAMP_ZEROS) {
+        let _ = write!(line, "indirect {why} {:.1}; ", zeros.swap(0, Ordering::Relaxed) as f64 / frames);
+    }
+    let _ = write!(
+        line,
+        "dispatches of ours with a zero group count {:.1}; pipelines refused for a thread group the API does not allow \
+         (in all) {}; compute and mesh pipelines made with a thread group not read (in all, must be 0) {}; ",
+        crate::launches::take_ours_zero() as f64 / frames,
+        crate::pipeline::host::shapes_refused(),
+        crate::pipeline::host::shapes_unread()
+    );
+    let guard = if crate::indirect::launch_guard() {
+        "with a zero count none sent: direct ones and ours skipped, records written 0x0x0; out of range sent as before; \
+         the refused pipelines' launches dropped (VICTORY_LAUNCH_GUARD=1, the default)"
+    } else {
+        "all sent as asked, the pipelines made (VICTORY_LAUNCH_GUARD=0)"
+    };
+    tracing::info!("launches with a zero or out-of-range group count per frame: {line}{guard}");
+}
+
 /// The frame line's [`CLAMP_NOTED`]: records a frame by why, and the most
 /// one list charged; taken.
 fn clamp_noted_line(frames: f64) {
@@ -2172,6 +2256,7 @@ fn clamp_noted_line(frames: f64) {
         "indirect records cut or left empty per frame: {line}the most one list charged {most} (budget {})",
         1u64 << crate::indirect::budget_power()
     );
+    launch_guard_line(frames);
     let r = crate::indirect::READS.each_ref().map(|n| n.swap(0, Ordering::Relaxed) as f64 / frames);
     tracing::info!(
         "indirect executions per frame by where their records were clamped: {:.0} ahead in their \
@@ -3108,7 +3193,9 @@ unsafe fn card_dispatch_wide(list: &ID3D12GraphicsCommandList, constants: [u32; 
         // SAFETY: as the caller says.
         unsafe {
             list.SetComputeRoot32BitConstants(0, 6, part.as_ptr().cast(), 0);
-            list.Dispatch(part[3], 1, 1);
+            if crate::launches::ours_sent([part[3], 1, 1], "card compare (wide)") {
+                list.Dispatch(part[3], 1, 1);
+            }
         }
     }
 }
@@ -7853,6 +7940,20 @@ pub(crate) fn settle_now(why: usize) {
 pub(crate) fn settle_for_present() {
     settle_now(WHY_SYNC);
 }
+
+/// For the pause's counters (`crate::queue::hold_while_asked`): the
+/// submissions sent past the host fence's completed value, and those
+/// started and not finished (waited for).
+pub(crate) fn outstanding() -> (u64, u64) {
+    let unfinished = STARTED.load(Ordering::Relaxed).saturating_sub(FINISHED.load(Ordering::Relaxed));
+    let Some(host) = host() else {
+        return (0, unfinished);
+    };
+    // SAFETY: a plain query.
+    let completed = unsafe { host.fence.GetCompletedValue() };
+    let sent = if completed == u64::MAX { 0 } else { SIGNALLED.load(Ordering::Relaxed).saturating_sub(completed) };
+    (sent, unfinished)
+}
 pub(crate) fn settle_for_fence() {
     settle_now(WHY_FENCE);
 }
@@ -7882,6 +7983,7 @@ fn late_helper() {
         return;
     };
     loop {
+        ending_guard(victory_loader::ending::Site::Watches);
         let target = {
             let mut line = line();
             loop {
@@ -7962,6 +8064,164 @@ fn stall_limit() -> u64 {
         std::env::var("VICTORY_STALL_SECS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(10).max(1)
     });
     secs * 1000
+}
+
+/// The frame, the host fence and, in diagnostics builds, the first
+/// submission of title lists the card has not finished at `completed`
+/// with its lists' last launches ([`crate::launches`]): what the lines
+/// that say the host device went or stopped add.
+fn loss_text(completed: u64) -> String {
+    // A removed device may complete every fence (all ones): the value the
+    // loss watch saw last stands for it.
+    let (completed, how) = if completed == u64::MAX {
+        (LOSS_SEEN.load(Ordering::Relaxed), " (all ones now: the loss watch's last look, up to 1 s old)")
+    } else {
+        (completed, " (read now)")
+    };
+    let head = format!(
+        "frame {}; host fence completed {completed}{how}, last signalled {}; {}",
+        crate::frame::current(),
+        SIGNALLED.load(Ordering::Relaxed),
+        crate::queue::pause_since_text()
+    );
+    #[cfg(feature = "diagnostics")]
+    {
+        format!("{head}; {}", crate::launches::unfinished_text(completed))
+    }
+    #[cfg(not(feature = "diagnostics"))]
+    format!("{head}; a diagnostics build names the launches of the unfinished submission")
+}
+
+/// How long the host fence stands still, with submissions past it, before
+/// the loss watch says so and probes the device ([`loss_watch`]), in
+/// milliseconds. The host resets a device whose submission runs for about
+/// 2 s; the title's own hang watchdog ends the process about 30 s in.
+const LOSS_MS: u64 = 5_000;
+
+/// The host fence's value the loss watch saw last, all ones aside.
+static LOSS_SEEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Starts the loss watch ([`loss_watch`]) once, at the first submission,
+/// unless `VICTORY_LOSS_WATCH=0`.
+fn loss_watch_start() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        if std::env::var("VICTORY_LOSS_WATCH").as_deref() == Ok("0") {
+            return;
+        }
+        match std::thread::Builder::new().name("victory-loss-watch".into()).spawn(loss_watch) {
+            Ok(_) => tracing::info!(
+                secs = LOSS_MS / 1000,
+                "the host device is watched for loss and the host fence for standing still (VICTORY_LOSS_WATCH)"
+            ),
+            Err(e) => tracing::warn!(error = %e, "no thread to watch the host device: a loss may not be said"),
+        }
+    });
+}
+
+/// The loss watch, once a second: whether the host device was removed,
+/// said once in one line (the reason, then [`loss_text`]: the frame, the
+/// fence, the unfinished submission's lists and their last launches); and
+/// whether the host fence has stood still for [`LOSS_MS`] with
+/// submissions past it, said once a stretch, each stretch with a probe
+/// ([`loss_probe`], at most [`PROBES`] a process) that lets the runtime see
+/// a device the driver lost.
+///
+/// Why a probe: after the Xid 13 of sx1 (Series X, frame 1219) the fence
+/// stopped and nothing ever found the device removed. vkd3d-proton marks it
+/// so when a Vulkan call returns `VK_ERROR_DEVICE_LOST`; its fence waits
+/// have no timeout, the relay thread waited on the fence, the submitting
+/// thread behind it, so no call was made, and about 30 s later the title's
+/// own watchdog ended the process. The watch makes none of those waits and
+/// takes no lock they hold.
+fn loss_watch() {
+    let mut said_removed = false;
+    let (mut seen, mut since, mut said_stall) = (0u64, now_ms(), false);
+    loop {
+        std::thread::sleep(std::time::Duration::from_secs(1));
+        ending_guard(victory_loader::ending::Site::Watches);
+        let Some(host) = host() else { continue };
+        // SAFETY: plain queries.
+        let (completed, removed) = unsafe { (host.fence.GetCompletedValue(), host.device.GetDeviceRemovedReason()) };
+        if let Err(e) = removed {
+            if !said_removed {
+                said_removed = true;
+                tracing::error!("host GPU device lost: {e}; {}", loss_text(completed));
+                log_removal_context();
+            } else if !victory_loader::ending::ending() {
+                // A look later nobody has ended the run (the relay and the
+                // submitting thread may wait on fences that never come):
+                // the watch ends it, as any finder does.
+                fail(format_args!("host GPU device lost (found by the loss watch, nobody else ended the run)"));
+            }
+            continue;
+        }
+        LOSS_SEEN.store(completed, Ordering::Relaxed);
+        let now = now_ms();
+        let signalled = SIGNALLED.load(Ordering::Relaxed);
+        if completed != seen || signalled <= completed {
+            (seen, since, said_stall) = (completed, now, false);
+            continue;
+        }
+        let stood = now.saturating_sub(since);
+        if stood >= LOSS_MS && !said_stall {
+            said_stall = true;
+            let probed = loss_probe(host);
+            tracing::error!(
+                "host GPU stopped: the host fence has stood at {completed} for {:.1} s with {} submissions past it, and the \
+                 device is not reported removed; {}; {probed}",
+                stood as f64 / 1000.0,
+                signalled - completed,
+                loss_text(completed)
+            );
+        }
+    }
+}
+
+/// The device probes a process makes at most ([`loss_probe`]): each
+/// leaves a queue, allocator and list behind for good.
+const PROBES: u32 = 4;
+
+/// Once a stretch of the host fence standing still, at most [`PROBES`] a
+/// process: an empty list sent on a direct queue of its own, so that
+/// vkd3d-proton submits to Vulkan and, if the driver lost the device, sees
+/// `VK_ERROR_DEVICE_LOST` and marks it removed (the loss watch's next look
+/// says so). On a card that is only slow it runs at once and does nothing;
+/// a later stretch probes again, so a slow stretch first does not use the
+/// probe up. With `VKD3D_CONFIG` breadcrumbs or fault, vkd3d-proton's
+/// fences stay blocked after a loss: the line then still says the stretch.
+/// What was done, in words.
+fn loss_probe(host: &Host) -> &'static str {
+    static PROBED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    if PROBED.fetch_add(1, Ordering::Relaxed) >= PROBES {
+        return "the device was not probed: the probes a process makes were made";
+    }
+    // SAFETY: plain D3D12 object creation with valid descriptions; the
+    // list is closed empty and sent once, its objects kept for good.
+    let sent = unsafe {
+        (|| -> windows::core::Result<()> {
+            let queue: ID3D12CommandQueue = host.device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
+                Type: D3D12_COMMAND_LIST_TYPE_DIRECT,
+                ..Default::default()
+            })?;
+            let allocator: ID3D12CommandAllocator = host.device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)?;
+            let list: ID3D12GraphicsCommandList =
+                host.device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None)?;
+            list.Close()?;
+            queue.ExecuteCommandLists(&[Some(list.cast()?)]);
+            // Kept for good: letting a queue go waits for what it runs,
+            // which on a lost device may never end.
+            std::mem::forget((queue, allocator, list));
+            Ok(())
+        })()
+    };
+    match sent {
+        Ok(()) => "an empty list was sent on a queue of its own to probe the device (the next second's look says whether it was lost)",
+        Err(e) => {
+            tracing::warn!(error = %e, "the device probe could not be made");
+            "the device probe could not be made"
+        }
+    }
 }
 
 /// Starts the watchdog of waits that could hang the title
@@ -8225,6 +8485,7 @@ fn relay_worker() {
     };
     let mut fetch: Option<RelayFetch> = None;
     loop {
+        ending_guard(victory_loader::ending::Site::Relay);
         let next = {
             let mut line = line();
             loop {
@@ -9084,8 +9345,22 @@ impl Host {
         list.cast().ok()
     }
 
+    /// The host fence's completed value; a removed device's all ones is
+    /// the loss watch's last look instead ([`LOSS_SEEN`]), never more than
+    /// what completed (diagnostics: what the kept submissions may let go,
+    /// `crate::launches::Sends::push`).
+    #[cfg(feature = "diagnostics")]
+    fn completed_or_seen(&self) -> u64 {
+        // SAFETY: a plain query.
+        match unsafe { self.fence.GetCompletedValue() } {
+            u64::MAX => LOSS_SEEN.load(Ordering::Relaxed),
+            completed => completed,
+        }
+    }
+
     /// An allocator and a closed list for a prelude.
     fn make_prelude(&self) -> Option<Prelude> {
+        ending_guard(victory_loader::ending::Site::Lists);
         // SAFETY: plain object creation.
         let made: windows::core::Result<Prelude> = unsafe {
             (|| {
@@ -9109,6 +9384,7 @@ impl Host {
     }
 
     fn make_list(&self) -> windows::core::Result<HostList> {
+        ending_guard(victory_loader::ending::Site::Lists);
         // SAFETY: plain object creation.
         unsafe {
             let allocator: ID3D12CommandAllocator = self
@@ -9144,6 +9420,8 @@ impl Host {
                 _alive: Counted::new(),
                 #[cfg(feature = "diagnostics")]
                 notes: Mutex::default(),
+                #[cfg(feature = "diagnostics")]
+                launches: std::sync::Arc::default(),
                 #[cfg(feature = "diagnostics")]
                 stamps: OnceLock::new(),
             })
@@ -9556,7 +9834,9 @@ impl Host {
                                 continue;
                             }
                             list.SetComputeRoot32BitConstants(0, 6, constants.as_ptr().cast(), 0);
-                            list.Dispatch(run.pieces.div_ceil(64), 1, 1);
+                            if crate::launches::ours_sent([run.pieces.div_ceil(64), 1, 1], "card hash") {
+                                list.Dispatch(run.pieces.div_ceil(64), 1, 1);
+                            }
                         }
                         // The wide compare's own hashes of the same pieces
                         // (`card_hash_check`); the next copy sets the
@@ -9766,7 +10046,9 @@ impl Host {
                         list.SetComputeRoot32BitConstants(0, 6, constants.as_ptr().cast(), 0);
                         list.SetComputeRootShaderResourceView(1, r.shadow.buffer.GetGPUVirtualAddress());
                         list.SetComputeRootUnorderedAccessView(2, before.GetGPUVirtualAddress());
-                        list.Dispatch(r.span.pieces.div_ceil(64), 1, 1);
+                        if crate::launches::ours_sent([r.span.pieces.div_ceil(64), 1, 1], "card compare") {
+                            list.Dispatch(r.span.pieces.div_ceil(64), 1, 1);
+                        }
                         CARD_PASSES[2].fetch_add(1, Ordering::Relaxed);
                     }
                     // The wide compare of the same ranges, with its own
@@ -9811,7 +10093,9 @@ impl Host {
                                 [r.span.first, r.span.skew, size as u32, r.span.pieces, r.at * 4, plan.base * 4, GATHER_SLOTS, 0];
                             list.SetComputeRoot32BitConstants(0, 8, constants.as_ptr().cast(), 0);
                             list.SetComputeRootShaderResourceView(1, r.shadow.buffer.GetGPUVirtualAddress());
-                            list.Dispatch(r.span.pieces, 1, 1);
+                            if crate::launches::ours_sent([r.span.pieces, 1, 1], "card gather") {
+                                list.Dispatch(r.span.pieces, 1, 1);
+                            }
                         }
                     }
                     if work.local_differs.is_some() {
@@ -10384,6 +10668,8 @@ impl Host {
                     *submitted += 1;
                     self.queue.Signal(&self.fence, *submitted)?;
                     SIGNALLED.fetch_max(*submitted, Ordering::Relaxed);
+                    #[cfg(feature = "diagnostics")]
+                    crate::launches::sent_ours(*submitted, "a fetch of card pieces (copies only)", || self.completed_or_seen());
                     let was_working = working(false);
                     let _noted =
                         crate::stall::begin("the card to run a fetch of card pieces (host fence value)", *submitted);
@@ -10805,10 +11091,12 @@ impl Host {
     /// to be done once they have run comes back with the submission lock
     /// still held.
     fn submit<'a>(&'a self, runs: &[&HostList], late: bool, holder: usize) -> Option<(Held<'a>, Sent)> {
+        ending_guard(victory_loader::ending::Site::Submit);
         // Nothing goes to the card while the pause file is there, whoever
         // submits (`crate::queue::hold_while_asked`).
-        crate::queue::hold_while_asked();
+        crate::queue::hold_while_asked(crate::queue::PauseSite::Submit);
         stall_watch_start();
+        loss_watch_start();
         #[cfg(feature = "diagnostics")]
         let called = std::time::Instant::now();
         #[cfg(feature = "diagnostics")]
@@ -11034,6 +11322,8 @@ impl Host {
                 self.queue.Signal(&self.fence, *submitted)
             };
             SIGNALLED.fetch_max(*submitted, Ordering::Relaxed);
+            #[cfg(feature = "diagnostics")]
+            crate::launches::sent(*submitted, runs.iter().map(|l| l.launches.clone()), || self.completed_or_seen());
             self.card_sent();
             if let Err(e) = signalled {
                 fail(format_args!("a submission sent ahead could not be followed by a signal ({e})"));
@@ -11099,6 +11389,12 @@ impl Host {
                 self.card_sent();
                 working(false);
                 SIGNALLED.fetch_max(*submitted, Ordering::Relaxed);
+                // In groups (`VICTORY_GPU_TIMING`) each is one of `runs`.
+                #[cfg(feature = "diagnostics")]
+                {
+                    let sent = if groups.len() > 1 { runs.get(i..=i).unwrap_or(runs) } else { runs };
+                    crate::launches::sent(*submitted, sent.iter().map(|l| l.launches.clone()), || self.completed_or_seen());
+                }
                 let _noted =
                     crate::stall::begin("the card to run a submission waited for (host fence value)", *submitted);
                 let waited = self
@@ -11563,6 +11859,8 @@ impl HostList {
         self.pipelines.lock().unwrap_or_else(|e| e.into_inner()).clear();
         #[cfg(feature = "diagnostics")]
         self.notes.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        #[cfg(feature = "diagnostics")]
+        self.launches.lock().unwrap_or_else(|e| e.into_inner()).reset();
         {
             let mut scratch = self.scratch.lock().unwrap_or_else(|e| e.into_inner());
             (scratch.current, scratch.used) = (0, 0);
@@ -12027,6 +12325,10 @@ impl HostList {
                         D3D12_RESOURCE_STATE_COMMON
                     };
                     crate::indirect::record_ahead(list, budget, &chunks, from, &ahead, &|bytes| self.ahead_table(bytes));
+                    // (Run before the list, noted after its launches: x is
+                    // the runs of records, one dispatch each or folded.)
+                    let runs = ahead.len() as u32;
+                    crate::launches::note(self, crate::launches::Kind::Ours("prelude argument clamp, run before the launches above"), 0, [runs, 1, 1]);
                 }
                 if !host_rt_fills.is_empty() {
                     let (holds, resolved) =
@@ -12128,6 +12430,12 @@ impl HostList {
         }
         self.states.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
             && self.twins.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
+    }
+
+    /// Notes a launch the list records ([`crate::launches`]).
+    #[cfg(feature = "diagnostics")]
+    pub(crate) fn launch(&self, kind: crate::launches::Kind, pipeline: Option<std::sync::Arc<str>>, groups: [u32; 3]) {
+        self.launches.lock().unwrap_or_else(|e| e.into_inner()).push(kind, pipeline, groups);
     }
 
     /// Notes a pipeline the list binds.
@@ -12426,6 +12734,9 @@ impl HostList {
                     noted.fetch_add(word(3 + n), Ordering::Relaxed);
                 }
                 CLAMP_NOTED[CLAMP_NOTES.len()].fetch_max(word(0), Ordering::Relaxed);
+                for (n, zeros) in CLAMP_ZEROS.iter().enumerate() {
+                    zeros.fetch_add(word(CLAMP_ZERO_AT + n), Ordering::Relaxed);
+                }
                 if crate::indirect::clamp_tally() {
                     let tally = std::array::from_fn(|n| word(CLAMP_TALLY_AT + n) as u32);
                     clamp_fullest_note(word(0), tally);
@@ -14821,6 +15132,7 @@ impl Meter {
         );
         clamp_noted_line(frames);
         clamp_fullest_line();
+        crate::queue::pause_line();
         crate::pipeline::rt_leave_out_line(frames);
         let settled_ms = LATE_STATS[12].load(Ordering::Relaxed) as f64 / 1000.0 / frames;
         let ahead = late_line(frames);
@@ -14901,11 +15213,23 @@ impl Meter {
             tracing::info!(
                 "placed texture views: {} writes of another view of the texture a slot showed (it kept the old view until the new was made), \
                  {} of another texture of the kind (VICTORY_KEEP_VIEWS=2); copies made without top mips not mapped yet {}, made whole \
-                 although their top mips were not mapped (they could not be dropped) {} (VICTORY_TEXTURE_PARTIAL_MIPS)",
+                 although their top mips were not mapped (they could not be dropped) {} (VICTORY_TEXTURE_PARTIAL_MIPS); \
+                 placed views written {}, of them with words nothing reads set (left out of the record): {} in the resource \
+                 description, {} in the view description, {} rewrites with them that kept the slot's record; views of \
+                 objects written with a description {}, of them with such words set {}, {} rewrites with them that kept the \
+                 slot's record; slots made null, filler only: {}",
                 crate::descriptor::host::KEPT_VIEWS.load(Ordering::Relaxed),
                 crate::descriptor::host::KEPT_VIEWS_OTHER.load(Ordering::Relaxed),
                 crate::resource::PARTIAL_MADE[0].load(Ordering::Relaxed),
-                crate::resource::PARTIAL_MADE[1].load(Ordering::Relaxed)
+                crate::resource::PARTIAL_MADE[1].load(Ordering::Relaxed),
+                crate::descriptor::PLACED_WRITTEN[0].load(Ordering::Relaxed),
+                crate::descriptor::PLACED_WRITTEN[1].load(Ordering::Relaxed),
+                crate::descriptor::PLACED_WRITTEN[2].load(Ordering::Relaxed),
+                crate::descriptor::PLACED_WRITTEN[3].load(Ordering::Relaxed),
+                crate::descriptor::OBJECT_WRITTEN[0].load(Ordering::Relaxed),
+                crate::descriptor::OBJECT_WRITTEN[1].load(Ordering::Relaxed),
+                crate::descriptor::OBJECT_WRITTEN[2].load(Ordering::Relaxed),
+                crate::descriptor::host::NULLED_FILLER_ONLY.load(Ordering::Relaxed)
             );
             if let Some(line) = crate::filled::line() {
                 tracing::info!("{line}");
@@ -14917,6 +15241,16 @@ impl Meter {
                 tracing::info!("{line}");
             }
             if let Some(line) = crate::standin::line() {
+                tracing::info!("{line}");
+            }
+            if let Some(line) = crate::relook::line() {
+                tracing::info!("{line}");
+            }
+            let sampled = |index: u32| crate::feedback::sampled_within(index, crate::relook::SAMPLED_FRAMES);
+            if let Some(line) = crate::relook::done_line(&sampled) {
+                tracing::info!("{line}");
+            }
+            if let Some(line) = crate::popout::line(crate::frame::current()) {
                 tracing::info!("{line}");
             }
             if crate::watch::title_writes_tracked() {
@@ -15052,6 +15386,9 @@ impl Meter {
                         per(HEAP_PASS_UPLOADED + DUE_LET_GO),
                     );
                 }
+                // The same passes and room by whether the slots were read
+                // lately (`crate::room::lately`).
+                tracing::info!("{}", crate::room::lately::line(long_frames));
             }
             #[cfg(feature = "diagnostics")]
             tracing::info!(
@@ -15228,6 +15565,7 @@ impl Host {
         layers: &[crate::present::Layer],
         frame: u64,
     ) -> Option<bool> {
+        ending_guard(victory_loader::ending::Site::Present);
         // SAFETY: a live resource.
         let desc = unsafe { texture.GetDesc() };
         let Some(format) = swap_format(desc.Format) else {

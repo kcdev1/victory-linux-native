@@ -1194,6 +1194,12 @@ pub(crate) struct HostTexture {
     /// memory (`crate::standin::head_print`) when the last upload into it
     /// went to a submission (0: none noted).
     pub(crate) print: std::sync::atomic::AtomicU64,
+    /// `VICTORY_TEXTURE_SWAP` (`crate::swap`): the same print, noted only
+    /// by that rule ([`HostTexture::note_source`]): of the title memory
+    /// its last upload of every subresource from there was made from (0:
+    /// none, or a subresource holds what a copy on the card wrote). Apart
+    /// from `print`, which shows a copy at the title's write by itself.
+    pub(crate) source: std::sync::atomic::AtomicU64,
 }
 
 /// What a title texture has on the host: its host copy and, for a depth
@@ -1285,7 +1291,11 @@ static TARGETS_AT: std::sync::Mutex<std::collections::BTreeMap<u64, usize>> =
 /// all zeros from a first stage that held light (run 88).
 /// `VICTORY_ALIAS_COPY=0`: none is found, as before; `=1`: only textures
 /// of one level and one layer, as at first.
-pub(crate) fn alias_of(this: This) -> Option<This> {
+/// The texture comes with a reference of its own, taken under the table's
+/// lock and given back when the guard goes: the title may release it while
+/// the copy from it is recorded. One whose last release is under way (its
+/// count already 0, its `Drop` waiting for the lock) is not taken.
+pub(crate) fn alias_of(this: This) -> Option<object::Kept> {
     use std::sync::atomic::Ordering::Relaxed;
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     if this.is_null()
@@ -1322,7 +1332,20 @@ pub(crate) fn alias_of(this: This) -> Option<This> {
         && o.desc.flags & DEPTH == 0
         && target_format(o.desc.format) == o.desc.format
         && element(o.desc.format).is_some_and(|e| e.1 == 1 && Some(e) == element(r.desc.format));
-    same.then_some(other)
+    if !same {
+        return None;
+    }
+    let kept = object::Kept::take(other, object::release_boxed::<Resource>);
+    #[cfg(feature = "diagnostics")]
+    if kept.is_none() {
+        // Before the reference, the copy read a texture being freed.
+        static AT_ZERO: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let n = AT_ZERO.fetch_add(1, Relaxed) + 1;
+        if n.is_power_of_two() {
+            tracing::warn!(texture = ?other, times = n, "alias source at refcount 0: no copy from it");
+        }
+    }
+    kept
 }
 
 /// Whether host copies are made on first use. On by default;
@@ -1947,12 +1970,8 @@ fn room_percent() -> u64 {
 /// made for a view of memory at `address` with the resource description
 /// `desc`, if there is one ([`texture_at`] makes it; this does not).
 pub(crate) fn placed_known(address: u64, desc: &[u32; 14]) -> Option<This> {
-    // Without the filler words and with them: whichever `texture_at` keeps.
-    let mut key = *desc;
-    key[1] = 0;
-    key[13] = 0;
     let map = PLACED_TEXTURES.lock().unwrap_or_else(|e| e.into_inner());
-    map.get(&(address, key)).or_else(|| map.get(&(address, *desc))).map(|&r| r as This)
+    map.get(&(address, unpadded(desc))).map(|&r| r as This)
 }
 
 /// For the card accounting line: whether title texture `this` has a host
@@ -2144,6 +2163,22 @@ pub(crate) fn card_accounting(room: bool, due: [u64; 5], never: Vec<(u64, u64)>,
     }
 }
 
+/// What a host copy must have gone unasked for to be let go by
+/// [`let_go_idle`]: milliseconds by the card's use
+/// (`crate::host::vram_idle_ms`, 1 s at 85 percent of the budget and
+/// over) and 4 frames, both.
+pub(crate) fn sweep_idle() -> (u64, u64) {
+    const IDLE_FRAMES: u64 = 4;
+    (crate::host::vram_idle_ms(crate::host::host().and_then(|h| h.video_memory())), IDLE_FRAMES)
+}
+
+/// At the last [`let_go_idle`]: host copies of textures the title fills,
+/// held by no list and unasked for within [`sweep_idle`], that stayed only
+/// because something else names their host texture (a descriptor slot that
+/// shows it, or a retired object until a submission ends), and their bytes.
+pub(crate) static HELD_IDLE: [std::sync::atomic::AtomicU64; 2] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
 /// Lets go of the host copies of textures the title fills that nothing
 /// names any more: placed textures were never released (one host texture
 /// per address and description ever viewed: 18,639 of them, 2.5 GB, after
@@ -2156,7 +2191,7 @@ pub(crate) fn card_accounting(room: bool, due: [u64; 5], never: Vec<(u64, u64)>,
 /// - only the host copy holds the host texture: no descriptor slot views
 ///   it (a slot keeps what it views, `HostHeap::kept`), so no shader can
 ///   read it through a slot made earlier, by a table or by an index;
-/// - nothing asked for it for `IDLE_MS` and `IDLE_FRAMES` frames.
+/// - nothing asked for it within [`sweep_idle`].
 ///
 /// The next use makes the host copy anew and uploads the title's memory
 /// again (its staging state goes with it). The title resource stays: its
@@ -2169,15 +2204,17 @@ pub(crate) fn card_accounting(room: bool, due: [u64; 5], never: Vec<(u64, u64)>,
 /// `VICTORY_TEXTURE_SWEEP=0` lets nothing go.
 pub(crate) fn let_go_idle() {
     use std::sync::atomic::Ordering::Relaxed;
-    const IDLE_FRAMES: u64 = 4;
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     if !*ON.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_SWEEP").is_none_or(|v| v != "0")) {
         return;
     }
-    let idle_ms = crate::host::vram_idle_ms(crate::host::host().and_then(|h| h.video_memory()));
+    let (idle_ms, idle_frames) = sweep_idle();
     // For the trail (`crate::host::trail`): how many went, their bytes,
     // and the first one.
     let (mut went, mut bytes, mut first) = (0u64, 0u64, None);
+    // Copies that would have gone but for something naming their host
+    // texture (a slot that shows it, a retired object): [`HELD_IDLE`].
+    let (mut held, mut held_bytes) = (0u64, 0u64);
     // With `VICTORY_GPU_FILLED`: GPU-filled copies that would have gone.
     let filled = crate::filled::on();
     let (mut kept, mut kept_bytes) = (0u64, 0u64);
@@ -2192,7 +2229,7 @@ pub(crate) fn let_go_idle() {
             if filled && fills(&r.desc) {
                 let made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
                 if let Some((host, _)) = made.as_ref()
-                    && crate::host::long_ago(r.host.used.load(Relaxed), idle_ms, IDLE_FRAMES)
+                    && crate::host::long_ago(r.host.used.load(Relaxed), idle_ms, idle_frames)
                     && std::sync::Arc::strong_count(host) == 1
                     && crate::host::references(&host.texture) == 1
                 {
@@ -2205,9 +2242,17 @@ pub(crate) fn let_go_idle() {
         let gone = {
             let mut made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
             let idle = made.as_ref().is_some_and(|(host, _)| {
-                crate::host::long_ago(r.host.used.load(Relaxed), idle_ms, IDLE_FRAMES)
-                    && std::sync::Arc::strong_count(host) == 1
-                    && crate::host::references(&host.texture) == 1
+                if !crate::host::long_ago(r.host.used.load(Relaxed), idle_ms, idle_frames)
+                    || std::sync::Arc::strong_count(host) != 1
+                {
+                    return false;
+                }
+                if crate::host::references(&host.texture) == 1 {
+                    return true;
+                }
+                held += 1;
+                held_bytes += host.bytes;
+                false
             });
             if idle {
                 // Under the lock: the next use must not find the staging
@@ -2234,6 +2279,8 @@ pub(crate) fn let_go_idle() {
         crate::filled::KEPT[0].store(kept, Relaxed);
         crate::filled::KEPT[1].store(kept_bytes, Relaxed);
     }
+    HELD_IDLE[0].store(held, Relaxed);
+    HELD_IDLE[1].store(held_bytes, Relaxed);
     if went > 0 {
         crate::host::trail(|| {
             format!(
@@ -2675,7 +2722,16 @@ impl HostTexture {
             uploaded: std::sync::atomic::AtomicBool::new(false),
             first_fill: std::sync::atomic::AtomicU64::new(0),
             print: std::sync::atomic::AtomicU64::new(0),
+            source: std::sync::atomic::AtomicU64::new(0),
         }
+    }
+
+    /// `VICTORY_TEXTURE_SWAP`: an upload into it went to the submission
+    /// running now: `span` (address and bytes), every subresource made
+    /// from the title memory there; `None`, not all of them were.
+    pub(crate) fn note_source(&self, span: Option<(usize, usize)>) {
+        let print = span.map_or(0, |(at, len)| crate::standin::head_print(at as u64, len as u64));
+        self.source.store(print, std::sync::atomic::Ordering::Relaxed);
     }
 
     /// An upload into it went to the submission running now (inside a
@@ -2804,6 +2860,63 @@ pub(crate) fn copy_shows(this: This, address: u64, len: u64) -> bool {
             && !(crate::watch::title_writes_tracked() && crate::watch::being_written(address as usize, len as usize))
             && crate::standin::head_print(address, len) == print
     })
+}
+
+/// `VICTORY_TEXTURE_SWAP` (`crate::swap`): whether title texture `old`
+/// (its memory at `old_address`, described by `old_desc`) has a host copy
+/// that is a picture of the texture described by `desc` at `address` as
+/// its memory is now: both of one image description ([`same_image`]), and
+/// the print of the title memory the old copy's last whole upload was
+/// made from (`HostTexture::source`) that of both memories now
+/// ([`same_picture`]): a texture the title moved or copied elsewhere.
+/// Another image of the same size has another print; old memory written
+/// since its upload, or let go, too. Never for a copy the host or a copy
+/// on the card wrote, nor while the new memory is being written by a
+/// DirectStorage request.
+pub(crate) fn pictures(old: This, old_address: u64, old_desc: &ResourceDesc, address: u64, desc: &ResourceDesc) -> bool {
+    use std::sync::atomic::Ordering::Relaxed;
+    if !same_image(old_desc, desc) {
+        return false;
+    }
+    let Some(len) = footprint(desc).map(|f| f.size) else {
+        return false;
+    };
+    let Some(copy) = host_copy_now(old) else {
+        return false;
+    };
+    if crate::texture::host_wrote(old as usize)
+        || !crate::texture::title_written(&copy.texture)
+        || crate::filled::contains(old as usize)
+        || (crate::watch::title_writes_tracked() && crate::watch::being_written(address as usize, len as usize))
+    {
+        return false;
+    }
+    let source = copy.source.load(Relaxed);
+    source != 0
+        && same_picture(source, crate::standin::head_print(old_address, len), crate::standin::head_print(address, len))
+}
+
+/// Whether two descriptions are of one image: dimension, size, layers,
+/// levels (the full chain resolved), format and samples. Pure, for testing.
+pub(crate) fn same_image(a: &ResourceDesc, b: &ResourceDesc) -> bool {
+    a.dimension == b.dimension
+        && a.dimension != BUFFER
+        && (a.width, a.height, a.depth_or_array_size) == (b.width, b.height, b.depth_or_array_size)
+        && mip_count(a) == mip_count(b)
+        && (a.format, a.sample_count) == (b.format, b.sample_count)
+}
+
+/// [`pictures`]' prints (pure, for testing): a copy made from memory of
+/// print `source` (0: not known) shows what both memories hold now if
+/// each has that print.
+pub(crate) fn same_picture(source: u64, old_now: u64, new_now: u64) -> bool {
+    source != 0 && old_now == source && new_now == source
+}
+
+/// The resource description a placed texture's view names (as words).
+pub(crate) fn desc_of_words(desc: &[u32; 14]) -> ResourceDesc {
+    // SAFETY: 56 bytes in the description's layout.
+    unsafe { desc.as_ptr().cast::<ResourceDesc>().read_unaligned() }
 }
 
 /// `VICTORY_TEXTURE_STANDIN`: what a stand-in needs of the texture placed
@@ -3277,20 +3390,16 @@ pub(crate) extern "win64" fn create_at_address(
 static PLACED_TEXTURES: std::sync::Mutex<std::collections::BTreeMap<(u64, [u32; 14]), usize>> =
     std::sync::Mutex::new(std::collections::BTreeMap::new());
 
-/// The placed textures asked for with filler words set, as asked
-/// (address and description): for [`PLACED_TWINS`].
-static PLACED_RAW: std::sync::Mutex<std::collections::BTreeSet<(u64, [u32; 14])>> =
-    std::sync::Mutex::new(std::collections::BTreeSet::new());
-
-/// Placed textures asked for a second time with other filler words in
-/// their description: each was a second resource and host copy before the
-/// filler was left out of the key ([`texture_at`]).
-static PLACED_TWINS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-
-/// See [`PLACED_TWINS`] (for the memory line).
-#[cfg(feature = "diagnostics")]
-pub(crate) fn placed_filler_twins() -> u64 {
-    PLACED_TWINS.load(std::sync::atomic::Ordering::Relaxed)
+/// A resource description's words without the padding of its layout:
+/// words 1 (after the 32-bit dimension, before the 64-bit alignment) and
+/// 13 (after the flags). The title leaves there what its stack held, and
+/// two views of one texture that differed only in them each got a resource
+/// and a host copy of their own, on a card that fills at world entry. They
+/// are not part of what a texture is.
+pub(crate) fn unpadded(desc: &[u32; 14]) -> [u32; 14] {
+    let mut key = *desc;
+    (key[1], key[13]) = (0, 0);
+    key
 }
 
 /// The bytes of title memory a texture with the resource description
@@ -3319,48 +3428,20 @@ pub(crate) fn placed_kind(desc: &[u32; 14]) -> Option<u32> {
 /// frame listing, which must not count as a use).
 #[cfg(feature = "diagnostics")]
 pub(crate) fn texture_at_made(address: u64, desc: &[u32; 14]) -> Option<This> {
-    let mut key = *desc;
-    key[1] = 0;
-    key[13] = 0;
     let map = PLACED_TEXTURES.lock().unwrap_or_else(|e| e.into_inner());
-    let found = map.get(&(address, key)).or_else(|| map.get(&(address, *desc)))?;
+    let found = map.get(&(address, unpadded(desc)))?;
     Some(*found as This)
 }
 
 /// The resource for a texture placed at `address` with the resource
 /// description `desc` (as words), made on first use.
 pub(crate) fn texture_at(address: u64, desc: &[u32; 14]) -> Option<This> {
-    // Words 1 and 13 of the description are the filler of its layout
-    // (after the dimension, and at the end): the title leaves there what
-    // its stack held, and two views of one texture that differed only in
-    // them each got a resource and a host copy of their own, on a card
-    // that fills at world entry. They are not part of what a texture is.
-    // `VICTORY_PLACED_FILLER=1`: kept in the key, as before.
-    static KEPT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    let raw = *desc;
-    let mut key = *desc;
-    if !*KEPT.get_or_init(|| std::env::var_os("VICTORY_PLACED_FILLER").is_some_and(|v| v == "1")) {
-        key[1] = 0;
-        key[13] = 0;
-    }
+    // Without the padding words ([`unpadded`]). Views the title writes now
+    // come without them (`crate::descriptor::placed_clean`); a replay of a
+    // capture made before may still carry them.
+    let key = unpadded(desc);
     let desc = &key;
     let mut map = PLACED_TEXTURES.lock().unwrap_or_else(|e| e.into_inner());
-    // How many resources the filler alone would have added (a count for
-    // the log: `placed_filler_twins`).
-    if raw != key {
-        let mut seen = PLACED_RAW.lock().unwrap_or_else(|e| e.into_inner());
-        if seen.insert((address, raw)) {
-            let others = seen.range((address, [0; 14])..=(address, [u32::MAX; 14])).filter(|(_, r)| {
-                let mut blank = *r;
-                blank[1] = 0;
-                blank[13] = 0;
-                blank == key
-            });
-            if others.count() > 1 {
-                PLACED_TWINS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            }
-        }
-    }
     if let Some(&r) = map.get(&(address, *desc)) {
         return Some(r as This);
     }
@@ -3579,6 +3660,48 @@ mod partial_tests {
         assert_eq!(mip_ends(offsets.into_iter(), 1, 0x14_0000), [(0x4_0000, 0x14_0000)]);
         assert_eq!(mip_ends([0u64, 0x100].into_iter(), 2, 0x1000), [(0, 0x1000)]);
         assert!(mip_ends([0x2000u64].into_iter(), 1, 0x1000).is_empty());
+    }
+}
+
+#[cfg(test)]
+mod swap_picture_tests {
+    use super::*;
+
+    fn image(width: u64, height: u32, mips: u16, format: u32) -> ResourceDesc {
+        ResourceDesc {
+            dimension: 3,
+            alignment: 0,
+            width,
+            height,
+            depth_or_array_size: 1,
+            mip_levels: mips,
+            format,
+            sample_count: 1,
+            sample_quality: 0,
+            layout: 0,
+            flags: 0,
+        }
+    }
+
+    #[test]
+    fn an_old_copy_stands_for_a_new_view_only_if_it_is_the_same_picture() {
+        let poster = image(512, 512, 10, 71);
+        assert!(same_image(&poster, &poster));
+        // Another size, levels or format: another image, whatever it holds.
+        assert!(!same_image(&poster, &image(512, 256, 10, 71)));
+        assert!(!same_image(&poster, &image(512, 512, 9, 71)));
+        assert!(!same_image(&poster, &image(512, 512, 10, 77)));
+        // The full chain resolved: 0 levels is 10 at 512.
+        assert!(same_image(&poster, &image(512, 512, 0, 71)));
+        // A buffer is no image.
+        let buffer = ResourceDesc { dimension: BUFFER, ..poster };
+        assert!(!same_image(&buffer, &buffer));
+        // The prints: the copy's source, the old memory and the new one
+        // alike (a texture moved), else not; an unknown source never.
+        assert!(same_picture(7, 7, 7));
+        assert!(!same_picture(7, 7, 8), "another poster of the same size");
+        assert!(!same_picture(7, 8, 8), "the old memory written since its upload");
+        assert!(!same_picture(0, 0, 0), "no print noted");
     }
 }
 
@@ -4876,5 +4999,63 @@ float4 lit() : SV_Target { return 1.0; }
             &mut total,
         );
         assert_eq!((layout, rows, size, total), (NO_FOOTPRINT, u32::MAX, u64::MAX, u64::MAX));
+    }
+
+    /// The texture `alias_of` finds comes with a reference of its own: it
+    /// outlives the title's last release until the guard goes, and one
+    /// whose count is already 0 (its last release under way) is not found.
+    /// No device: textures are made on first use. That the reference is
+    /// taken under the table's lock is not seen from one thread.
+    #[test]
+    fn the_alias_source_is_kept_and_refused_at_zero() {
+        let null = std::ptr::null();
+        let iid = &RESOURCE_IIDS[0];
+        const RENDER_TARGET: u32 = 0x1;
+        // Title memory of its own, so no other test's textures are there.
+        let memory: &'static mut [u8] = Box::leak(vec![0u8; 4096].into_boxed_slice());
+        let address = memory.as_mut_ptr() as u64;
+        // A view in R32_FLOAT placed where an R32_UINT target lives.
+        let target_desc = ResourceDesc {
+            flags: RENDER_TARGET,
+            ..texture(4, 4, 42, 1)
+        };
+        let target = || {
+            let mut out = null;
+            assert_eq!(create_at_address(null, address, &target_desc, 0, null.cast(), iid, &mut out), S_OK);
+            out
+        };
+        let view_desc = texture(4, 4, 41, 1);
+        let mut words = [0u32; 14];
+        words[0] = view_desc.dimension;
+        words[4] = view_desc.width as u32;
+        words[6] = view_desc.height;
+        words[7] = u32::from(view_desc.depth_or_array_size) | u32::from(view_desc.mip_levels) << 16;
+        words[8] = view_desc.format;
+        words[9] = view_desc.sample_count;
+        let view = texture_at(address, &words).expect("a placed view");
+        // The count, read as one more reference and back.
+        let count = |this: This| {
+            let n = object::add_ref(this) - 1;
+            object::release(this);
+            n
+        };
+
+        let first = target();
+        let kept = alias_of(view).expect("the target under the view");
+        assert_eq!(kept.this(), first);
+        assert_eq!(count(first), 2);
+        // The title's last release: the texture lives on, and is found.
+        assert_eq!(object::release_boxed::<Resource>(first), 1);
+        assert!(alias_of(view).is_some_and(|again| again.this() == first));
+        assert_eq!(count(first), 1);
+        drop(kept);
+        assert!(alias_of(view).is_none(), "freed with the guard, out of the table");
+
+        // At 0 (its Drop not yet run): not found, the count left at 0.
+        let second = target();
+        assert_eq!(object::release(second), 0);
+        assert!(alias_of(view).is_none());
+        assert_eq!(object::add_ref(second), 1);
+        assert_eq!(object::release_boxed::<Resource>(second), 0);
     }
 }

@@ -161,8 +161,36 @@ pub const CLAMP_TALLY_AT: usize = 16;
 /// then the largest draw count and instances.
 pub const CLAMP_TALLY_WORDS: usize = 11;
 /// The budget buffer's words in all: the notes' ([`CLAMP_WORDS`]), unused
-/// ones (the wave charge's counts, [`CLAMP_WAVE_AT`]), then the tally's.
-pub const CLAMP_ALL_WORDS: usize = CLAMP_TALLY_AT + CLAMP_TALLY_WORDS;
+/// ones (the wave charge's counts, [`CLAMP_WAVE_AT`]), the tally's, then
+/// the counts of records with a zero dimension ([`CLAMP_ZERO_AT`]).
+pub const CLAMP_ALL_WORDS: usize = CLAMP_ZERO_AT + CLAMP_ZERO_NOTES.len();
+// The budget buffer has 256 bytes (`victory-gpu`'s `HostList::budget`).
+const _: () = assert!(CLAMP_ALL_WORDS * 4 <= 256);
+/// The bit of the clamp's `flags` constant (`VICTORY_LAUNCH_GUARD`, on
+/// unless 0) that writes a dispatch or mesh dispatch record whose group
+/// counts, as bounded, hold a 0 beside a count that is not 0 wholly empty,
+/// (0, 0, 0). Such a record runs no group either way (D3D12 and Vulkan
+/// define a zero count as no work), but no launch with a zero dimension
+/// and another not zero reaches the driver: the card's scheduler faulted
+/// on a compute launch's thread dimension (Xid 13, SKEDCHECK16
+/// CTA_THREAD_DIMENSION_ZERO, Series X, frame 1219 of sx1) and how the
+/// driver builds a launch from such a record is not known. The records are
+/// counted with the bit or without it ([`CLAMP_ZERO_NOTES`]).
+pub const CLAMP_WHOLE: u32 = 64;
+/// The budget buffer's first word of the counts of [`CLAMP_ZERO_NOTES`],
+/// after the tally's.
+pub const CLAMP_ZERO_AT: usize = CLAMP_TALLY_AT + CLAMP_TALLY_WORDS;
+/// Dispatch and mesh dispatch records whose bounded group counts hold a 0
+/// beside a count that is not 0, by the budget buffer's word that counts
+/// them ([`CLAMP_ZERO_AT`] on); a record counted here is not counted in
+/// [`CLAMP_NOTES`] (it runs nothing, it was not cut). With
+/// [`CLAMP_WHOLE`] each was written (0, 0, 0).
+pub const CLAMP_ZERO_NOTES: [&str; 4] = [
+    "dispatches of 0 groups in x and more in y or z",
+    "dispatches of 0 groups in y or z and more in another",
+    "mesh dispatches of 0 groups in x and more in y or z",
+    "mesh dispatches of 0 groups in y or z and more in another",
+];
 
 /// The lanes of a wave of the folded clamp that charges the budget once a
 /// wave ([`clamp_fold_wave_cs`], `VICTORY_CLAMP_WAVE=1`): a record charges
@@ -983,7 +1011,9 @@ pub fn card_gather_cs() -> Vec<u8> {
 /// title's arguments into the host's scratch buffer, its counts bounded
 /// and charged to the list's budget, as `indirect.rs`'s `SOURCE` (which
 /// says why); kinds 0 and 1 draws, 2 dispatches, others mesh dispatches.
-/// Records cut or left empty are counted by why ([`CLAMP_NOTES`]).
+/// Records cut or left empty are counted by why ([`CLAMP_NOTES`]), and
+/// records with a zero dimension beside one that is not, which
+/// [`CLAMP_WHOLE`] writes wholly empty ([`CLAMP_ZERO_NOTES`]).
 ///
 /// shortcut: the count is read whatever `flags` says (the host binds
 /// the source records there when there is no count buffer), and used only
@@ -1183,6 +1213,10 @@ fn clamp_shader(fold: bool, wave: bool) -> Shader {
     let (n6, n7) = (k(&mut s, 6), k(&mut s, 7));
     let dispatch_note = s.m.select(c, wide, n6, zero);
     let dispatch_note = s.m.select(c, too_many, n7, dispatch_note);
+    // A zero count beside one that is not: counted, and with CLAMP_WHOLE
+    // written wholly empty (it runs nothing either way).
+    let whole = flag(&mut s, c, flags, CLAMP_WHOLE);
+    let (g, dispatch_note) = zero_dimension(&mut s, c, g, whole, dispatch_note, CLAMP_ZERO_AT as u32);
     let xy = s.m.bin(c, Bin::Mul, g[0], g[1]);
     let xyz = s.m.bin(c, Bin::Mul, xy, g[2]);
     let k64 = k(&mut s, 64);
@@ -1202,10 +1236,6 @@ fn clamp_shader(fold: bool, wave: bool) -> Shader {
         umin(&mut s, c, asked_mesh[1], one),
         umin(&mut s, c, asked_mesh[2], one),
     ];
-    let xy = s.m.bin(c, Bin::Mul, mg[0], mg[1]);
-    let xyz = s.m.bin(c, Bin::Mul, xy, mg[2]);
-    let k128 = k(&mut s, 128);
-    let mesh_cost = s.m.bin(c, Bin::Mul, xyz, k128);
     let mesh_wide = s.m.cmp(c, pred::IUGT, a[0], dimension);
     let tall = [1, 2].map(|n| s.m.cmp(c, pred::IUGT, a[n], one));
     let mesh_cut = s.m.bin(c, Bin::Or, mesh_wide, tall[0]);
@@ -1213,6 +1243,11 @@ fn clamp_shader(fold: bool, wave: bool) -> Shader {
     let (n8, n9) = (k(&mut s, 8), k(&mut s, 9));
     let mesh_note = s.m.select(c, mesh_cut, n9, zero);
     let mesh_note = s.m.select(c, unfilled, n8, mesh_note);
+    let (mg, mesh_note) = zero_dimension(&mut s, c, mg, whole, mesh_note, CLAMP_ZERO_AT as u32 + 2);
+    let xy = s.m.bin(c, Bin::Mul, mg[0], mg[1]);
+    let xyz = s.m.bin(c, Bin::Mul, xy, mg[2]);
+    let k128 = k(&mut s, 128);
+    let mesh_cost = s.m.bin(c, Bin::Mul, xyz, k128);
     let is_draw = s.m.cmp(c, pred::IULE, kind, one);
     let is_dispatch = s.m.cmp(c, pred::EQ, kind, two);
     let other = s.m.select(c, is_dispatch, dispatch_cost, mesh_cost);
@@ -1361,6 +1396,35 @@ fn clamp_shader(fold: bool, wave: bool) -> Shader {
     s
 }
 
+/// [`clamp_shader`]'s rule for a record's bounded group counts `g`, in
+/// block `c` ([`CLAMP_ZERO_NOTES`]): a 0 in x beside a y or z that is not
+/// is noted in word `at`, an x that is not 0 beside a 0 in y or z in word
+/// `at + 1`, either in place of `note`; with `whole` ([`CLAMP_WHOLE`]) the
+/// counts of such a record are (0, 0, 0). Other records keep their counts
+/// and note.
+///
+/// ```hlsl
+/// if (g.x == 0 && (g.y | g.z) != 0) note = at;
+/// else if (g.x != 0 && (g.y == 0 || g.z == 0)) note = at + 1;
+/// if (whole && (note == at || note == at + 1)) g = uint3(0, 0, 0);
+/// ```
+fn zero_dimension(s: &mut Shader, c: usize, g: [V; 3], whole: V, note: V, at: u32) -> ([V; 3], V) {
+    let zero = s.m.i32(0);
+    let none: [V; 3] = std::array::from_fn(|n| s.m.cmp(c, pred::EQ, g[n], zero));
+    let yz = s.m.bin(c, Bin::Or, g[1], g[2]);
+    let some_yz = s.m.cmp(c, pred::NE, yz, zero);
+    let first = s.m.bin(c, Bin::And, none[0], some_yz);
+    let low = s.m.bin(c, Bin::Or, none[1], none[2]);
+    let some_x = s.m.cmp(c, pred::NE, g[0], zero);
+    let later = s.m.bin(c, Bin::And, some_x, low);
+    let (in_x, in_yz) = (s.m.i32(at), s.m.i32(at + 1));
+    let note = s.m.select(c, later, in_yz, note);
+    let note = s.m.select(c, first, in_x, note);
+    let partial = s.m.bin(c, Bin::Or, first, later);
+    let empty = s.m.bin(c, Bin::And, whole, partial);
+    (g.map(|v| s.m.select(c, empty, zero, v)), note)
+}
+
 /// What [`clamp_wave_tail`] takes from [`clamp_shader`]: the block the
 /// record was read and bounded in (not yet ended), the blocks it ends in
 /// (`mesh`, `noting`, `noted`, `charge`, `start`, `head`, `cas`,
@@ -1394,7 +1458,8 @@ struct WaveTail {
 /// uint seen = full;
 /// if (WaveIsFirstLane()) {
 ///     // mesh: InterlockedMax(budget[1], ...), InterlockedAdd(budget[2], ...)
-///     // notes: InterlockedAdd(budget[n], count of lanes noting n), n 3 to 9
+///     // notes: InterlockedAdd(budget[n], count of lanes noting n), n 3 to 9 and
+///     // the zero dimension's (CLAMP_ZERO_AT on)
 ///     if (total != 0) {
 ///         uint before;
 ///         InterlockedOr(budget[0], 0, before);
@@ -1450,6 +1515,7 @@ fn clamp_wave_tail(s: &mut Shader, w: WaveTail) -> V {
     let mesh_all = active(s, c, mesh_all, sum_op);
     let meshes = lanes(s, c, is_mesh);
     let notes: Vec<(u32, V)> = (3..CLAMP_WORDS as u32 - 1)
+        .chain(CLAMP_ZERO_AT as u32..CLAMP_ALL_WORDS as u32)
         .map(|n| {
             let word = s.m.i32(n);
             let noting = s.m.cmp(c, pred::EQ, w.note, word);
@@ -3079,7 +3145,7 @@ mod tests {
             let records = [1, 2, 31, 32, 33, 63, 64, 65, 96, 100, 129, 200][roll(12) as usize];
             let table = fold_case(case * 7919 + 1, records);
             let mut flags = 0;
-            for bit in [2, CLAMP_POOL, CLAMP_STRICT, CLAMP_TALLY] {
+            for bit in [2, CLAMP_POOL, CLAMP_STRICT, CLAMP_TALLY, CLAMP_WHOLE] {
                 if roll(2) == 0 {
                     flags |= bit;
                 }
@@ -3257,6 +3323,94 @@ mod tests {
             parts_seen += parts;
         }
         assert!(parts_seen > 20);
+    }
+
+    /// Runs `module` (with `fold`, a folded clamp) over `records` of `kind`,
+    /// 12 bytes each, with `flags`: the words written for each record and
+    /// the budget's words.
+    fn run_records(module: &super::super::bitcode::Module, fold: bool, kind: u32, records: &[[u32; 3]], flags: u32) -> (Vec<[u32; 3]>, [u32; 64]) {
+        let n = records.len() as u32;
+        let words: Vec<u32> = records.iter().flatten().copied().collect();
+        let table: Vec<u32> = (0..n).flat_map(|i| [3 * i, 3 * i, kind, 3]).collect();
+        let src = |at: u32| words[at as usize];
+        let count = |at: u32| table[at as usize];
+        let mut dst = vec![0xA5A5_0000; 3 * records.len() + 64];
+        let mut budget = [0; 64];
+        let fold_bit = if fold { CLAMP_FOLD } else { 0 };
+        let mut bound = Bound {
+            constants: [kind, 12, n, 0, flags | fold_bit, 0, 0, 0],
+            src: &src,
+            count: &count,
+            dst: &mut dst,
+            budget: &mut budget,
+            base: 0,
+            wave: 0,
+            charged: Vec::new(),
+            meddle: (Vec::new(), 0, 0),
+            at_read: false,
+            retried: 0,
+        };
+        for w in 0..n.div_ceil(64) * 2 {
+            (bound.base, bound.wave) = (w * CLAMP_WAVE_LANES, w as usize);
+            Wave::new(module, CLAMP_WAVE_LANES as usize).run(module, &mut bound);
+        }
+        let out = (0..records.len()).map(|i| [dst[3 * i], dst[3 * i + 1], dst[3 * i + 2]]).collect();
+        (out, budget)
+    }
+
+    /// A dispatch or mesh dispatch record whose bounded group counts hold a
+    /// 0 beside a count that is not 0 runs nothing. With [`CLAMP_WHOLE`]
+    /// every emitted clamp (plain, folded, folded charging once a wave)
+    /// writes it (0, 0, 0); without, it keeps its counts as before. Either
+    /// way it is counted by kind and dimension in the words from
+    /// [`CLAMP_ZERO_AT`] and not among the cut records. Records without a
+    /// zero, or all zero, are written and noted as before.
+    #[test]
+    fn a_zero_dimension_beside_another_is_written_wholly_empty() {
+        // Kind, asked, written with the bit, without it, the zero word.
+        type Case = (u32, [u32; 3], [u32; 3], [u32; 3], Option<usize>);
+        let cases: [Case; 14] = [
+            (2, [5, 0, 3], [0; 3], [5, 0, 3], Some(1)),
+            (2, [0, 4, 1], [0; 3], [0, 4, 1], Some(0)),
+            (2, [9, 1, 0], [0; 3], [9, 1, 0], Some(1)),
+            (2, [70000, 0, 1], [0; 3], [65535, 0, 1], Some(1)),
+            (2, [0, 0, 0], [0; 3], [0; 3], None),
+            (2, [7, 2, 1], [7, 2, 1], [7, 2, 1], None),
+            (2, [70000, 2, 1], [65535, 2, 1], [65535, 2, 1], None),
+            (10, [40, 0, 1], [0; 3], [40, 0, 1], Some(3)),
+            (10, [40, 1, 0], [0; 3], [40, 1, 0], Some(3)),
+            (10, [0, 1, 1], [0; 3], [0, 1, 1], Some(2)),
+            (10, [0, 5, 0], [0; 3], [0, 1, 0], Some(2)),
+            (10, [40, 2, 1], [40, 1, 1], [40, 1, 1], None),
+            (10, [12, 1, 1], [12, 1, 1], [12, 1, 1], None),
+            (10, [0, 0, 0], [0; 3], [0; 3], None),
+        ];
+        let modules = [(clamp_shader(false, false).m, false), (clamp_shader(true, false).m, true), (clamp_shader(true, true).m, true)];
+        for (module, fold) in &modules {
+            for whole in [true, false] {
+                let flags = if whole { CLAMP_WHOLE } else { 0 };
+                for kind in [2, 10] {
+                    let of: Vec<&Case> = cases.iter().filter(|c| c.0 == kind).collect();
+                    let asked: Vec<[u32; 3]> = of.iter().map(|c| c.1).collect();
+                    let (out, budget) = run_records(module, *fold, kind, &asked, flags);
+                    for (c, got) in of.iter().zip(&out) {
+                        assert_eq!(*got, if whole { c.2 } else { c.3 }, "fold {fold} whole {whole} {:?}", c.1);
+                    }
+                    let mut want = [0u32; 4];
+                    for c in &of {
+                        if let Some(z) = c.4 {
+                            want[z] += 1;
+                        }
+                    }
+                    assert_eq!(budget[CLAMP_ZERO_AT..CLAMP_ALL_WORDS], want, "fold {fold} whole {whole} kind {kind}");
+                    // The cut ones only: 70000x2x1 (6), 40x2x1 (9).
+                    let cut = if kind == 2 { [1, 0, 0, 0] } else { [0, 0, 0, 1] };
+                    assert_eq!(budget[6..10], cut, "fold {fold} whole {whole} kind {kind}");
+                    assert_eq!(budget[CLAMP_TALLY_AT..CLAMP_ZERO_AT], [0; CLAMP_TALLY_WORDS]);
+                }
+            }
+        }
+        assert_eq!(CLAMP_WHOLE & (1 | 2 | CLAMP_POOL | CLAMP_STRICT | CLAMP_TALLY | CLAMP_FOLD | (31 << CLAMP_BUDGET_SHIFT)), 0);
     }
 
     fn the_clamp_has_root_views(cs: &[u8]) {

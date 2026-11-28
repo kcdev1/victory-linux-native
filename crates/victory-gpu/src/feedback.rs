@@ -42,7 +42,7 @@ const BYTES: u64 = SEEN_BITS as u64 / 8;
 /// later, and each frame's copy needs one that is not waiting to be read.
 const RING: usize = 3;
 /// Slots [`RECENT`] holds at most.
-const RECENT_MAX: usize = 65_536;
+pub(crate) const RECENT_MAX: usize = 65_536;
 /// Milliseconds between two lines in the log.
 const LOG_MS: u64 = 5_000;
 
@@ -452,6 +452,8 @@ pub(crate) fn poll() {
         let words = unsafe { std::slice::from_raw_parts(data.cast::<u64>(), (BYTES / 8) as usize) };
         let mut recent = Vec::new();
         let stamp = stamp(words, SEEN_BITS - 1, e.frame, sampled, &mut recent);
+        // The pop-out census: gaps of the slots read in this copy's frame.
+        crate::popout::read_back(e.frame, &recent);
         // SAFETY: as above; nothing was written.
         unsafe { e.buffer.Unmap(0, Some(&D3D12_RANGE { Begin: 0, End: 0 })) };
         e.tag = None;

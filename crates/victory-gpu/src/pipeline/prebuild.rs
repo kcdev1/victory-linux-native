@@ -373,11 +373,13 @@ fn wait(pipelines: &[Arc<Pending>], threads: usize, limit: Duration) {
 /// pipelines done and refused about every second. The pipelines done,
 /// those refused among them, and the threads that ran.
 ///
-/// A panic while one is made (the translator's, the host's) counts it as
-/// refused and the thread goes on: unwound, the thread never counted
-/// itself out, and the prebuild waited for it for good, the title never
-/// starting. That pipeline is left unmade, to the workers, as it would be
-/// without a prebuild.
+/// A panic in `make` counts the pipeline as refused and the thread goes
+/// on: unwound, the thread never counted itself out, and the prebuild
+/// waited for it for good, the title never starting. A host build that
+/// panics never gets here: `super::make` takes it as no host pipeline
+/// already. What is left is a panic in the rest of `make` (the sampler
+/// pass's look-up of translations): that pipeline stays unmade, to the
+/// workers, as it would be without a prebuild.
 fn make_all(
     pipelines: &[Arc<Pending>],
     threads: usize,
@@ -398,7 +400,7 @@ fn make_all(
                 loop {
                     // The watchdog's pause first: nothing is made while
                     // the card is too hot.
-                    crate::queue::hold_while_asked();
+                    crate::queue::hold_while_asked(crate::queue::PauseSite::Prebuild);
                     if began.elapsed() >= limit {
                         break;
                     }
@@ -407,7 +409,7 @@ fn make_all(
                     };
                     let made = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| make(p)));
                     if made.is_err() {
-                        tracing::warn!(shaders = ?p.shaders, "prebuild: a panic while the pipeline was made; left to the workers");
+                        tracing::warn!(shaders = ?p.shaders, "prebuild: a panic outside the host build; counted as refused, left to the workers");
                     }
                     if !matches!(made, Ok(true)) {
                         refused.fetch_add(1, Ordering::Relaxed);

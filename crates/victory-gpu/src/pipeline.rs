@@ -650,6 +650,11 @@ struct Pipeline {
     /// diagnostics with `VICTORY_HOST_RT=probes`).
     #[cfg(feature = "diagnostics")]
     light_role: Option<crate::host_rt_light::Role>,
+    /// Its programs as [`hashes`] says them, made at the first [`names`]:
+    /// what a launch ring keeps (`crate::launches`), so that a line said
+    /// after the title released the pipeline reads no freed memory.
+    #[cfg(feature = "diagnostics")]
+    names: std::sync::OnceLock<Arc<str>>,
 }
 const _: () = assert!(offset_of!(Pipeline, packet) == 0x10);
 
@@ -687,6 +692,17 @@ pub(crate) fn hashes(this: This) -> String {
     }
     let p = pipeline(this);
     p.shaders.iter().map(|s| format!("{} {}", s.stage, s.hash)).collect::<Vec<_>>().join(", ")
+}
+
+/// [`hashes`] of a live title pipeline, made once and shared: a launch
+/// ring keeps it past the pipeline's release (`crate::launches`). None
+/// for no pipeline.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn names(this: This) -> Option<Arc<str>> {
+    if this.is_null() {
+        return None;
+    }
+    Some(pipeline(this).names.get_or_init(|| hashes(this).into()).clone())
 }
 
 /// The host pipeline of a title pipeline; `None` if one of its shaders does
@@ -843,6 +859,8 @@ fn hand_out(
         rt_group,
         #[cfg(feature = "diagnostics")]
         light_role: light_role_of(&shaders),
+        #[cfg(feature = "diagnostics")]
+        names: std::sync::OnceLock::new(),
         shaders,
         bound: std::sync::atomic::AtomicBool::new(false),
     });

@@ -276,6 +276,12 @@ args+=(
     --setenv VICTORY_UAV_DEPTH_GUARD "${VICTORY_UAV_DEPTH_GUARD:-1}"
     # A bound buffer slot is made again when its range moved to another host copy.
     --setenv VICTORY_SLOT_FOLLOW "${VICTORY_SLOT_FOLLOW:-1}"
+    # Textures called finished are read again a few a frame and uploaded
+    # again when their source changed.
+    --setenv VICTORY_TEXTURE_DONE_LOOKS "${VICTORY_TEXTURE_DONE_LOOKS:-1}"
+    # A slot the title rewrites to another texture keeps showing its old
+    # copy until the new one is uploaded (fewer textures popping out).
+    --setenv VICTORY_TEXTURE_SWAP "${VICTORY_TEXTURE_SWAP:-1}"
     --setenv VICTORY_TEXTURE_WRITE_WAIT "${VICTORY_TEXTURE_WRITE_WAIT:-1}"
     --setenv VICTORY_GAME_DIR /game
     --setenv VICTORY_CACHE_DIR "$HOME/victory-native/cache"
@@ -620,6 +626,11 @@ if ((watch)); then
             : > "$log.stopped"
             rm -f "$pause_file"
             for p in $(gpu_pids); do kill -CONT "$p"; kill "$p"; done
+            # A title that does not end on SIGTERM within 5 s is killed.
+            local i
+            for ((i = 0; i < 5; i++)); do [[ -z $(gpu_pids) ]] && return 0; sleep 1; done
+            say "the title did not end: killing it"
+            for p in $(gpu_pids); do kill -KILL "$p" 2>/dev/null || true; done
         }
         say "on: VRAM limit ${limit:-none} MiB, stop ${stop_at:-none} C, pause ${pause_at:-none} C, resume ${resume_at:-none} C"
         paused=0 frozen=0 missed=0

@@ -79,10 +79,7 @@ pub extern "win64" fn GetModuleFileNameW(module: *mut c_void, out: *mut u16, siz
         return host::get_module_file_name_w(module, out, size);
     };
     let wide: Vec<u16> = path.encode_utf16().collect();
-    // SAFETY: the title passes a buffer of `size` characters.
-    copy_truncated(&wide, unsafe {
-        std::slice::from_raw_parts_mut(out, size as usize)
-    })
+    copy_out(&wide, out, size)
 }
 
 /// See [`GetModuleFileNameW`].
@@ -90,10 +87,7 @@ pub extern "win64" fn GetModuleFileNameA(module: *mut c_void, out: *mut u8, size
     let Some(path) = title_path(module) else {
         return host::get_module_file_name_a(module, out, size);
     };
-    // SAFETY: the title passes a buffer of `size` bytes.
-    copy_truncated(path.as_bytes(), unsafe {
-        std::slice::from_raw_parts_mut(out, size as usize)
-    })
+    copy_out(path.as_bytes(), out, size)
 }
 
 fn title_path(module: *mut c_void) -> Option<String> {
@@ -112,7 +106,9 @@ fn title_path(module: *mut c_void) -> Option<String> {
 
 /// `GetModuleFileName`'s contract: copy with a NUL; if it does not fit,
 /// truncate to the buffer, report `ERROR_INSUFFICIENT_BUFFER` and return
-/// the buffer size.
+/// the buffer size; if it fits, the last error is cleared, so that a
+/// caller that grows its buffer until the error goes away sees it go
+/// (an error left from a call that did not fit kept it growing).
 fn copy_truncated<T: Copy + Default>(text: &[T], out: &mut [T]) -> u32 {
     let Some(room) = out.len().checked_sub(1) else {
         host::set_last_error(ERROR_INSUFFICIENT_BUFFER);
@@ -125,7 +121,20 @@ fn copy_truncated<T: Copy + Default>(text: &[T], out: &mut [T]) -> u32 {
         host::set_last_error(ERROR_INSUFFICIENT_BUFFER);
         return out.len() as u32;
     }
+    host::set_last_error(0);
     n as u32
+}
+
+/// [`copy_truncated`] into the title's buffer of `size` elements at
+/// `out`. Without one (a size of 0, or null) nothing fits: 0 and
+/// `ERROR_INSUFFICIENT_BUFFER`, for a title image as for a host module
+/// (a slice made from a null buffer was undefined, even an empty one).
+fn copy_out<T: Copy + Default>(text: &[T], out: *mut T, size: u32) -> u32 {
+    if out.is_null() || size == 0 {
+        return copy_truncated(text, &mut []);
+    }
+    // SAFETY: the title's buffer of `size` elements.
+    copy_truncated(text, unsafe { std::slice::from_raw_parts_mut(out, size as usize) })
 }
 
 const ERROR_INSUFFICIENT_BUFFER: u32 = 122;
@@ -709,31 +718,12 @@ mod host {
         system_dlls::name(module as usize).map(|n| format!(r"C:\Windows\System32\{n}"))
     }
 
-    /// Copies `text` and a NUL as `GetModuleFileName` does: truncated to
-    /// `size` (with `ERROR_INSUFFICIENT_BUFFER`), the length without NUL.
-    fn copy<T: Copy + Default>(text: &[T], out: *mut T, size: u32) -> u32 {
-        if out.is_null() || size == 0 {
-            return 0;
-        }
-        let n = text.len().min(size as usize - 1);
-        // SAFETY: the title's buffer of `size` elements.
-        unsafe {
-            std::ptr::copy_nonoverlapping(text.as_ptr(), out, n);
-            out.add(n).write(T::default());
-        }
-        if n < text.len() {
-            set_last_error(122); // ERROR_INSUFFICIENT_BUFFER
-            return size;
-        }
-        n as u32
-    }
-
     pub(super) fn get_module_file_name_w(module: *mut c_void, out: *mut u16, size: u32) -> u32 {
         let Some(path) = path(module) else {
             set_last_error(ERROR_MOD_NOT_FOUND);
             return 0;
         };
-        copy(&path.encode_utf16().collect::<Vec<_>>(), out, size)
+        super::copy_out(&path.encode_utf16().collect::<Vec<_>>(), out, size)
     }
 
     pub(super) fn get_module_file_name_a(module: *mut c_void, out: *mut u8, size: u32) -> u32 {
@@ -741,7 +731,7 @@ mod host {
             set_last_error(ERROR_MOD_NOT_FOUND);
             return 0;
         };
-        copy(path.as_bytes(), out, size)
+        super::copy_out(path.as_bytes(), out, size)
     }
 
     pub(super) fn set_last_error(code: u32) {
@@ -913,6 +903,65 @@ mod tests {
 
     fn w(text: &str) -> Vec<u16> {
         text.encode_utf16().chain(Some(0)).collect()
+    }
+
+    /// The calling thread's last error, where the host keeps one.
+    fn last_error() -> Option<u32> {
+        #[cfg(windows)]
+        // SAFETY: reads this thread's last error.
+        return Some(unsafe { windows_sys::Win32::Foundation::GetLastError() });
+        #[cfg(target_os = "linux")]
+        return Some(victory_loader::linux::teb::last_error());
+        #[allow(unreachable_code)]
+        None
+    }
+
+    /// A name that fits clears the last error, one that does not (or no
+    /// room even for the NUL) sets `ERROR_INSUFFICIENT_BUFFER`: a caller
+    /// that grows its buffer until the error goes away stops growing.
+    #[test]
+    fn a_module_file_name_that_fits_clears_the_last_error() {
+        if last_error().is_none() {
+            return;
+        }
+        let text: Vec<u16> = "abc".encode_utf16().collect();
+        const SHORT: u32 = ERROR_INSUFFICIENT_BUFFER;
+        for (room, copied, error) in [(8, 3, 0), (4, 3, 0), (3, 3, SHORT), (0, 0, SHORT)] {
+            host::set_last_error(if error == 0 { SHORT } else { 0 });
+            let mut out = vec![0xFFFFu16; room];
+            assert_eq!(copy_truncated(&text, &mut out), copied, "room {room}");
+            assert_eq!(last_error(), Some(error), "room {room}");
+        }
+        // Through the call, for a title image and (on Linux) a host module.
+        let base = 0x7300_0000_0000usize;
+        runtime::set_image_path(base, std::path::Path::new(TITLE_EXE.0));
+        let mut buf = [0u8; 64];
+        host::set_last_error(ERROR_INSUFFICIENT_BUFFER);
+        assert!(GetModuleFileNameA(base as *mut c_void, buf.as_mut_ptr(), 64) > 0);
+        assert_eq!(last_error(), Some(0));
+        runtime::forget_image(base);
+        #[cfg(target_os = "linux")]
+        {
+            let kernel32 = GetModuleHandleW(w("kernel32.dll").as_ptr());
+            let mut buf = [0u16; 64];
+            host::set_last_error(ERROR_INSUFFICIENT_BUFFER);
+            assert!(GetModuleFileNameW(kernel32, buf.as_mut_ptr(), 64) > 0);
+            assert_eq!(last_error(), Some(0));
+            assert_eq!(GetModuleFileNameW(kernel32, buf.as_mut_ptr(), 4), 4);
+            assert_eq!(last_error(), Some(ERROR_INSUFFICIENT_BUFFER));
+            // No room at all: as for a title image, below.
+            host::set_last_error(0);
+            assert_eq!(GetModuleFileNameW(kernel32, buf.as_mut_ptr(), 0), 0);
+            assert_eq!(last_error(), Some(ERROR_INSUFFICIENT_BUFFER));
+        }
+        // No room at all, or no buffer: 0 and the error, by either path.
+        runtime::set_image_path(base, std::path::Path::new(TITLE_EXE.0));
+        for (out, size) in [(buf.as_mut_ptr(), 0), (std::ptr::null_mut(), 0), (std::ptr::null_mut(), 64)] {
+            host::set_last_error(0);
+            assert_eq!(GetModuleFileNameA(base as *mut c_void, out, size), 0, "size {size}");
+            assert_eq!(last_error(), Some(ERROR_INSUFFICIENT_BUFFER), "size {size}");
+        }
+        runtime::forget_image(base);
     }
 
     #[cfg(windows)]

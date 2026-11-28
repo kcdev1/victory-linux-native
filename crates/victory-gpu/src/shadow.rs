@@ -3054,6 +3054,37 @@ fn pieces_of(start: usize, from: usize, to: usize) -> std::ops::Range<usize> {
     (start + from) / PIECE - first..(start + to - 1) / PIECE - first + 1
 }
 
+/// Where thread `i` of `threads` begins to compare offsets `[from, to)` of
+/// a copy of memory from `start` on ([`Shadow::differing`]), `to` for
+/// `i == threads`: at its even share, moved down to where its 64 KiB piece
+/// (of title memory) begins, but not below `from`. When `from` lies in a
+/// piece the copy holds only part of (a copy that does not begin at a
+/// multiple of 64 KiB), that piece begins before offset 0: the offset is
+/// held at 0 and then at `from`. It went below zero there before (a wrap
+/// in release builds): the first thread was handed an empty share, and
+/// what the card wrote in it never went back to title memory.
+fn cut_at(start: usize, from: usize, to: usize, threads: usize, i: usize) -> usize {
+    if i == threads {
+        return to;
+    }
+    let at = from + (to - from) / threads * i;
+    let into = (start + at) % PIECE;
+    #[cfg(feature = "diagnostics")]
+    if into > at {
+        static BELOW: AtomicU64 = AtomicU64::new(0);
+        let n = BELOW.fetch_add(1, Ordering::Relaxed) + 1;
+        if n.is_power_of_two() {
+            tracing::info!(
+                times = n,
+                start,
+                from,
+                "a compare's first cut before the copy's start (held at its start)"
+            );
+        }
+    }
+    at.saturating_sub(into).max(from)
+}
+
 /// The offsets that piece `piece` holds of a copy of `len` bytes of memory
 /// from `start` on.
 fn piece_at(start: usize, len: usize, piece: usize) -> (usize, usize) {
@@ -3065,7 +3096,38 @@ fn piece_at(start: usize, len: usize, piece: usize) -> (usize, usize) {
 
 #[cfg(test)]
 mod piece_tests {
-    use super::{PIECE, piece_at, pieces_of};
+    use super::{PIECE, cut_at, piece_at, pieces_of};
+
+    /// The compare's shares, for copies that begin anywhere in a piece and
+    /// ranges that begin anywhere in the copy's first pieces: they follow
+    /// one another from `from` to `to` (each byte compared once, none left
+    /// out), and each after the first begins where a piece of title memory
+    /// does. A range that begins inside the copy's first, partial piece
+    /// gave the first share an offset below zero.
+    #[test]
+    fn compare_shares_cover_ranges_from_unaligned_starts() {
+        const MIB: usize = 1 << 20;
+        let starts =
+            [0, 1, 4096, PIECE / 2, PIECE - 1, PIECE + 77, 5 * PIECE + 12345, (7 << 30) + 0x3000];
+        for start in starts {
+            for from in [0, 1, 0x1000, PIECE / 2, PIECE - 1, PIECE, 3 * PIECE + 5] {
+                for len in [32 * MIB, 32 * MIB + 3, 100 * MIB + PIECE / 3, 129 * MIB] {
+                    let to = from + len;
+                    let threads = (len / (16 * MIB)).clamp(1, 8);
+                    let cuts: Vec<usize> =
+                        (0..=threads).map(|i| cut_at(start, from, to, threads, i)).collect();
+                    assert_eq!(cuts[0], from, "{start:#x} {from:#x} {len:#x}");
+                    assert_eq!(cuts[threads], to, "{start:#x} {from:#x} {len:#x}");
+                    for pair in cuts.windows(2) {
+                        assert!(pair[0] < pair[1], "{start:#x} {from:#x} {len:#x}: {cuts:x?}");
+                    }
+                    for &c in &cuts[1..threads] {
+                        assert_eq!((start + c) % PIECE, 0, "{start:#x} {from:#x} {len:#x}: {c:#x}");
+                    }
+                }
+            }
+        }
+    }
 
     /// The pieces cover a copy without gaps, each cut where the compare
     /// cuts (at multiples of 64 KiB of title memory).
@@ -3693,13 +3755,7 @@ impl Shadow {
             return scan(from, to);
         }
         // Cut on piece boundaries, so that every thread sees whole pieces.
-        let cut = |i: usize| {
-            if i == threads {
-                return to;
-            }
-            let at = from + (to - from) / threads * i;
-            (at - (start + at) % PIECE).max(from)
-        };
+        let cut = |i: usize| cut_at(start, from, to, threads, i);
         let scan = &scan;
         std::thread::scope(|s| {
             let parts: Vec<_> = (0..threads)

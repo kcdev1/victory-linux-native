@@ -1680,11 +1680,11 @@ pub(crate) mod state {
     /// programs take `x` groups only.
     pub(crate) extern "win64" fn dispatch_mesh(this: This, x: u32, y: u32, z: u32) {
         super::count_draw();
-        if y * z != 1 {
+        if u64::from(y) * u64::from(z) != 1 {
             static ONCE: std::sync::Once = std::sync::Once::new();
             ONCE.call_once(|| tracing::warn!(x, y, z, "a mesh dispatch with y or z groups"));
         }
-        with_state(this, |list, s| s.dispatch_mesh(list, x));
+        with_state(this, |list, s| s.dispatch_mesh(list, [x, y, z]));
     }
     /// `DispatchMeshX(x, flags, indirect arguments, payload)`. With
     /// `VICTORY_INDIRECT_MESH=1`, a dispatch whose group counts are in GPU
@@ -1737,7 +1737,7 @@ pub(crate) mod state {
             }
             return;
         }
-        with_state(this, |list, s| s.dispatch_mesh(list, x));
+        with_state(this, |list, s| s.dispatch_mesh(list, [x, 1, 1]));
     }
     pub(crate) extern "win64" fn draw_indexed(
         this: This,

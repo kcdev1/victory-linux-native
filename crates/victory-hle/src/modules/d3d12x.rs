@@ -42,14 +42,16 @@ fn host_gpu_failed(what: &str) -> ! {
     unreachable!("the process has ended")
 }
 
-/// As on Windows, ending with the same code.
+/// As on Windows, ending with the same code, and as abruptly: `_exit`
+/// (`victory_loader::ending::end`), not `exit()`. Runs xa and xr: `exit()`
+/// ran the libraries' destructors while title threads were still in the
+/// driver, which faulted on a null (status 139 instead of 5).
 // shortcut: printed, not in the crash log, until the loader's crash log
 // builds on Linux.
 #[cfg(not(windows))]
 fn host_gpu_failed(what: &str) -> ! {
     eprintln!("VIctory: host GPU failure: {what}");
-    const DXGI_ERROR_DEVICE_REMOVED: i32 = 0x887A_0005_u32 as i32;
-    std::process::exit(DXGI_ERROR_DEVICE_REMOVED)
+    victory_loader::ending::end(victory_loader::ending::DEVICE_REMOVED)
 }
 
 /// Keeps the host's translations of the title's shaders in `dir` (a

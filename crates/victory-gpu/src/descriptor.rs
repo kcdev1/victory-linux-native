@@ -773,13 +773,32 @@ pub(crate) fn standin_show_all(shows: Vec<crate::standin::Show>, frame: u64) {
 }
 
 fn record(handle: u64, view: View) {
+    let _ = record_view(handle, view);
+}
+
+/// [`record`]; whether the slot held the record it now has already (the
+/// same view written again).
+fn record_view(handle: u64, view: View) -> bool {
     if handle == 0 {
-        return;
+        return false;
     }
     let [i, generation] = words_for(view);
+    let record = [VIEW_TAG, i, generation];
     // SAFETY: the handle is a descriptor slot, at least 16 bytes.
-    unsafe { (handle as *mut [u32; 3]).write_unaligned([VIEW_TAG, i, generation]) };
+    let same = unsafe { (handle as *const [u32; 3]).read_unaligned() } == record;
+    // SAFETY: as above.
+    unsafe { (handle as *mut [u32; 3]).write_unaligned(record) };
     mirror(handle);
+    same
+}
+
+/// [`record`] for a view whose description had words nothing reads set
+/// (`junk`, left out of `view`): a rewrite that kept the slot's record is
+/// counted in `kept`, one that before made another record and slot key.
+fn record_cleaned(handle: u64, view: View, junk: bool, kept: &std::sync::atomic::AtomicU64) {
+    if record_view(handle, view) && junk {
+        kept.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
 }
 
 /// The title released `resource`: the views naming it go stale.
@@ -954,17 +973,42 @@ pub(crate) extern "win64" fn create_cbv(_: This, desc: *const [u32; 4], handle: 
     record(handle, View::Constant(address, size));
 }
 
-/// Device method.
+/// Views of resource objects written with a description since the start
+/// (for the 5 s line of placed texture views), of them those whose
+/// description held something other than 0 where nothing reads
+/// ([`view_clean`], left out of the record), and of those the rewrites
+/// that left the slot's record as it was.
+pub(crate) static OBJECT_WRITTEN: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+
+/// An object view's description as recorded ([`view_clean`]), and whether
+/// that changed it (counted in [`OBJECT_WRITTEN`]).
+fn object_desc(unordered: bool, desc: *const [u32; 10]) -> (Option<[u32; 10]>, bool) {
+    use std::sync::atomic::Ordering::Relaxed;
+    let Some(raw) = words(desc) else {
+        return (None, false);
+    };
+    let clean = view_clean(unordered, &raw);
+    OBJECT_WRITTEN[0].fetch_add(1, Relaxed);
+    let junk = clean != raw;
+    if junk {
+        OBJECT_WRITTEN[1].fetch_add(1, Relaxed);
+    }
+    (Some(clean), junk)
+}
+
+/// Device method. The description is recorded without the words nothing
+/// reads ([`view_clean`]): the view is a table entry keyed by its words.
 pub(crate) extern "win64" fn create_srv(
     _: This,
     resource: This,
     desc: *const [u32; 10],
     handle: u64,
 ) {
-    record(handle, View::Shader(resource as usize, words(desc)));
+    let (desc, junk) = object_desc(false, desc);
+    record_cleaned(handle, View::Shader(resource as usize, desc), junk, &OBJECT_WRITTEN[2]);
 }
 
-/// Device method.
+/// Device method, recorded as [`create_srv`] records.
 pub(crate) extern "win64" fn create_uav(
     _: This,
     resource: This,
@@ -972,13 +1016,118 @@ pub(crate) extern "win64" fn create_uav(
     desc: *const [u32; 10],
     handle: u64,
 ) {
-    let view = View::Unordered(resource as usize, counter as usize, words(desc));
-    record(handle, view);
+    let (desc, junk) = object_desc(true, desc);
+    let view = View::Unordered(resource as usize, counter as usize, desc);
+    record_cleaned(handle, view, junk, &OBJECT_WRITTEN[2]);
+}
+
+/// Where the union of a view description starts, in words: a shader view
+/// has its format, dimension and component mapping before it, then a word
+/// of padding (the union holds 64-bit fields); an unordered one its format
+/// and dimension.
+const SRV_UNION: usize = 4;
+const UAV_UNION: usize = 2;
+
+/// The words of the union each view dimension's member has, by
+/// `D3D12_SRV_DIMENSION` (D3D12_SHADER_RESOURCE_VIEW_DESC): up to the end
+/// of its last field, so a member's tail padding is not in it. `None`: a
+/// dimension we do not know (0 is UNKNOWN), whose words are all kept.
+/// The multisampled 2D member has one field, defined as unused: nothing.
+const SRV_READS: [Option<usize>; 12] = [
+    None,
+    Some(5), // buffer: first element (64 bits), count, stride, flags
+    Some(3), // 1D: most detailed mip, mips, min LOD clamp
+    Some(5), // 1D array: most detailed mip, mips, first slice, slices, clamp
+    Some(4), // 2D: most detailed mip, mips, plane, clamp
+    Some(6), // 2D array: most detailed mip, mips, first slice, slices, plane, clamp
+    Some(0), // 2D multisampled
+    Some(2), // 2D multisampled array: first slice, slices
+    Some(3), // 3D: most detailed mip, mips, clamp
+    Some(3), // cube: most detailed mip, mips, clamp
+    Some(5), // cube array: most detailed mip, mips, first face, cubes, clamp
+    Some(2), // acceleration structure: its address (64 bits)
+];
+
+/// The same by `D3D12_UAV_DIMENSION` (D3D12_UNORDERED_ACCESS_VIEW_DESC).
+const UAV_READS: [Option<usize>; 9] = [
+    None,
+    Some(7), // buffer: first element (64 bits), count, stride, counter offset (64 bits), flags
+    Some(1), // 1D: mip
+    Some(3), // 1D array: mip, first slice, slices
+    Some(2), // 2D: mip, plane
+    Some(4), // 2D array: mip, first slice, slices, plane
+    Some(0), // 2D multisampled
+    Some(2), // 2D multisampled array: first slice, slices
+    Some(3), // 3D: mip, first depth slice, depth slices
+];
+
+/// A shader (or, `unordered`, unordered access) view description, the ten
+/// words of D3D12_SHADER_RESOURCE_VIEW_DESC or
+/// D3D12_UNORDERED_ACCESS_VIEW_DESC (the host's layout, which
+/// `host::srv_desc` and `host::uav_desc` read as they are), with the words
+/// nothing reads set to 0. The title fills its descriptions on the stack,
+/// and what is not a field of them keeps what the stack held, which
+/// changes from call to call: one view written again with nothing changed
+/// but that was another record and slot key (a table entry of its own, or
+/// a placed view's shape), and the host remade the slot (null or a
+/// stand-in while the remade view waited) although it showed the right
+/// texture (66,033 placed textures asked for again with other filler words
+/// in one run, and 86,702 shapes after 110 s that should have been a few
+/// thousand).
+/// Set to 0: a shader view's word 3 (padding before the union, which holds
+/// 64-bit fields), and in the union the words past the member of its
+/// dimension ([`SRV_READS`], [`UAV_READS`]): no D3D12 runtime reads another
+/// member than the dimension's. A dimension not in the tables keeps all.
+pub(crate) fn view_clean(unordered: bool, desc: &[u32; 10]) -> [u32; 10] {
+    let mut desc = *desc;
+    let (union, reads) = if unordered { (UAV_UNION, &UAV_READS[..]) } else { (SRV_UNION, &SRV_READS[..]) };
+    if let Some(&Some(n)) = reads.get(desc[1] as usize) {
+        if !unordered {
+            desc[SRV_UNION - 1] = 0;
+        }
+        desc[union + n..].fill(0);
+    }
+    desc
+}
+
+/// A placed view's words with those nothing reads set to 0: in the
+/// resource description (D3D12_RESOURCE_DESC, 56 bytes) words 1 (after the
+/// 32-bit dimension, before the 64-bit alignment) and 13 (after the
+/// flags), padding of its layout whatever its dimension; in the view
+/// description's first ten words those of [`view_clean`]. Words 10 and up
+/// (the address and the console's own words) are kept.
+pub(crate) fn placed_clean(unordered: bool, resource: &[u32; 14], desc: &[u32; 16]) -> ([u32; 14], [u32; 16]) {
+    let mut clean = *desc;
+    let head: &[u32; 10] = desc[..10].try_into().unwrap_or(&[0; 10]);
+    clean[..10].copy_from_slice(&view_clean(unordered, head));
+    (crate::resource::unpadded(resource), clean)
+}
+
+/// Placed views written since the start (for the 5 s line of placed
+/// texture views), and of them those whose words held something other
+/// than 0 where nothing reads ([`placed_clean`]): in the resource
+/// description, in the view description; then the rewrites with such
+/// words that left the slot's record as it was.
+pub(crate) static PLACED_WRITTEN: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+
+/// The view [`create_placed_srv`] and [`create_placed_uav`] record, and
+/// whether any of the words nothing reads was set.
+fn placed_view(unordered: bool, resource: &[u32; 14], desc: &[u32; 16]) -> (View, bool) {
+    use std::sync::atomic::Ordering::Relaxed;
+    let (clean, clean_desc) = placed_clean(unordered, resource, desc);
+    PLACED_WRITTEN[0].fetch_add(1, Relaxed);
+    let junk = [clean != *resource, clean_desc != *desc];
+    for (n, &junk) in junk.iter().enumerate() {
+        if junk {
+            PLACED_WRITTEN[1 + n].fetch_add(1, Relaxed);
+        }
+    }
+    (View::Placed(unordered, clean, clean_desc), junk[0] || junk[1])
 }
 
 /// Device methods 0x230 and 0x238: shader resource and unordered access
 /// views of memory the title placed itself, `(resource desc, view desc,
-/// handle)`.
+/// handle)`. Recorded without the words nothing reads ([`placed_clean`]).
 pub(crate) extern "win64" fn create_placed_srv(
     _: This,
     resource: *const [u32; 14],
@@ -986,7 +1135,8 @@ pub(crate) extern "win64" fn create_placed_srv(
     handle: u64,
 ) {
     if let (Some(resource), Some(desc)) = (words(resource), words(desc)) {
-        record(handle, View::Placed(false, resource, desc));
+        let (view, junk) = placed_view(false, &resource, &desc);
+        record_cleaned(handle, view, junk, &PLACED_WRITTEN[3]);
     }
 }
 
@@ -997,7 +1147,8 @@ pub(crate) extern "win64" fn create_placed_uav(
     handle: u64,
 ) {
     if let (Some(resource), Some(desc)) = (words(resource), words(desc)) {
-        record(handle, View::Placed(true, resource, desc));
+        let (view, junk) = placed_view(true, &resource, &desc);
+        record_cleaned(handle, view, junk, &PLACED_WRITTEN[3]);
     }
 }
 
@@ -1276,8 +1427,8 @@ mod tests {
     #[test]
     fn a_null_cbv_replaces_the_slots_view() {
         let null = std::ptr::null();
-        let slot = [0u64; 4];
-        let handle = slot.as_ptr() as u64;
+        let mut slot = [0u64; 4];
+        let handle = slot.as_mut_ptr() as u64;
         create_cbv(null, &[0x1000, 0, 256, 0], handle);
         assert_eq!(view(handle), Some(View::Constant(0x1000, 256)));
         create_cbv(null, std::ptr::null(), handle);
@@ -1288,7 +1439,9 @@ mod tests {
     fn views_survive_copies() {
         let null = std::ptr::null();
         let mut heap = vec![0u64; 4 * 8]; // four 32-byte slots
-        let at = |i: usize| heap.as_ptr() as u64 + 32 * i as u64;
+        // Written through the handles: one mutable pointer for all.
+        let base = heap.as_mut_ptr() as u64;
+        let at = |i: usize| base + 32 * i as u64;
         let (s0, s1, s2, s3) = (at(0), at(1), at(2), at(3));
         create_cbv(null, &[0x1000, 1, 256, 0], s0);
         assert_eq!(view(s0), Some(View::Constant(0x1_0000_1000, 256)));
@@ -1340,6 +1493,221 @@ mod tests {
         assert_ne!(constant_words(0x1000, 1 << 14), constant_words(0x1000, 64));
     }
 
+    /// The words of each view dimension's union member up to its last
+    /// field, from the D3D12 structures (the console's descriptions have
+    /// the host's layout), against the tables [`placed_clean`] uses.
+    #[test]
+    fn placed_view_tables_follow_the_d3d12_layouts() {
+        use std::mem::{align_of, offset_of, size_of, size_of_val};
+        use windows::Win32::Graphics::Direct3D12::*;
+        // The words a member's fields take, checked to end it (only its
+        // tail padding after).
+        macro_rules! words {
+            ($t:ty, $last:ident) => {{
+                let end = offset_of!($t, $last) + size_of_val(&<$t>::default().$last);
+                assert_eq!(size_of::<$t>(), end.next_multiple_of(align_of::<$t>()), "{} ends with {}", stringify!($t), stringify!($last));
+                Some(end / 4)
+            }};
+        }
+        assert_eq!(size_of::<D3D12_SHADER_RESOURCE_VIEW_DESC>(), 40);
+        assert_eq!(size_of::<D3D12_UNORDERED_ACCESS_VIEW_DESC>(), 40);
+        assert_eq!(offset_of!(D3D12_SHADER_RESOURCE_VIEW_DESC, Anonymous), SRV_UNION * 4);
+        assert_eq!(offset_of!(D3D12_SHADER_RESOURCE_VIEW_DESC, Shader4ComponentMapping), (SRV_UNION - 2) * 4);
+        assert_eq!(offset_of!(D3D12_UNORDERED_ACCESS_VIEW_DESC, Anonymous), UAV_UNION * 4);
+        let srv = [
+            (D3D12_SRV_DIMENSION_BUFFER, words!(D3D12_BUFFER_SRV, Flags)),
+            (D3D12_SRV_DIMENSION_TEXTURE1D, words!(D3D12_TEX1D_SRV, ResourceMinLODClamp)),
+            (D3D12_SRV_DIMENSION_TEXTURE1DARRAY, words!(D3D12_TEX1D_ARRAY_SRV, ResourceMinLODClamp)),
+            (D3D12_SRV_DIMENSION_TEXTURE2D, words!(D3D12_TEX2D_SRV, ResourceMinLODClamp)),
+            (D3D12_SRV_DIMENSION_TEXTURE2DARRAY, words!(D3D12_TEX2D_ARRAY_SRV, ResourceMinLODClamp)),
+            // Its one field is named unused: nothing to read.
+            (D3D12_SRV_DIMENSION_TEXTURE2DMS, Some(0)),
+            (D3D12_SRV_DIMENSION_TEXTURE2DMSARRAY, words!(D3D12_TEX2DMS_ARRAY_SRV, ArraySize)),
+            (D3D12_SRV_DIMENSION_TEXTURE3D, words!(D3D12_TEX3D_SRV, ResourceMinLODClamp)),
+            (D3D12_SRV_DIMENSION_TEXTURECUBE, words!(D3D12_TEXCUBE_SRV, ResourceMinLODClamp)),
+            (D3D12_SRV_DIMENSION_TEXTURECUBEARRAY, words!(D3D12_TEXCUBE_ARRAY_SRV, ResourceMinLODClamp)),
+            (
+                D3D12_SRV_DIMENSION_RAYTRACING_ACCELERATION_STRUCTURE,
+                words!(D3D12_RAYTRACING_ACCELERATION_STRUCTURE_SRV, Location),
+            ),
+        ];
+        assert_eq!(size_of::<D3D12_TEX2DMS_SRV>(), 4);
+        let mut table = vec![None; SRV_READS.len()];
+        for (dimension, n) in srv {
+            table[dimension.0 as usize] = n;
+        }
+        assert_eq!(table, SRV_READS, "shader views");
+        let uav = [
+            (D3D12_UAV_DIMENSION_BUFFER, words!(D3D12_BUFFER_UAV, Flags)),
+            (D3D12_UAV_DIMENSION_TEXTURE1D, words!(D3D12_TEX1D_UAV, MipSlice)),
+            (D3D12_UAV_DIMENSION_TEXTURE1DARRAY, words!(D3D12_TEX1D_ARRAY_UAV, ArraySize)),
+            (D3D12_UAV_DIMENSION_TEXTURE2D, words!(D3D12_TEX2D_UAV, PlaneSlice)),
+            (D3D12_UAV_DIMENSION_TEXTURE2DARRAY, words!(D3D12_TEX2D_ARRAY_UAV, PlaneSlice)),
+            (D3D12_UAV_DIMENSION_TEXTURE2DMS, Some(0)),
+            (D3D12_UAV_DIMENSION_TEXTURE2DMSARRAY, words!(D3D12_TEX2DMS_ARRAY_UAV, ArraySize)),
+            (D3D12_UAV_DIMENSION_TEXTURE3D, words!(D3D12_TEX3D_UAV, WSize)),
+        ];
+        assert_eq!(size_of::<D3D12_TEX2DMS_UAV>(), 4);
+        let mut table = vec![None; UAV_READS.len()];
+        for (dimension, n) in uav {
+            table[dimension.0 as usize] = n;
+        }
+        assert_eq!(table, UAV_READS, "unordered views");
+    }
+
+    /// For every view dimension: the words its member has are kept (the
+    /// last of them too), the words past it and the padding are 0; the
+    /// resource description loses words 1 and 13 only; the address and
+    /// the console's words are kept; a dimension not in the tables keeps
+    /// everything.
+    #[test]
+    fn placed_views_lose_only_words_nothing_reads() {
+        let resource: [u32; 14] = std::array::from_fn(|k| 0x1e50_0000 + k as u32);
+        for unordered in [false, true] {
+            let (union, reads) = if unordered { (UAV_UNION, &UAV_READS[..]) } else { (SRV_UNION, &SRV_READS[..]) };
+            for dimension in 0..reads.len() as u32 + 3 {
+                let mut desc: [u32; 16] = std::array::from_fn(|k| 0xdead_0000 + k as u32);
+                desc[1] = dimension;
+                let (r, d) = placed_clean(unordered, &resource, &desc);
+                for k in 0..14 {
+                    assert_eq!(r[k], if k == 1 || k == 13 { 0 } else { resource[k] }, "resource word {k}");
+                }
+                let what = format!("unordered {unordered}, dimension {dimension}");
+                let Some(Some(n)) = reads.get(dimension as usize).copied() else {
+                    assert_eq!(d, desc, "{what}: an unknown dimension keeps every word");
+                    continue;
+                };
+                for k in 0..16 {
+                    let kept = k < union - 1 || (unordered && k == union - 1) || (union..union + n).contains(&k) || k >= 10;
+                    assert_eq!(d[k], if kept { desc[k] } else { 0 }, "{what}: word {k}");
+                }
+                // The last word the member has is kept, the next is 0.
+                if n > 0 {
+                    assert_eq!(d[union + n - 1], desc[union + n - 1], "{what}: last word read");
+                }
+                if union + n < 10 {
+                    assert_eq!(d[union + n], 0, "{what}: first word past the member");
+                }
+                // The format and dimension always; a shader view's
+                // component mapping, and the padding after it is 0.
+                assert_eq!(d[..2], desc[..2]);
+                if !unordered {
+                    assert_eq!((d[2], d[3]), (desc[2], 0), "{what}: mapping and padding");
+                }
+                assert_eq!(placed_clean(unordered, &r, &d), (r, d), "{what}: clean already");
+                // Views of objects lose the same words.
+                assert_eq!(view_clean(unordered, desc[..10].try_into().unwrap())[..], d[..10], "{what}: object view");
+            }
+        }
+    }
+
+    /// A view of a resource object written again with other junk where
+    /// nothing reads is the same table entry and record: the slot keeps
+    /// its key, and the rewrite is counted. A word a view reads, or
+    /// another counter resource, is another entry.
+    #[test]
+    fn junk_only_rewrites_of_object_views_keep_the_entry() {
+        use std::sync::atomic::Ordering::Relaxed;
+        let null = std::ptr::null();
+        let mut slots = [0u64; 2 * 4];
+        let a = slots.as_mut_ptr() as u64;
+        let b = a + 32;
+        // SAFETY: both handles are slots of 32 bytes above.
+        let record_words = |handle: u64| unsafe { *(handle as *const [u32; 3]) };
+        // A resource object no other test uses (never looked at).
+        let texture = 0x7778_0000usize;
+        let entries = || VIEWS.lock().unwrap().list.iter().filter(|(v, _)| v.as_ref().is_some_and(|v| v.resources()[0] == texture)).count();
+        // A 2D shader view (four mips from mip 1), junk in the padding
+        // and past its member.
+        let srv = |junk: u32, mips: u32| -> [u32; 10] { [28, 4, 0x1688, junk, 1, mips, 0, 0, junk ^ 0x55, junk.rotate_left(7)] };
+        let kept = OBJECT_WRITTEN[2].load(Relaxed);
+        create_srv(null, texture as This, &srv(0x7fff_1234, 4), a);
+        create_srv(null, texture as This, &srv(0x0bad_f00d, 4), a);
+        assert!(OBJECT_WRITTEN[2].load(Relaxed) > kept, "a rewrite that kept the record");
+        create_srv(null, texture as This, &srv(0x3141_5926, 4), b);
+        assert_eq!(record_words(a), record_words(b), "one record, so one slot key");
+        assert_eq!(view(a), Some(View::Shader(texture, Some([28, 4, 0x1688, 0, 1, 4, 0, 0, 0, 0]))));
+        assert_eq!(entries(), 1);
+        create_srv(null, texture as This, &srv(0x3141_5926, 3), b);
+        assert_ne!(record_words(a), record_words(b), "another mip count");
+        assert_eq!(entries(), 2);
+        // A 2D unordered view reads its mip and plane, not the six words
+        // after them.
+        let uav = |junk: u32, mip: u32| -> [u32; 10] { [28, 4, mip, 0, junk, junk, !junk, junk ^ 1, junk ^ 2, junk ^ 3] };
+        create_uav(null, texture as This, null, &uav(0x1111_2222, 2), a);
+        create_uav(null, texture as This, null, &uav(0x3333_4444, 2), b);
+        assert_eq!(record_words(a), record_words(b));
+        assert_eq!(entries(), 3);
+        create_uav(null, texture as This, null, &uav(0x3333_4444, 1), b);
+        assert_ne!(record_words(a), record_words(b), "another mip");
+        create_uav(null, texture as This, 0x7779_0000usize as This, &uav(0x1111_2222, 2), b);
+        assert_ne!(record_words(a), record_words(b), "another counter");
+        assert_eq!(entries(), 5);
+        // No description: the resource's own view, as it was.
+        create_srv(null, texture as This, std::ptr::null(), a);
+        assert_eq!(view(a), Some(View::Shader(texture, None)));
+        forget(texture);
+        forget(0x7779_0000);
+        assert_eq!(entries(), 0);
+    }
+
+    /// A placed view written again with other junk where nothing reads is
+    /// the same shape and the same record (the host keys a slot by it):
+    /// the slot is not made again. A word a view reads still tells views
+    /// apart.
+    #[test]
+    fn junk_only_rewrites_keep_the_shape_and_the_slot_key() {
+        use std::sync::atomic::Ordering::Relaxed;
+        if !inline() {
+            return;
+        }
+        let null = std::ptr::null();
+        // Written through the handles: mutable, one pointer for both.
+        let mut slots = [0u64; 2 * 4];
+        let a = slots.as_mut_ptr() as u64;
+        let b = a + 32;
+        // SAFETY: both handles are slots of 32 bytes above.
+        let record_words = |handle: u64| unsafe { *(handle as *const [u32; 3]) };
+        let address = 0xd_5310_0000u64;
+        // A 2D texture's description and a 2D view of it (four mips from
+        // mip 1), with junk where nothing reads; no other test uses them.
+        let resource = |junk: u32| -> [u32; 14] { [3, junk, 0x1_0000, 0, 512, 0, 256, 4 << 16 | 1, 28, 1, 0, 0x5c9_1e07, 0, !junk] };
+        let srv = |junk: u32, mips: u32| -> [u32; 16] {
+            [28, 4, 0x1688, junk, 1, mips, 0, 0, junk ^ 0x55, junk.rotate_left(7), address as u32, (address >> 32) as u32, 0xc0, 0, 0, 7]
+        };
+        let shapes = || VIEWS.lock().unwrap().shapes.iter().filter(|s| s.1[11] == 0x5c9_1e07).count();
+        let junk_before = [1, 2].map(|i| PLACED_WRITTEN[i].load(Relaxed));
+        create_placed_srv(null, &resource(0x2000_0001), &srv(0x7fff_1234, 4), a);
+        create_placed_srv(null, &resource(0x3141_5926), &srv(0x0bad_f00d, 4), b);
+        assert_eq!(record_words(a), record_words(b), "one record, so one slot key");
+        assert_eq!(view(a), view(b));
+        assert_eq!(shapes(), 1, "one shape");
+        // Written again into its own slot: a rewrite that kept the record.
+        let kept = PLACED_WRITTEN[3].load(Relaxed);
+        create_placed_srv(null, &resource(0x2718_2818), &srv(0x1414_2135, 4), a);
+        assert!(PLACED_WRITTEN[3].load(Relaxed) > kept);
+        assert_eq!(record_words(a), record_words(b));
+        // Both had junk in both descriptions (other tests may count too).
+        let junk_after = [1, 2].map(|i| PLACED_WRITTEN[i].load(Relaxed));
+        assert!(junk_after[0] >= junk_before[0] + 2 && junk_after[1] >= junk_before[1] + 2);
+        // Another mip count is another view.
+        create_placed_srv(null, &resource(0x2000_0001), &srv(0x7fff_1234, 3), b);
+        assert_ne!(record_words(a), record_words(b));
+        assert_eq!(shapes(), 2);
+        // The same for an unordered 2D view: its mip and plane are read,
+        // the six words after them are not.
+        let uav = |junk: u32, mip: u32| -> [u32; 16] {
+            [28, 4, mip, 0, junk, junk, !junk, junk ^ 1, junk ^ 2, junk ^ 3, address as u32, (address >> 32) as u32, 0xc0, 0, 0, 7]
+        };
+        create_placed_uav(null, &resource(5), &uav(0x1111_2222, 2), a);
+        create_placed_uav(null, &resource(6), &uav(0x3333_4444, 2), b);
+        assert_eq!(record_words(a), record_words(b));
+        assert_eq!(shapes(), 3);
+        create_placed_uav(null, &resource(6), &uav(0x3333_4444, 1), b);
+        assert_ne!(record_words(a), record_words(b));
+        assert_eq!(shapes(), 4);
+    }
+
     /// The leak of run 65: a title that writes constant buffer views and
     /// views of placed memory at ever new addresses adds nothing to the
     /// table; one shape stands for all the placed views alike.
@@ -1349,10 +1717,12 @@ mod tests {
             return;
         }
         let null = std::ptr::null();
-        let slots = [0u64; 4];
-        let at = slots.as_ptr() as u64;
-        // A resource description and a view no other test uses.
-        let resource: [u32; 14] = std::array::from_fn(|k| 0x5ee0_0000 + k as u32);
+        let mut slots = [0u64; 4];
+        let at = slots.as_mut_ptr() as u64;
+        // A resource description and a view no other test uses (without
+        // the padding words, which are not recorded).
+        let mut resource: [u32; 14] = std::array::from_fn(|k| 0x5ee0_0000 + k as u32);
+        (resource[1], resource[13]) = (0, 0);
         let mut desc: [u32; 16] = std::array::from_fn(|k| 0x7a70_0000 + k as u32);
         let mine = |v: &View| match v {
             View::Constant(address, _) => (0x6_0000_0000..0x6_1000_0000).contains(address),
@@ -1385,12 +1755,13 @@ mod tests {
         // a slot's view by them), and differ with the address.
         // SAFETY: both handles are slots of 32 bytes above.
         let words = |handle: u64| unsafe { *(handle as *const [u32; 3]) };
-        let other = [0u64; 4];
+        let mut other = [0u64; 4];
+        let other = other.as_mut_ptr() as u64;
         create_cbv(null, &[0x40, 6, 512, 0], at);
-        create_cbv(null, &[0x40, 6, 512, 0], other.as_ptr() as u64);
-        assert_eq!(words(at), words(other.as_ptr() as u64));
-        create_cbv(null, &[0x140, 6, 512, 0], other.as_ptr() as u64);
-        assert_ne!(words(at), words(other.as_ptr() as u64));
+        create_cbv(null, &[0x40, 6, 512, 0], other);
+        assert_eq!(words(at), words(other));
+        create_cbv(null, &[0x140, 6, 512, 0], other);
+        assert_ne!(words(at), words(other));
     }
 
     /// A released resource's views go stale; the same view of a new
@@ -1398,8 +1769,10 @@ mod tests {
     #[test]
     fn views_die_with_their_resource() {
         let null = std::ptr::null();
-        let slots = [0u64; 2 * 4];
-        let (a, b) = (slots.as_ptr() as u64, slots.as_ptr() as u64 + 32);
+        // Written through the handles: mutable, one pointer for both.
+        let mut slots = [0u64; 2 * 4];
+        let a = slots.as_mut_ptr() as u64;
+        let b = a + 32;
         let resource = 0x7777_0000usize as This;
         create_srv(null, resource, std::ptr::null(), a);
         assert_eq!(view(a), Some(View::Shader(0x7777_0000, None)));

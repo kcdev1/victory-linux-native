@@ -48,6 +48,9 @@ mod host_rt_probes;
 mod indirect;
 #[cfg(windows)]
 mod inplace;
+// The rings and submissions are kept in diagnostics builds only.
+#[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
+mod launches;
 #[cfg(not(windows))]
 pub mod linux;
 pub mod list;
@@ -57,6 +60,7 @@ mod present;
 mod primitive;
 pub mod query;
 pub mod queue;
+mod relook;
 #[cfg(feature = "diagnostics")]
 pub mod replay;
 pub mod resource;
@@ -68,6 +72,7 @@ mod memory;
 // The settings menu (F1): its keys come from victory-hle's `gameinput`.
 pub mod menu;
 mod ped_watch;
+mod popout;
 mod shadow;
 pub mod signature;
 #[cfg(feature = "diagnostics")]
@@ -76,6 +81,7 @@ mod slot_trace;
 mod stale_probe;
 mod stall;
 mod standin;
+mod swap;
 mod texture;
 mod vram;
 mod watch;

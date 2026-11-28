@@ -116,6 +116,31 @@ pub(crate) struct HostHeap {
     /// view of the title's is made there), so every path that makes it
     /// makes its view as before. Taken after `made`.
     standins: Mutex<std::collections::HashMap<u32, Shown>>,
+    /// `VICTORY_TEXTURE_SWAP` (`crate::swap`): title slots that go on
+    /// showing their old host copy while the copy of what the title wrote
+    /// there since is made and uploaded, by slot. Such a slot's `made` is
+    /// the record of the view it shows. Taken after `made`, never with
+    /// `standins`.
+    swaps: Mutex<std::collections::HashMap<u32, Swap>>,
+    /// How many `swaps` there are (looked at without the lock).
+    swapping: std::sync::atomic::AtomicUsize,
+}
+
+/// A title slot that keeps showing its old copy ([`HostHeap::swaps`]).
+struct Swap {
+    /// The title's record written since (the view to change over to).
+    key: u64,
+    /// The slot's descriptor in title memory.
+    handle: u64,
+    /// The frame of the title's first write since the slot showed its copy.
+    since: u64,
+    /// The new view's host copy, made beside the old one, the frame it was,
+    /// whether it had had no fill then (its first fill is then its
+    /// upload), and its title texture.
+    whole: Option<(std::sync::Arc<crate::resource::HostTexture>, u64, bool, usize)>,
+    /// The submission whose list uploads it (0 until that list is
+    /// submitted).
+    switch: Option<std::sync::Arc<std::sync::atomic::AtomicU64>>,
 }
 
 /// A title slot showing a stand-in ([`HostHeap::standins`]).
@@ -144,6 +169,8 @@ enum AtWrite {
     Offer,
     /// As before.
     Go,
+    /// As before, a slot read through a table lately (no stand-in).
+    Tabled,
 }
 
 /// Title memory by the placed texture views that describe it: per span of
@@ -588,8 +615,13 @@ struct Waiting {
 }
 
 impl Waiting {
+    /// First due at `due`, or at the frame it was `written` in if that is
+    /// later: a title's write is due at once (`due` 0), and a first due of
+    /// 0 made every wait count from the run's first frame (the oldest first
+    /// due 679 frames ago at frame 679, k1).
     fn new(due: u64, written: u64, write: u64) -> Self {
-        Waiting { due, written, write, looks: 0, mapped: 0, checked: (0, 0, 0, 0, 0), first_due: Some(due), room: false }
+        let first_due = Some(due.max(written));
+        Waiting { due, written, write, looks: 0, mapped: 0, checked: (0, 0, 0, 0, 0), first_due, room: false }
     }
 
     /// Its class in the queue ([`DUE_CLASSES`]).
@@ -630,6 +662,17 @@ pub(crate) fn wait_class(frames: u64) -> usize {
         0 => 0,
         1..10 => 1,
         10..100 => 2,
+        _ => 3,
+    }
+}
+
+/// The band of a due slot's age, `frames` since it was first due:
+/// under 10, under 100, under 1000, longer ([`TextureQueue::due_ages`]).
+pub(crate) fn age_band(frames: u64) -> usize {
+    match frames {
+        0..10 => 0,
+        10..100 => 1,
+        100..1000 => 2,
         _ => 3,
     }
 }
@@ -817,15 +860,34 @@ impl TextureQueue {
     /// uploaded is gone, and a look that finds nothing new would leave the
     /// slot null.
     fn let_go(&mut self, index: u32, frame: u64) {
+        self.let_go_until(index, frame, frame + 1);
+    }
+
+    /// [`TextureQueue::let_go`], due from frame `due`: a slot nobody read
+    /// lately whose copy went by `crate::room::unread_on` is not served
+    /// again at once, for nothing, but later, or as soon as texture
+    /// feedback sees it read ([`TextureQueue::seen`]). It stays in the
+    /// queue all the same: feedback does not see every read by index, and
+    /// a slot out of the queue would stay null until the title wrote it.
+    fn let_go_until(&mut self, index: u32, frame: u64, due: u64) {
         if self.slots.get(&index).is_some_and(|w| !w.room && w.mapped == 0 && w.checked.2 == 0) {
             return;
         }
         self.writes += 1;
-        let mut w = Waiting::new(frame + 1, frame, self.writes);
+        let mut w = Waiting::new(due, frame, self.writes);
         // Not a first upload since a write.
         w.first_due = None;
         w.room = true;
         self.slots.insert(index, w);
+    }
+
+    /// Whether texture feedback seeing slot `index` read at `frame` puts it
+    /// in the queue or makes it due ([`TextureQueue::seen`]): not in the
+    /// queue, or let go for room and due later than the next frame (only
+    /// [`TextureQueue::let_go_until`] does that; [`TextureQueue::let_go`]'s
+    /// are due the frame after theirs).
+    fn seen_queues(&self, index: u32, frame: u64) -> bool {
+        self.slots.get(&index).is_none_or(|w| w.room && w.due > frame + 1)
     }
 
     /// Whether slot `index` waits because its host copy was let go for
@@ -892,6 +954,42 @@ impl TextureQueue {
         self.slots.get(&index).map(|w| w.checked).filter(|c| c.2 != 0)
     }
 
+    /// Slot `index` (as handed out with `write`), waiting for such a look,
+    /// keeps what was noted of it but its print, which is `print` (not 0):
+    /// its class, due frame and looks stay as they are.
+    fn reprint(&mut self, index: u32, write: u64, print: u64) {
+        if let Some(w) = self.same(index, write).filter(|w| w.checked.2 != 0 && print != 0) {
+            w.checked.2 = print;
+        }
+    }
+
+    /// Slot `index`, called done, whose memory `at` (address, bytes) a look
+    /// found changed since (`crate::relook`, `VICTORY_TEXTURE_DONE_LOOKS`):
+    /// back in the queue, due at `frame`, waiting for a look after a whole
+    /// upload in frame `uploaded` with print `print` (one its memory does
+    /// not have now): that look finds it changed and it is uploaded again,
+    /// the usual looks after. Not a first upload since a write. A slot the
+    /// queue holds already stays as it is. Returns whether it was put in.
+    fn again(&mut self, index: u32, frame: u64, at: (u64, u64), print: u64, uploaded: u64) -> bool {
+        if self.slots.contains_key(&index) || print == 0 {
+            return false;
+        }
+        self.writes += 1;
+        let mut w = Waiting::new(frame, frame, self.writes);
+        w.first_due = None;
+        w.looks = 1;
+        w.checked = (at.0, at.1, print, 0, uploaded);
+        self.slots.insert(index, w);
+        true
+    }
+
+    /// [`TextureQueue::again`], with the write the slot was put in as
+    /// (which the pass hands back with its look at it: the pop-out census
+    /// tells the put-back from a title write by it, `crate::popout`).
+    fn put_back(&mut self, index: u32, frame: u64, at: (u64, u64), print: u64, uploaded: u64) -> Option<u64> {
+        self.again(index, frame, at, print, uploaded).then_some(self.writes)
+    }
+
     /// The memory slot `index`'s texture lies in was mapped, unmapped or
     /// written in `frame`: the slot is looked at from frame `due` as one
     /// written now, whatever was known of it (a pass at work on it does
@@ -913,14 +1011,23 @@ impl TextureQueue {
     /// not in the queue: each not in it now is put in, due at `frame`, as
     /// one written then ([`TextureQueue::changed`]). One that is in the
     /// queue already stays as it is: `changed` would start it afresh and
-    /// forget its looks and what was mapped at its last upload. Returns
-    /// how many were put in.
+    /// forget its looks and what was mapped at its last upload; but one
+    /// let go for room as unread and due later
+    /// ([`TextureQueue::let_go_until`]) is due at `frame`. Returns how many
+    /// were put in or made due.
     fn seen(&mut self, slots: &[u32], frame: u64) -> usize {
         let mut n = 0;
         for &index in slots {
             if !self.slots.contains_key(&index) {
                 self.changed(index, frame, frame);
                 n += 1;
+            } else if let Some(w) = self.slots.get_mut(&index).filter(|w| w.room && w.due > frame + 1) {
+                // Let go for room as unread, due later
+                // ([`TextureQueue::let_go_until`]): read now, due now. The
+                // rule was wrong about it (`crate::room::UNREAD`).
+                w.due = frame;
+                n += 1;
+                crate::room::UNREAD[3].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             }
         }
         n
@@ -930,6 +1037,19 @@ impl TextureQueue {
     /// (0: not uploaded, or all of it was).
     fn mapped(&self, index: u32) -> u64 {
         self.slots.get(&index).map_or(0, |w| w.mapped)
+    }
+
+    /// The slots due at `frame` by [`age_band`] of the frames since each was
+    /// first due (since it was due, for one uploaded since its write): the
+    /// four bands of those for which `read` holds (texture feedback saw them
+    /// read lately), then the four of the others.
+    fn due_ages(&self, frame: u64, read: &dyn Fn(u32) -> bool) -> [u64; 8] {
+        let mut bands = [0u64; 8];
+        for (&index, w) in self.slots.iter().filter(|(_, w)| w.due <= frame) {
+            let age = frame.saturating_sub(w.first_due.unwrap_or(w.due));
+            bands[if read(index) { 0 } else { 4 } + age_band(age)] += 1;
+        }
+        bands
     }
 
     /// For the frame line: slots in the queue; of them due at `frame`;
@@ -1442,6 +1562,8 @@ impl HostHeap {
             placed: Mutex::default(),
             buffer_scope: Default::default(),
             standins: Mutex::default(),
+            swaps: Mutex::default(),
+            swapping: std::sync::atomic::AtomicUsize::new(0),
         };
         // A slot never written is undefined: shaders reading one (a slot
         // the title wrote in a way we do not know, or a table entry no
@@ -1666,7 +1788,9 @@ impl HostHeap {
     /// (their draws make them), and for which `wanted` holds (seen read
     /// lately, and the title's view one of a texture the pass would
     /// upload) are put in the queue, due at `frame` ([`TextureQueue::seen`]),
-    /// at most `max`. Returns how many.
+    /// at most `max`. Returns how many. So too, and read through a table
+    /// lately or not, are made due those that wait as let go for room as
+    /// unread (`crate::room::unread_on`).
     /// A slot leaves the queue once it is up to date, and one the pass
     /// found nothing to make for leaves it too, so a slot the title's
     /// shaders read while it is null would otherwise wait for the title's
@@ -1678,17 +1802,25 @@ impl HostHeap {
             return 0;
         }
         let null: Vec<u32> = self.null_among(slots);
-        let mut out: Vec<u32> = {
+        // With whether each is in the queue already: let go for room as
+        // unread, due later (`crate::room::unread_on`).
+        let mut out: Vec<(u32, bool)> = {
             let textures = self.textures.lock().unwrap_or_else(|e| e.into_inner());
-            null.into_iter().filter(|i| !textures.slots.contains_key(i)).collect()
+            null.into_iter()
+                .filter(|&i| textures.seen_queues(i, frame))
+                .map(|i| (i, textures.slots.contains_key(&i)))
+                .collect()
         };
         // The title's views are read with no lock of the heap's held.
         let mut take = Vec::with_capacity(out.len().min(max));
-        for i in out.drain(..) {
+        for (i, queued) in out.drain(..) {
             if take.len() >= max {
                 break;
             }
-            if !self.tabled_lately(i, frame) && wanted(i) {
+            // One let go as unread is made due even if a table lists it: a
+            // table built every frame that does not read it would keep it
+            // waiting for its turn.
+            if (queued || !self.tabled_lately(i, frame)) && wanted(i) {
                 take.push(i);
             }
         }
@@ -1705,6 +1837,16 @@ impl HostHeap {
         let textures = self.textures.lock().unwrap_or_else(|e| e.into_inner());
         let (due, waiting) = textures.due_among(slots, frame, 10);
         [null, due, waiting]
+    }
+
+    /// The due slots by age and by whether texture feedback saw them read
+    /// within `crate::feedback::seen_frames` ([`TextureQueue::due_ages`]).
+    /// Read only.
+    pub(crate) fn texture_due_ages(&self, frame: u64) -> [u64; 8] {
+        let frames = crate::feedback::seen_frames();
+        let feedback = crate::feedback::on();
+        let textures = self.textures.lock().unwrap_or_else(|e| e.into_inner());
+        textures.due_ages(frame, &|index| feedback && crate::feedback::sampled_within(index, frames))
     }
 
     /// Of title slots `slots`, those below the heap's count with no host
@@ -1782,13 +1924,67 @@ impl HostHeap {
         uploaded: u64,
     ) {
         self.serve(index);
+        self.texture_slot_relook(index, write, due, at, print, looks, uploaded);
+    }
+
+    /// [`HostHeap::texture_slot_recheck`] without noting that the pass
+    /// served the slot: a look of a blank source past the schedule, or one
+    /// put off (`crate::relook`), keeps no copy from being let go for room.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn texture_slot_relook(
+        &self,
+        index: u32,
+        write: u64,
+        due: u64,
+        at: (u64, u64),
+        print: u64,
+        looks: u8,
+        uploaded: u64,
+    ) {
         let mut textures = self.textures.lock().unwrap_or_else(|e| e.into_inner());
         textures.recheck(index, write, due, at, print, looks, uploaded);
+    }
+
+    /// Title slot `index` (as handed out with `write`), waiting for a look
+    /// after a whole upload, keeps that look's state with print `print`
+    /// (`crate::relook::FOUND`): see [`TextureQueue::reprint`].
+    pub(crate) fn texture_slot_reprint(&self, index: u32, write: u64, print: u64) {
+        self.textures.lock().unwrap_or_else(|e| e.into_inner()).reprint(index, write, print);
+    }
+
+    /// See [`TextureQueue::again`].
+    /// Returns the queue's write it was put in as (`None`: not put in).
+    pub(crate) fn texture_slot_again(
+        &self,
+        index: u32,
+        frame: u64,
+        at: (u64, u64),
+        print: u64,
+        uploaded: u64,
+    ) -> Option<u64> {
+        self.textures.lock().unwrap_or_else(|e| e.into_inner()).put_back(index, frame, at, print, uploaded)
     }
 
     /// See [`TextureQueue::checked`].
     pub(crate) fn texture_slot_checked(&self, index: u32) -> Option<(u64, u64, u64, u8, u64)> {
         self.textures.lock().unwrap_or_else(|e| e.into_inner()).checked(index)
+    }
+
+    /// Of the slots of the queue waiting for a look after a whole upload,
+    /// those whose print is `print`, and of them those with `looks` looks
+    /// or more (`crate::relook`'s blank slots, and those past the schedule).
+    pub(crate) fn texture_slots_printed(&self, print: u64, looks: u8) -> (u64, u64) {
+        let textures = self.textures.lock().unwrap_or_else(|e| e.into_inner());
+        let printed = textures.slots.values().filter(|w| w.checked.2 == print);
+        printed.fold((0, 0), |(n, past), w| (n + 1, past + u64::from(w.checked.3 >= looks)))
+    }
+
+    /// Whether title slot `index` is in the queue (due now or later), and
+    /// whether a draw read it through a table lately (as of `frame`):
+    /// such a draw brings its copy up to date itself.
+    pub(crate) fn texture_slot_queued(&self, index: u32, frame: u64) -> (bool, bool) {
+        let queued = self.textures.lock().unwrap_or_else(|e| e.into_inner()).slots.contains_key(&index);
+        (queued, self.tabled_lately(index, frame))
     }
 
     /// Nothing to upload at title slot `index` now (its memory is not
@@ -1876,7 +2072,14 @@ impl HostHeap {
             // A stand-in shown there goes with its memory.
             return self.standin_drop(index);
         }
-        self.unmake(&mut made, index);
+        // `VICTORY_TEXTURE_SWAP`: the memory not mapped is the new view's;
+        // the slot shows its old copy, of other memory, until the swap
+        // changes over or gives up (`crate::swap`).
+        if self.swap_pending(index) {
+            crate::swap::count(crate::swap::AWAY_KEPT, 1);
+            return false;
+        }
+        self.unmake(&mut made, index, crate::popout::Cause::Gone);
         STALE[4].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         if crate::feedback::on() && crate::feedback::sampled_within(index, crate::feedback::seen_frames()) {
             crate::feedback::SEEN[crate::feedback::SEEN_GONE].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -1901,7 +2104,22 @@ impl HostHeap {
     /// (`crate::feedback::seen_keep`); of `wanted`, the `seen` bytes slots
     /// seen read refused may also take copies served lately that no such
     /// slot shows (`crate::feedback::seen_size`).
-    pub(crate) fn make_room(&self, balance: crate::resource::Balance, wanted: u64, share: u64, frame: u64, seen: u64) {
+    /// `VICTORY_ROOM_UNREAD` (`crate::room::unread_on`): after the copies
+    /// idle for `crate::room::idle`, copies that only slots nobody read
+    /// lately hold, idle for `crate::room::unread_idle`, for the room the
+    /// `read` bytes of `wanted` that slots read lately refused ask, with
+    /// what the card is over the line by first (`crate::room::unread_need`);
+    /// their slots wait as let go for room, due after that window's frames
+    /// or once read (`TextureQueue::let_go_until`).
+    pub(crate) fn make_room(
+        &self,
+        balance: crate::resource::Balance,
+        wanted: u64,
+        share: u64,
+        frame: u64,
+        seen: u64,
+        read: u64,
+    ) {
         use crate::room::{
             Candidate, GUARD, MADE, MADE_BYTES, MADE_COPIES, MADE_GUARDED, MADE_KEPT, MADE_MIPS, MADE_PASSED,
             MADE_SHORT, MADE_SLOTS, MADE_TIMES, PENDING, READ_FRAMES, Verdict,
@@ -1936,8 +2154,19 @@ impl HostHeap {
             }
         }
         let idle = crate::room::idle();
-        let copies = crate::resource::room_copies(idle.0, idle.1);
+        // `VICTORY_ROOM_UNREAD`: copies idle for `crate::room::unread_idle`
+        // are looked at too; only those no slot read lately holds may go by
+        // it. Without it they are looked at once in five seconds, only to
+        // count what it could take ([`crate::room::UNREAD_AVAILABLE`]).
+        let unread = crate::room::unread_on();
+        let wide = unread || crate::room::unread_census(now_ms);
+        let short = crate::room::unread_idle();
+        let (idle_ms, idle_frames) = if wide { crate::room::look_window(idle, short) } else { idle };
+        let copies = crate::resource::room_copies(idle_ms, idle_frames);
         if copies.is_empty() {
+            if wide {
+                crate::room::UNREAD_AVAILABLE.store(0, Relaxed);
+            }
             MADE[MADE_SHORT].fetch_add(1, Relaxed);
             return;
         }
@@ -1994,27 +2223,60 @@ impl HostHeap {
                 // Its own reference and its slots': any more is someone else's.
                 let held = past[i] || references[i] != 1 + slots;
                 let served = shown[i].iter().filter_map(|&s| self.served_at(s)).max();
+                let read = shown[i].iter().any(|&s| read_lately(s));
                 Candidate {
                     bytes: copy.bytes,
                     used: served.map_or(copy.used & 0xffff_ffff, |at| at.max(copy.used & 0xffff_ffff)),
                     shown: slots,
                     held,
-                    read: shown[i].iter().any(|&s| read_lately(s)),
+                    read,
                     served: served.is_some_and(|at| tenths.saturating_sub(at) * 100 < idle.0),
                     sampled: keep.is_some() && seen_read[i],
+                    long_idle: crate::host::long_ago(copy.used, idle.0, idle.1),
+                    unread: wide && feedback && !read && !seen_read[i],
+                    // A slot of it feedback never saw read (its stamp 0).
+                    unseen: !shown[i].iter().all(|&s| crate::feedback::sampled_within(s, u64::MAX)),
                 }
             })
             .collect();
+        // As without the rule: of the copies idle for long only.
         MADE[MADE_PASSED].fetch_add(
-            candidates.iter().filter(|c| c.held || c.read || c.served || c.sampled).count() as u64,
+            candidates.iter().filter(|c| c.long_idle && (c.held || c.read || c.served || c.sampled)).count() as u64,
             Relaxed,
         );
         crate::feedback::SEEN[crate::feedback::SEEN_KEPT].fetch_add(
-            candidates.iter().filter(|c| c.sampled && !c.held && !c.read && !c.served).count() as u64,
+            candidates.iter().filter(|c| c.long_idle && c.sampled && !c.held && !c.read && !c.served).count() as u64,
             Relaxed,
         );
         let mut order = crate::room::order(&candidates);
-        let available: u64 = order.iter().map(|&i| candidates[i].bytes).sum();
+        // The rule's copies after those idle for long (none without it),
+        // for at most the bytes slots read lately asked.
+        let mut by_rule = vec![false; candidates.len()];
+        let rule_from = order.len();
+        if wide {
+            let more = crate::room::order_unread(&candidates);
+            let bytes: u64 = more.iter().map(|&i| candidates[i].bytes).sum();
+            crate::room::UNREAD_AVAILABLE.store(bytes, Relaxed);
+            // What the rule would take but for slots never seen read.
+            let unseen: u64 = candidates
+                .iter()
+                .filter(|c| c.unseen && crate::room::Candidate { unseen: false, ..**c }.may_go_unread())
+                .map(|c| c.bytes)
+                .sum();
+            crate::room::UNREAD_UNSEEN.store(unseen, Relaxed);
+            if unread {
+                for &i in &more {
+                    by_rule[i] = true;
+                }
+                order.extend(more);
+            } else if !candidates.iter().any(|c| c.long_idle) {
+                // Only counted: as with no copy idle for long.
+                MADE[MADE_SHORT].fetch_add(1, Relaxed);
+                return;
+            }
+        }
+        let rule_available: u64 = order[rule_from..].iter().map(|&i| candidates[i].bytes).sum();
+        let idle_available: u64 = order[..rule_from].iter().map(|&i| candidates[i].bytes).sum();
         // For the slots seen read: copies served lately too, after the
         // idle ones, up to the bytes those slots asked.
         let seen = if size { seen.min(wanted) } else { 0 };
@@ -2023,7 +2285,20 @@ impl HostHeap {
             order.extend(crate::room::order_for_seen(&candidates));
         }
         let served_available: u64 = order[tier..].iter().map(|&i| candidates[i].bytes).sum();
-        let need = crate::room::need(balance.over, wanted, pending, share, available + served_available.min(seen));
+        let need = crate::room::need(balance.over, wanted, pending, share, idle_available + served_available.min(seen));
+        // The rule's own need (`crate::room::unread_need`): room for the
+        // slots read lately that were refused, the card brought under the
+        // line first; judged by itself, not by all the refused slots want
+        // (which slots nobody reads make large: it never engaged so).
+        let rule_need = if unread {
+            crate::room::unread_need(balance.over, read, pending, idle_available + rule_available)
+        } else {
+            0
+        };
+        // Copies served lately go for slots seen read only as without the
+        // rule: when the whole ask could be met.
+        let seen = if need == 0 { 0 } else { seen };
+        let need = need.max(rule_need);
         if need == 0 {
             if balance.over.saturating_add(wanted) > pending {
                 // The idle copies cannot bring the card under the line.
@@ -2039,19 +2314,21 @@ impl HostHeap {
         for &i in &order[tier..] {
             for_seen[i] = true;
         }
-        let mut seen_took = 0u64;
+        let (mut seen_took, mut rule_took) = (0u64, 0u64);
         let (went, _) = crate::room::take_until(&order, need, crate::room::MOST, |i| {
-            if for_seen[i] && seen_took >= seen {
+            if (for_seen[i] && seen_took >= seen) || (by_rule[i] && rule_took >= rule_need) {
                 return None;
             }
             let copy = &copies[i];
             let slots = shown[i].len() as u32;
+            // Idle for long, or (the rule's) as `crate::room::unread_idle` says.
+            let idle = if candidates[i].long_idle { idle } else { short };
             // A look first: nothing is made null for a copy that cannot go.
             crate::resource::let_go_for_room(copy.resource, copy.texture, slots, idle, mips, false)?;
             keys.clear();
             keys.extend(shown[i].iter().map(|&slot| made[slot as usize]));
             for &slot in &shown[i] {
-                self.unmake(&mut made, slot);
+                self.unmake(&mut made, slot, crate::popout::Cause::Room);
             }
             match crate::resource::let_go_for_room(copy.resource, copy.texture, slots, idle, mips, true) {
                 Some((bytes, shrink)) => {
@@ -2070,10 +2347,29 @@ impl HostHeap {
                     MADE[MADE_COPIES].fetch_add(1, Relaxed);
                     MADE[MADE_BYTES].fetch_add(bytes, Relaxed);
                     MADE[MADE_MIPS].fetch_add(u64::from(shrink), Relaxed);
-                    MADE[MADE_SLOTS].fetch_add(u64::from(slots), Relaxed);
                     let mut textures = self.textures.lock().unwrap_or_else(|e| e.into_inner());
+                    if by_rule[i] {
+                        use crate::room::UNREAD;
+                        rule_took = rule_took.saturating_add(bytes);
+                        UNREAD[0].fetch_add(1, Relaxed);
+                        UNREAD[1].fetch_add(bytes, Relaxed);
+                        UNREAD[2].fetch_add(u64::from(slots), Relaxed);
+                    } else {
+                        MADE[MADE_SLOTS].fetch_add(u64::from(slots), Relaxed);
+                    }
                     for &slot in &shown[i] {
-                        textures.let_go(slot, frame);
+                        // Nobody read them lately: not served again at once
+                        // for nothing, but due once the window they were
+                        // unread for has gone by again, or as soon as
+                        // feedback sees one read (a table's draw makes one,
+                        // the title's write queues it afresh). Never out of
+                        // the queue: a read feedback does not mark would
+                        // leave the slot null for good.
+                        if by_rule[i] {
+                            textures.let_go_until(slot, frame, frame + 1 + short.1);
+                        } else {
+                            textures.let_go(slot, frame);
+                        }
                     }
                     Some(bytes)
                 }
@@ -2150,11 +2446,18 @@ impl HostHeap {
         list.defer_host(move || noted.store(crate::host::started(), std::sync::atomic::Ordering::Release));
         // `VICTORY_TEXTURE_STANDIN`: each whole copy's first fill, and the
         // print of the memory it is made from.
-        if crate::standin::on() {
+        if crate::standin::on() || crate::swap::on() {
+            let swap = crate::swap::on();
             for u in &started {
                 let whole = u.whole.clone();
                 let span = crate::resource::texture_span(u.resource as crate::object::This);
-                list.defer_host(move || whole.note_fill(span));
+                list.defer_host(move || {
+                    whole.note_fill(span);
+                    // `VICTORY_TEXTURE_SWAP` (`crate::resource::pictures`).
+                    if swap {
+                        whole.note_source(span);
+                    }
+                });
             }
         }
         let n = started.len();
@@ -2226,7 +2529,7 @@ impl HostHeap {
             // in between; one the host makes nothing of now is made null.
             for (&slot, &key) in slots.iter().zip(&keys) {
                 if !self.remake(&mut made, slot, key) {
-                    self.unmake(&mut made, slot);
+                    self.unmake(&mut made, slot, crate::popout::Cause::UpgradeFail);
                     self.textures.lock().unwrap_or_else(|e| e.into_inner()).let_go(slot, frame);
                 }
             }
@@ -2257,10 +2560,15 @@ impl HostHeap {
 
     /// Makes host slot `index` null again, as it is before its view is
     /// made: a null view of the kind it held.
-    fn unmake(&self, made: &mut [u64], index: u32) {
+    /// `cause`: why, for the pop-out census (`crate::popout`).
+    fn unmake(&self, made: &mut [u64], index: u32, cause: crate::popout::Cause) {
         // A stand-in shown there (its `made` is 0) goes too.
         if self.standin_drop(index) {
             return;
+        }
+        // So does a swap (`crate::swap`): the slot shows nothing now.
+        if self.swap_end(index) {
+            crate::swap::count(crate::swap::ENDED, 1);
         }
         let Some(key) = made.get_mut(index as usize).map(std::mem::take) else {
             return;
@@ -2272,7 +2580,9 @@ impl HostHeap {
             Some(view) => null_for(&view, self.cpu(index)),
             None => null_view(self.cpu(index)),
         }
-        self.keep(index, None);
+        if self.keep(index, None) {
+            self.popped(index, key, cause);
+        }
     }
 
     /// Title slot `index` is a table's ([`HostHeap::tabled`]). `read`: a
@@ -2526,16 +2836,73 @@ impl HostHeap {
         self.keep(index, None);
     }
 
-    /// Slot `index` now views `resource` (or nothing of the host's).
-    fn keep(&self, index: u32, resource: Option<ID3D12Resource>) {
-        let mut kept = self.kept.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(slot) = kept.get_mut(index as usize) {
-            // A running submission may still read the old resource through
-            // this slot.
-            if let Some(old) = std::mem::replace(slot, resource) {
-                crate::host::retire(old);
+    /// Slot `index` now views `resource` (or nothing of the host's): a
+    /// host copy, for the pop-out census (`crate::popout`). Whether it
+    /// viewed a resource before.
+    fn keep(&self, index: u32, resource: Option<ID3D12Resource>) -> bool {
+        self.keep_as(index, resource, false)
+    }
+
+    /// [`HostHeap::keep`]; `standin`: the resource is a stand-in
+    /// (`crate::standin`), no host copy.
+    fn keep_as(&self, index: u32, resource: Option<ID3D12Resource>, standin: bool) -> bool {
+        let shows = resource.is_some();
+        let had = {
+            let mut kept = self.kept.lock().unwrap_or_else(|e| e.into_inner());
+            match kept.get_mut(index as usize) {
+                // A running submission may still read the old resource
+                // through this slot.
+                Some(slot) => std::mem::replace(slot, resource).map(crate::host::retire).is_some(),
+                None => false,
+            }
+        };
+        if index < self.count && crate::popout::on() {
+            if !shows {
+                // A stand-in let go inside a gap: null again.
+                if had {
+                    crate::popout::nulled(index);
+                }
+            } else if standin {
+                crate::popout::standin(index, crate::frame::current());
+            } else {
+                crate::popout::shown(index, crate::frame::current());
             }
         }
+        had
+    }
+
+    /// Whether host slot `index` views a resource now.
+    fn showing(&self, index: u32) -> bool {
+        self.kept.lock().unwrap_or_else(|e| e.into_inner()).get(index as usize).is_some_and(Option::is_some)
+    }
+
+    /// Whether title slot `index` was read lately: sampled (texture
+    /// feedback) or read through a table within `frames` frames.
+    fn read_within(&self, index: u32, frames: u64) -> bool {
+        (crate::feedback::on() && crate::feedback::sampled_within(index, frames)) || self.tabled_within(index, frames)
+    }
+
+    /// Whether a draw read title slot `index` through a table within
+    /// `frames` frames.
+    fn tabled_within(&self, index: u32, frames: u64) -> bool {
+        let stamp = self.tabled_stamp(index);
+        let now = (crate::frame::current() as u32).wrapping_add(1) & !TABLED_READ;
+        stamp & TABLED_READ != 0 && u64::from(now.wrapping_sub(stamp & !TABLED_READ)) < frames
+    }
+
+    /// The pop-out census (`crate::popout`): title slot `index`, made from
+    /// record `key`, stopped showing its host copy for `cause`.
+    fn popped(&self, index: u32, key: u64, cause: crate::popout::Cause) {
+        if !crate::popout::on() || index >= self.count || self.sampler {
+            return;
+        }
+        // Texture views only (buffer views are made null at every write).
+        let Some(view) = view_at(key as u32, (key >> 32) as u32).filter(is_texture_view) else {
+            return;
+        };
+        let object = matches!(view, View::Shader(..));
+        let read = self.read_within(index, crate::popout::READ_FRAMES);
+        crate::popout::dropped(index, cause, object, read, crate::frame::current());
     }
 
     /// Makes slot `index` (a dynamic one) a raw buffer view of `len` bytes
@@ -2728,9 +3095,16 @@ impl HostHeap {
         let Some(view) = view else {
             // Not a view of ours (never written, or of a resource the
             // title released): nothing to read.
+            if self.swap_end(index) {
+                crate::swap::count(crate::swap::ENDED, 1);
+            }
             if made[index as usize] != 0 {
-                made[index as usize] = 0;
+                let before = std::mem::take(&mut made[index as usize]);
+                let had = self.showing(index);
                 self.make_null(index);
+                if had {
+                    self.popped(index, before, crate::popout::Cause::NotOurs);
+                }
                 let _ = self.note_buffer(index, None, false);
             } else if self.standin_drop(index) {
                 let _ = self.note_buffer(index, None, false);
@@ -2740,13 +3114,20 @@ impl HostHeap {
             }
             return None;
         };
+        if made[index as usize] == key {
+            // The title wrote back the record the slot shows: a swap of it
+            // (`crate::swap`) has nothing to change over to.
+            if self.swapping.load(std::sync::atomic::Ordering::Relaxed) > 0 && self.swap_end(index) {
+                crate::swap::count(crate::swap::ENDED, 1);
+            }
+        }
         if made[index as usize] != key {
             // Views of other textures in the memory this one describes
             // are stale: their host slots read nothing from here on, and
             // let go of the host copies they held.
             for stale in self.note_buffer(index, Some(&view), for_draw) {
                 if stale != index {
-                    self.unmake(&mut made, stale);
+                    self.unmake(&mut made, stale, crate::popout::Cause::Stale);
                 }
             }
             // A view of a texture object that has no host copy yet waits
@@ -2781,9 +3162,19 @@ impl HostHeap {
                 KEPT_VIEWS_OTHER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 return Some(view);
             }
+            // `VICTORY_TEXTURE_SWAP` (`crate::swap`): a slot sampled lately
+            // keeps the copy it shows, a picture of the same image, until
+            // the new view's is uploaded.
+            if !self.sampler
+                && crate::swap::on()
+                && self.swap_at_write(&mut made, index, key, handle, &view, later, for_draw, waiting.is_some())
+            {
+                return Some(view);
+            }
             // `VICTORY_TEXTURE_STANDIN`: a placed texture view is shown at
             // once from a filled host copy, or gets a stand-in.
             let mut offer = false;
+            let mut tabled = false;
             // A stand-in the slot showed lives until its descriptor is
             // written over below.
             let mut _left = None;
@@ -2794,9 +3185,11 @@ impl HostHeap {
                 match self.standin_at_write(&mut made, index, key, &view, later, for_draw, &mut _left) {
                     AtWrite::Done => return Some(view),
                     AtWrite::Offer => offer = true,
+                    AtWrite::Tabled => tabled = true,
                     AtWrite::Go => {}
                 }
             }
+            let before = made[index as usize];
             made[index as usize] = if later { 0 } else { key };
             let kept = if later {
                 None
@@ -2805,8 +3198,26 @@ impl HostHeap {
             };
             if kept.is_none() && !self.sampler {
                 null_for(&view, self.cpu(index));
+                if before != 0 && filler_only(&view_at(before as u32, (before >> 32) as u32), &view) {
+                    NULLED_FILLER_ONLY.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
             }
-            self.keep(index, kept.flatten());
+            let shows = kept.as_ref().is_some_and(Option::is_some);
+            if self.keep(index, kept.flatten()) && before != 0 && !shows {
+                use crate::popout::Cause;
+                let cause = if !later {
+                    Cause::MakeFailed
+                } else if offer {
+                    Cause::WriteAsk
+                } else if waiting.is_some() {
+                    Cause::WriteObject
+                } else if tabled {
+                    Cause::WriteTabled
+                } else {
+                    Cause::WriteOther
+                };
+                self.popped(index, before, cause);
+            }
             if offer {
                 drop(made);
                 self.standin_offer(index, handle, key, &view, false);
@@ -2866,7 +3277,15 @@ impl HostHeap {
                                     && crate::watch::being_written(address as usize, len as usize))
                                 && crate::standin::head_print(address, len) == shown.tail.head
                         }));
-                let what = crate::standin::on_shown(same, later, for_draw, crate::standin::deferring_now());
+                // `VICTORY_TEXTURE_SWAP`: a draw's making too keeps it, its
+                // copy made beside (`crate::swap`): written now, the slot
+                // would name a copy whose upload runs after the lists
+                // submitted before.
+                let beside_draw = crate::swap::on() && for_draw && !crate::standin::deferring_now();
+                let what = crate::standin::on_shown(same, later, for_draw, crate::standin::deferring_now() || beside_draw);
+                if beside_draw && what == OnShown::Beside {
+                    crate::swap::count(crate::swap::BESIDE_DRAW, 1);
+                }
                 if what == OnShown::Keep {
                     shown.key = key;
                     count(KEPT, 1);
@@ -2918,7 +3337,7 @@ impl HostHeap {
             crate::standin::AtWrite::AsBefore => AtWrite::Go,
             crate::standin::AtWrite::Tabled => {
                 crate::standin::skipped(crate::standin::Skip::Tabled);
-                AtWrite::Go
+                AtWrite::Tabled
             }
             crate::standin::AtWrite::Ask => {
                 count(AT_WRITE_ASKED, 1);
@@ -3041,7 +3460,7 @@ impl HostHeap {
         srv_without_top_mips(&mut d, tail.shape.first, u32::from(tail.shape.levels));
         // SAFETY: a live texture and a slot of our heap.
         unsafe { host.device.CreateShaderResourceView(&tail.resource, Some(&d), self.cpu(index)) };
-        self.keep(index, Some(tail.resource.clone()));
+        self.keep_as(index, Some(tail.resource.clone()), true);
         let mut standins = self.standins.lock().unwrap_or_else(|e| e.into_inner());
         let old = standins.insert(
             index,
@@ -3249,6 +3668,275 @@ impl HostHeap {
         }
         self.keep(index, None);
         true
+    }
+
+    /// `VICTORY_TEXTURE_SWAP` (`crate::swap`): title slot `index` (the
+    /// slots' lock held, `made`) is made from record `key` of `view`, at
+    /// `handle`; `later`, `for_draw` as in `mirror`; `waiting`, a view of a
+    /// texture object with no host copy yet. True if the slot is left as it
+    /// is: a title write of a slot sampled lately, and not read through a
+    /// table, that shows a copy which is a picture of the new view's memory
+    /// (`crate::resource::pictures`) begins a swap (the old view stays); a
+    /// making of a slot with a swap under way
+    /// (the pass, a draw, a texture object's waiting slots) makes the new
+    /// copy beside the old one, or changes over at once if that copy holds
+    /// the host's own contents.
+    #[allow(clippy::too_many_arguments)]
+    fn swap_at_write(
+        &self,
+        made: &mut [u64],
+        index: u32,
+        key: u64,
+        handle: u64,
+        view: &View,
+        later: bool,
+        for_draw: bool,
+        waiting: bool,
+    ) -> bool {
+        use crate::swap::{ENDED, NOT_SAME, OBJECTS, STARTED, count};
+        use std::sync::atomic::Ordering::Relaxed;
+        let frame = crate::frame::current();
+        let shown = made[index as usize];
+        let old = || view_at(shown as u32, (shown >> 32) as u32);
+        // Most makings: no swap under way, and not a write that begins one.
+        if self.swapping.load(Relaxed) == 0 && (for_draw || !later || shown == 0) {
+            return false;
+        }
+        let mut swaps = self.swaps.lock().unwrap_or_else(|e| e.into_inner());
+        // Whether the slot may keep its old copy for a title write of
+        // `view` (`crate::swap::keeps`): cheapest first, the prints last.
+        let may_keep = || {
+            let texture = waiting || matches!(view, View::Placed(false, resource, _) if resource[0] != 1);
+            let Some(old) = old() else { return false };
+            let compatible = texture && swap_compatible(&old, view);
+            if !compatible || !self.showing(index) {
+                return false;
+            }
+            let sampled = crate::feedback::on() && crate::feedback::sampled_within(index, crate::swap::READ_FRAMES);
+            let tabled = self.tabled_within(index, crate::swap::READ_FRAMES);
+            if !sampled || tabled {
+                return false;
+            }
+            let from_copy = crate::standin::on() && placed_copy_shows(view);
+            let same = !from_copy && swap_same_picture(&old, view);
+            if !from_copy && !same {
+                count(NOT_SAME, 1);
+            }
+            crate::swap::keeps(true, sampled, tabled, texture, compatible, same, from_copy)
+        };
+        if let std::collections::hash_map::Entry::Vacant(entry) = swaps.entry(index) {
+            // Only the title's write of a view the slot would wait for.
+            if for_draw || !later || shown == 0 || !may_keep() {
+                return false;
+            }
+            entry.insert(Swap { key, handle, since: frame, whole: None, switch: None });
+            self.swapping.store(swaps.len(), Relaxed);
+            count(STARTED, 1);
+            if waiting {
+                count(OBJECTS, 1);
+            }
+            crate::popout::swap_started(index, frame);
+            #[cfg(feature = "diagnostics")]
+            crate::capture::op(0, || format!("texture swap: slot {index} written with a view of the picture it shows: keeps its host copy until the new one is uploaded"));
+            return true;
+        }
+        if swaps.get(&index).is_some_and(|swap| swap.key != key) {
+            // Written again (or copied as bytes): on towards the newer view
+            // if the title wrote one the slot may wait for, else the old way
+            // (a draw's making of another record too).
+            if for_draw || !later || !may_keep() {
+                swap_remove(&mut swaps, index);
+                self.swapping.store(swaps.len(), Relaxed);
+                count(ENDED, 1);
+                return false;
+            }
+            let Some(swap) = swaps.get_mut(&index) else { return false };
+            swap.key = key;
+            swap.handle = handle;
+            swap.whole = None;
+            swap.switch = None;
+        }
+        let Some(swap) = swaps.get_mut(&index) else { return false };
+        if !for_draw {
+            return true;
+        }
+        let texture = match placed_texture(view).as_ref().unwrap_or(view) {
+            &View::Shader(t, _) => Some(t),
+            _ => None,
+        };
+        let Some(texture) = texture else {
+            swap_remove(&mut swaps, index);
+            self.swapping.store(swaps.len(), Relaxed);
+            count(ENDED, 1);
+            return false;
+        };
+        if swap.whole.is_none() {
+            // Refused at the cap: the old copy stays, for as long as a
+            // swap may.
+            let Some(copy) = crate::resource::host_copy(texture as crate::object::This) else {
+                return true;
+            };
+            if crate::texture::host_wrote(texture) || !crate::texture::title_written(&copy.texture) {
+                // The host's own contents: nothing to upload, made now.
+                let since = swap.since;
+                swap_remove(&mut swaps, index);
+                self.swapping.store(swaps.len(), Relaxed);
+                crate::swap::switched(frame.saturating_sub(since));
+                return false;
+            }
+            let fresh = copy.first_fill.load(Relaxed) == 0;
+            swap.whole = Some((copy, frame, fresh, texture));
+        }
+        true
+    }
+
+    /// `VICTORY_TEXTURE_SWAP`: whether title slot `index` keeps its old
+    /// copy now (a swap is under way: `crate::relook`'s ring does not look
+    /// at it then).
+    pub(crate) fn swap_pending(&self, index: u32) -> bool {
+        self.swapping.load(std::sync::atomic::Ordering::Relaxed) > 0
+            && self.swaps.lock().unwrap_or_else(|e| e.into_inner()).contains_key(&index)
+    }
+
+    /// `VICTORY_TEXTURE_SWAP`: title slot `index` (the slots' lock held)
+    /// keeps its old copy no longer. True if it did.
+    fn swap_end(&self, index: u32) -> bool {
+        use std::sync::atomic::Ordering::Relaxed;
+        if self.swapping.load(Relaxed) == 0 {
+            return false;
+        }
+        let mut swaps = self.swaps.lock().unwrap_or_else(|e| e.into_inner());
+        let ended = swap_remove(&mut swaps, index).is_some();
+        self.swapping.store(swaps.len(), Relaxed);
+        ended
+    }
+
+    /// `VICTORY_TEXTURE_SWAP`: the pass (or a draw) uploaded title slot
+    /// `index`'s new copy made beside its old one on `list`: the slot
+    /// changes over once the submission of that list has run.
+    pub(crate) fn swap_switch(&self, list: &crate::host::HostList, index: u32) {
+        if self.swapping.load(std::sync::atomic::Ordering::Relaxed) == 0 {
+            return;
+        }
+        let mut swaps = self.swaps.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(swap) = swaps.get_mut(&index) else { return };
+        if swap.whole.is_none() || swap.switch.is_some() {
+            return;
+        }
+        let number = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let noted = number.clone();
+        list.defer_host(move || noted.store(crate::host::started(), std::sync::atomic::Ordering::Release));
+        swap.switch = Some(number);
+    }
+
+    /// `VICTORY_TEXTURE_SWAP`, at the start of the pass over textures
+    /// picked by index in `frame` ([`crate::swap::decide`]): swaps whose new
+    /// copy's upload has run change over to it (its view written over the
+    /// old one, never null in between); those whose copy went to no
+    /// submission are served again; those under way for longer than
+    /// `crate::swap::MOST_FRAMES` go the old way (null, a stand-in asked
+    /// for, due again).
+    pub(crate) fn swap_finish(&self, frame: u64) {
+        use crate::swap::{GAVE_UP, Step, count};
+        use std::sync::atomic::Ordering::{Acquire, Relaxed};
+        if self.sampler || self.swapping.load(Relaxed) == 0 {
+            return;
+        }
+        let finished = crate::host::finished();
+        let mut requeue = Vec::new();
+        let mut offers = Vec::new();
+        {
+            let mut made = self.made.lock().unwrap_or_else(|e| e.into_inner());
+            let mut swaps = self.swaps.lock().unwrap_or_else(|e| e.into_inner());
+            let todo: Vec<(u32, Step)> = swaps
+                .iter()
+                .filter_map(|(&index, swap)| {
+                    let host_own = swap.whole.as_ref().is_some_and(|(copy, _, _, texture)| {
+                        crate::texture::host_wrote(*texture) || !crate::texture::title_written(&copy.texture)
+                    });
+                    let switch = swap.switch.as_ref().map_or(0, |n| n.load(Acquire));
+                    let fresh = swap.whole.as_ref().and_then(|(copy, _, fresh, _)| fresh.then(|| copy.first_fill.load(Relaxed)));
+                    let at = swap.whole.as_ref().map(|w| w.1);
+                    match crate::swap::decide(frame, swap.since, at, host_own, switch, fresh, finished) {
+                        Step::Wait => None,
+                        step => Some((index, step)),
+                    }
+                })
+                .collect();
+            for (index, step) in todo {
+                match step {
+                    Step::Wait => {}
+                    Step::Again => {
+                        if let Some(swap) = swaps.get_mut(&index) {
+                            swap.whole = None;
+                            swap.switch = None;
+                        }
+                        requeue.push(index);
+                    }
+                    Step::Switch => {
+                        let Some(swap) = swaps.get_mut(&index) else { continue };
+                        // The copy made beside must still be the texture's:
+                        // made from the view, the slot would show whatever
+                        // copy the texture has now.
+                        let same = swap.whole.as_ref().is_some_and(|(whole, _, _, texture)| {
+                            crate::resource::host_copy_now(*texture as crate::object::This)
+                                .is_some_and(|c| std::sync::Arc::ptr_eq(&c, whole))
+                        });
+                        if !same {
+                            swap.whole = None;
+                            swap.switch = None;
+                            requeue.push(index);
+                            continue;
+                        }
+                        let Some(swap) = swap_remove(&mut swaps, index) else { continue };
+                        let before = made[index as usize];
+                        if self.remake(&mut made, index, swap.key) {
+                            crate::swap::switched(frame.saturating_sub(swap.since));
+                            #[cfg(feature = "diagnostics")]
+                            crate::capture::op(0, || format!("texture swap: slot {index} changed over to its new host copy"));
+                        } else {
+                            // The host makes nothing of the view now (its
+                            // `remake` made the slot null).
+                            made[index as usize] = 0;
+                            if self.keep(index, None) {
+                                self.popped(index, before, crate::popout::Cause::MakeFailed);
+                            }
+                            requeue.push(index);
+                        }
+                    }
+                    Step::GiveUp => {
+                        let Some(swap) = swap_remove(&mut swaps, index) else { continue };
+                        count(GAVE_UP, 1);
+                        let before = std::mem::take(&mut made[index as usize]);
+                        match view_at(swap.key as u32, (swap.key >> 32) as u32) {
+                            Some(view) => {
+                                null_for(&view, self.cpu(index));
+                                offers.push((index, swap.handle, swap.key, view));
+                            }
+                            None => null_view(self.cpu(index)),
+                        }
+                        if self.keep(index, None) {
+                            self.popped(index, before, crate::popout::Cause::SwapGaveUp);
+                        }
+                        requeue.push(index);
+                        #[cfg(feature = "diagnostics")]
+                        crate::capture::op(0, || format!("texture swap: slot {index} kept its copy as long as it may: null, as before"));
+                    }
+                }
+            }
+            self.swapping.store(swaps.len(), Relaxed);
+        }
+        if !requeue.is_empty() {
+            let mut textures = self.textures.lock().unwrap_or_else(|e| e.into_inner());
+            for &index in &requeue {
+                textures.written(index, frame, 0, true);
+            }
+        }
+        if crate::standin::on() {
+            for (index, handle, key, view) in offers {
+                self.standin_offer(index, handle, key, &view, false);
+            }
+        }
     }
 
     /// Whether host slot `index` shows `buffer`; `None` if it shows no
@@ -4369,6 +5057,35 @@ fn make(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<Kept> {
 /// since the start: the slot kept showing the old view.
 pub(crate) static KEPT_VIEWS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+/// Slots made null since the start when the title wrote them with a view
+/// that differed from the made one they had in words nothing reads only
+/// ([`filler_only`]). A guard, 0 by construction: every path that records
+/// a view with a description leaves those words out (`super::view_clean`,
+/// `super::placed_clean`), so such a write gets the record the slot has
+/// and is not made again. It counts if a path records them raw. (A slot
+/// left for later, made 0, has no made view to compare with.)
+pub(crate) static NULLED_FILLER_ONLY: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Whether `old` and `new` are views of one kind and of the same objects
+/// that differ in words nothing reads only, or not at all.
+fn filler_only(old: &Option<View>, new: &View) -> bool {
+    let same = |unordered, a: &Option<[u32; 10]>, b: &Option<[u32; 10]>| match (a, b) {
+        (Some(a), Some(b)) => super::view_clean(unordered, a) == super::view_clean(unordered, b),
+        _ => a == b,
+    };
+    match (old, new) {
+        (Some(View::Placed(unordered, resource, desc)), View::Placed(other_unordered, other, other_desc)) => {
+            unordered == other_unordered
+                && super::placed_clean(*unordered, resource, desc) == super::placed_clean(*unordered, other, other_desc)
+        }
+        (Some(View::Shader(r, a)), View::Shader(other, b)) => r == other && same(false, a, b),
+        (Some(View::Unordered(r, counter, a)), View::Unordered(other, other_counter, b)) => {
+            (r, counter) == (other, other_counter) && same(true, a, b)
+        }
+        _ => false,
+    }
+}
+
 /// Whether a slot written with another view of the placed texture it
 /// shows keeps showing the old one until the new is made;
 /// `VICTORY_KEEP_VIEWS=0` makes it null at once, as before.
@@ -4401,9 +5118,87 @@ fn same_kind_placed(a: &View, b: &View) -> bool {
     }
 }
 
+/// `VICTORY_TEXTURE_SWAP`: the view description words of a texture view
+/// (a placed texture's, a texture object's with a description).
+fn texture_view_words(view: &View) -> Option<[u32; 10]> {
+    match view {
+        View::Placed(false, resource, desc) if resource[0] != 1 => desc[..10].try_into().ok(),
+        View::Shader(_, Some(words)) => Some(*words),
+        _ => None,
+    }
+}
+
+/// `VICTORY_TEXTURE_SWAP`: whether a slot showing `old` may go on showing
+/// it while the title wrote `new` ([`crate::swap::compatible`]).
+fn swap_compatible(old: &View, new: &View) -> bool {
+    let (Some(a), Some(b)) = (texture_view_words(old), texture_view_words(new)) else {
+        return false;
+    };
+    let integer = |w: &[u32; 10]| view_integer(crate::resource::pc_format(w[0]));
+    crate::swap::compatible(Some(a[1]), integer(&a), Some(b[1]), integer(&b))
+}
+
+/// [`integer_format`] for what a shader view reads: also the stencil views
+/// (`X32_TYPELESS_G8X24_UINT` 22, `X24_TYPELESS_G8_UINT` 47), which read
+/// unsigned integers. Pure, for testing.
+fn view_integer(format: u32) -> Option<bool> {
+    match format {
+        22 | 47 => Some(false),
+        _ => integer_format(format),
+    }
+}
+
+/// `VICTORY_TEXTURE_SWAP`: a texture view's title texture (if made), the
+/// address of its memory, and its resource description.
+fn texture_image(view: &View) -> Option<(Option<crate::object::This>, u64, crate::resource::ResourceDesc)> {
+    match view {
+        View::Placed(false, resource, desc) if resource[0] != 1 => {
+            let address = u64::from(desc[10]) | u64::from(desc[11]) << 32;
+            Some((crate::resource::placed_known(address, resource), address, crate::resource::desc_of_words(resource)))
+        }
+        &View::Shader(t, _) => {
+            let this = t as crate::object::This;
+            let (at, desc) = crate::resource::texture_memory(this)?;
+            Some((Some(this), at as u64, desc))
+        }
+        _ => None,
+    }
+}
+
+/// `VICTORY_TEXTURE_SWAP`: whether the host copy of the texture `old`
+/// views is a picture of what `new` views now (`crate::resource::pictures`).
+fn swap_same_picture(old: &View, new: &View) -> bool {
+    let (Some((Some(texture), old_at, old_desc)), Some((_, at, desc))) = (texture_image(old), texture_image(new)) else {
+        return false;
+    };
+    crate::resource::pictures(texture, old_at, &old_desc, at, &desc)
+}
+
+/// `VICTORY_TEXTURE_SWAP`: takes title slot `index`'s swap out of `swaps`
+/// (the caller stores the count), for the census too.
+fn swap_remove(swaps: &mut std::collections::HashMap<u32, Swap>, index: u32) -> Option<Swap> {
+    let swap = swaps.remove(&index)?;
+    crate::popout::swap_closed(index);
+    Some(swap)
+}
+
+/// Whether `view` is a placed texture view whose texture has a host copy
+/// a title write may show at once (`crate::resource::copy_shows`).
+fn placed_copy_shows(view: &View) -> bool {
+    match view {
+        View::Placed(false, resource, desc) if resource[0] != 1 => {
+            let address = u64::from(desc[10]) | u64::from(desc[11]) << 32;
+            let len = crate::resource::placed_bytes(resource).unwrap_or(0);
+            crate::resource::placed_known(address, resource).is_some_and(|t| crate::resource::copy_shows(t, address, len))
+        }
+        _ => false,
+    }
+}
+
 /// Whether both are shader views of one texture the title placed in
-/// memory: the same address and the same resource description, whatever
-/// part of it each shows.
+/// memory: the same address and the same resource description (recorded
+/// without its padding words, `super::placed_clean`), whatever part of it
+/// each shows.
 fn same_placed_texture(a: &View, b: &View) -> bool {
     match (a, b) {
         (View::Placed(false, resource, desc), View::Placed(false, other, other_desc)) => {
@@ -4615,6 +5410,21 @@ fn null_view(at: D3D12_CPU_DESCRIPTOR_HANDLE) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `VICTORY_TEXTURE_SWAP`: a stencil view reads unsigned integers; a
+    /// slot showing one is no stand-in for a float depth view, nor the
+    /// other way round.
+    #[test]
+    fn a_stencil_view_is_an_unsigned_integer_one_for_the_swap() {
+        assert_eq!(view_integer(22), Some(false));
+        assert_eq!(view_integer(47), Some(false));
+        // The depth views beside them read floats.
+        assert_eq!(view_integer(21), None);
+        assert_eq!(view_integer(46), None);
+        assert_eq!(view_integer(62), Some(false));
+        assert_eq!(view_integer(64), Some(true));
+        assert!(!crate::swap::compatible(Some(4), view_integer(46), Some(4), view_integer(47)));
+    }
 
     /// A slot is made again on its range's copy only from the record it was
     /// made from, and once a record if that did not land.
@@ -5029,6 +5839,73 @@ mod tests {
         assert!(q.due(16, 100).iter().any(|d| d.0 == 98));
     }
 
+    /// A new print for a slot waiting for a look (`crate::relook::FOUND`)
+    /// changes nothing else of it: its class, due frame and looks stay; a
+    /// slot written again meanwhile, or one not waiting for a look, is left
+    /// as it is.
+    #[test]
+    fn a_reprinted_slot_keeps_its_look() {
+        let mut q = TextureQueue::default();
+        q.written(3, 1, 0, false);
+        let w3 = q.due(1, 100)[0].1;
+        q.recheck(3, w3, 40, (0x1000, 64), 1, 6, 2);
+        q.reprint(3, w3, 3);
+        assert_eq!(q.checked(3), Some((0x1000, 64, 3, 6, 2)));
+        assert!(q.due(39, 100).is_empty());
+        assert_eq!(q.due_classed(40, 100), [(3, w3, DUE_RECHECK)]);
+        // Never 0 (no look).
+        q.reprint(3, w3, 0);
+        assert_eq!(q.checked(3).map(|c| c.2), Some(3));
+        // Written again: the newer write stays as written.
+        q.written(3, 41, 41, false);
+        q.reprint(3, w3, 1);
+        assert_eq!(q.checked(3), None);
+        let w = q.due(41, 100)[0].1;
+        q.reprint(3, w, 1);
+        assert_eq!(q.checked(3), None);
+    }
+
+    /// A slot called done and put back by a look at it since
+    /// (`crate::relook`) waits for a look of the schedule's kind, due now,
+    /// with the print it was given and its upload's frame; one the queue
+    /// holds is left as it is.
+    #[test]
+    fn a_done_slot_put_back_waits_for_a_look() {
+        let mut q = TextureQueue::default();
+        q.written(4, 1, 0, false);
+        let w = q.due(1, 100)[0].1;
+        q.done(4, w);
+        assert!(q.due(2, 100).is_empty());
+        assert!(q.again(4, 900, (0x2000, 1 << 20), 0x57, 10));
+        assert_eq!(q.checked(4), Some((0x2000, 1 << 20, 0x57, 0, 10)));
+        let due = q.due_classed(900, 100);
+        assert_eq!(due.len(), 1);
+        assert_eq!((due[0].0, due[0].2), (4, DUE_RECHECK));
+        assert!(q.due(899, 100).is_empty());
+        // Not a first upload since a write.
+        assert_eq!(q.uploaded(4, due[0].1, 901), None);
+        // Held already: left as it is; nor with no print.
+        assert!(!q.again(4, 950, (0x3000, 1), 0x59, 11));
+        assert_eq!(q.checked(4).map(|c| c.2), Some(0x57));
+        assert!(!q.again(5, 950, (0x3000, 1), 0, 11));
+    }
+
+    /// The write a put-back is made as is the one the pass is handed with
+    /// the slot (the pop-out census tells a put-back from a title write by
+    /// it); none when the slot is not put in.
+    #[test]
+    fn a_put_back_names_the_write_the_pass_is_handed() {
+        let mut q = TextureQueue::default();
+        q.written(4, 1, 0, false);
+        let w = q.due(1, 100)[0].1;
+        q.done(4, w);
+        let again = q.put_back(4, 900, (0x2000, 1 << 20), 0x57, 10);
+        assert!(again.is_some_and(|a| a != w));
+        assert_eq!(q.due(900, 100), vec![(4, again.unwrap())]);
+        assert_eq!(q.put_back(4, 950, (0x3000, 1), 0x59, 11), None);
+        assert_eq!(q.put_back(5, 950, (0x3000, 1), 0, 11), None);
+    }
+
     /// Slots whose host copy was let go for room are served in a turn of
     /// their own, so a backlog of fresh slots does not keep them null; they
     /// are counted apart; a slot still waiting for its first upload stays
@@ -5336,6 +6213,40 @@ mod tests {
         assert_eq!((due[0].0, ahead, seen), (7, 1, vec![true]));
     }
 
+    /// `VICTORY_ROOM_UNREAD`: a slot whose copy went as unread waits as let
+    /// go for room, due only from the frame given, and stays in the queue;
+    /// seen read before then, it is due at once (counted), once; a slot let
+    /// go as before (due the next frame) is not touched by a sighting, and
+    /// one waiting for its first upload since its write stays as written.
+    #[test]
+    fn slots_let_go_as_unread_wait_until_due_or_seen_read() {
+        let mut q = TextureQueue::default();
+        q.written(1, 10, 0, false);
+        q.written(2, 10, 0, false);
+        q.written(3, 10, 0, false);
+        let write = |q: &TextureQueue, index: u32| q.due(u64::MAX, 100).iter().find(|d| d.0 == index).unwrap().1;
+        for i in [1, 2] {
+            let w = write(&q, i);
+            q.recheck(i, w, 20, (0x1000, 64), 7, 1, 12);
+        }
+        q.let_go_until(1, 30, 151);
+        q.let_go(2, 30);
+        q.let_go_until(3, 30, 151);
+        assert!(q.let_go_for_room(1) && q.let_go_for_room(2) && !q.let_go_for_room(3));
+        // Not due before 151, but in the queue all the same.
+        assert!(!q.due(150, 100).iter().any(|d| d.0 == 1));
+        assert!(q.due(151, 100).iter().any(|d| d.0 == 1 && d.1 == write(&q, 1)));
+        assert!(q.seen_queues(1, 40) && !q.seen_queues(2, 30) && !q.seen_queues(3, 40) && q.seen_queues(9, 40));
+        // Seen read at 40: 1 due at once; 2 and 3 as they were; 9 put in.
+        let (w2, w3) = (write(&q, 2), write(&q, 3));
+        assert_eq!(q.seen(&[1, 2, 3, 9], 40), 2);
+        assert!(q.due(40, 100).iter().any(|d| d.0 == 1));
+        assert!(!q.seen_queues(1, 40));
+        assert_eq!(q.seen(&[1], 41), 0);
+        assert_eq!((write(&q, 2), write(&q, 3)), (w2, w3));
+        assert_eq!(q.due_classed(40, 100).iter().find(|d| d.0 == 1).unwrap().2, DUE_LET_GO);
+    }
+
     /// The heap's part: of the slots seen read, only those below its count,
     /// null, not queued, not read through a table lately and wanted (a view
     /// the pass would upload) are put in the queue, at most `max`.
@@ -5410,6 +6321,53 @@ mod tests {
         // An old write's upload says nothing.
         assert_eq!(q.uploaded(3, w3 + 1000, 40), None);
         assert_eq!([0, 1, 9, 10, 99, 100, 5000].map(wait_class), [0, 1, 1, 2, 2, 3, 3]);
+    }
+
+    /// A title's write is due at once (due 0, as `queue_texture` puts it):
+    /// its wait runs from the frame of the write, not from the run's first
+    /// frame. Unfixed, the first upload of a slot written in frame 500 and
+    /// uploaded in 510 counted 510 frames, and the oldest due fresh one
+    /// "waited" as many frames as the run had. A table's slot due some
+    /// frames after its write waits from then.
+    #[test]
+    fn a_writes_wait_runs_from_its_frame() {
+        let mut q = TextureQueue::default();
+        q.written(5, 500, 0, false);
+        q.written(6, 500, 508, false);
+        assert_eq!(q.census(510)[10], 10);
+        assert_eq!(q.due_among(&[5, 6], 509, 9), (2, 1));
+        let write = |q: &TextureQueue, index: u32| q.due(u64::MAX, 100).iter().find(|d| d.0 == index).unwrap().1;
+        let (w5, w6) = (write(&q, 5), write(&q, 6));
+        assert_eq!(q.uploaded(5, w5, 510), Some(10));
+        assert_eq!(q.uploaded(6, w6, 510), Some(2));
+        // A change of its memory before the upload keeps the wait from the
+        // write.
+        q.written(7, 600, 0, false);
+        q.changed(7, 605, 606);
+        assert_eq!(q.uploaded(7, write(&q, 7), 610), Some(10));
+    }
+
+    /// The due slots by age since first due, apart for those read lately;
+    /// slots not due are not counted, and one uploaded since its write
+    /// counts from when it was due again.
+    #[test]
+    fn due_slots_are_banded_by_age_and_read() {
+        use super::age_band;
+        let mut q = TextureQueue::default();
+        q.written(1, 995, 0, false);
+        q.written(2, 950, 0, false);
+        q.written(3, 500, 0, false);
+        q.written(4, 0, 0, false);
+        q.written(5, 1000, 0, false);
+        q.written(9, 990, 2000, false);
+        let w3 = q.due(u64::MAX, 100).iter().find(|d| d.0 == 3).unwrap().1;
+        // Slot 3 uploaded in part at 990, due again at 995: 5 frames.
+        assert_eq!(q.uploaded(3, w3, 990), Some(490));
+        q.partly(3, w3, 995, 4096);
+        let read = |i: u32| i == 1 || i == 4;
+        // Read: 1 (5 frames), 4 (1000). Not: 2 (50), 3 (5), 5 (0); 9 not due.
+        assert_eq!(q.due_ages(1000, &read), [1, 0, 0, 1, 2, 1, 0, 0]);
+        assert_eq!([0, 9, 10, 99, 100, 999, 1000].map(age_band), [0, 0, 1, 1, 2, 2, 3]);
     }
 
     /// Texture feedback's census counts, of the slots it is given, those
@@ -5713,5 +6671,35 @@ mod tests {
         assert_eq!(view(3, 2), (2, 2));
         assert_eq!(view(11, 1), (10, 1));
         assert_eq!(view(1, 20), (0, 11));
+    }
+
+    /// Placed views that differ in words nothing reads only are "filler
+    /// only" for the count of slots made null; a word a view reads, the
+    /// kind or another view kind is not.
+    #[test]
+    fn filler_only_tells_junk_from_a_real_change() {
+        let resource = |junk: u32| [3, junk, 0x1_0000, 0, 64, 0, 64, 1 << 16 | 1, 28, 1, 0, 0, 0, junk];
+        let desc = |junk: u32, mips: u32| [28, 4, 0x1688, junk, 0, mips, 0, 0, junk, junk, 0x5000, 0xd, 0, 0, 0, 0];
+        let old = Some(View::Placed(false, resource(7), desc(9, 1)));
+        assert!(filler_only(&old, &View::Placed(false, resource(8), desc(10, 1))));
+        assert!(filler_only(&old, &View::Placed(false, resource(7), desc(9, 1))));
+        assert!(!filler_only(&old, &View::Placed(false, resource(7), desc(9, 2))), "another mip count");
+        assert!(!filler_only(&old, &View::Placed(true, resource(7), desc(9, 1))), "unordered");
+        assert!(!filler_only(&None, &View::Placed(false, resource(7), desc(9, 1))));
+        assert!(!filler_only(&Some(View::Constant(0x5000, 256)), &View::Placed(false, resource(7), desc(9, 1))));
+        // Views of objects: the same, and of the same objects only.
+        let srv = |junk: u32, mips: u32| -> [u32; 10] { desc(junk, mips)[..10].try_into().unwrap() };
+        let old = Some(View::Shader(0x40, Some(srv(9, 1))));
+        assert!(filler_only(&old, &View::Shader(0x40, Some(srv(10, 1)))));
+        assert!(!filler_only(&old, &View::Shader(0x40, Some(srv(10, 2)))), "another mip count");
+        assert!(!filler_only(&old, &View::Shader(0x48, Some(srv(9, 1)))), "another texture");
+        assert!(!filler_only(&old, &View::Shader(0x40, None)), "the resource's own view");
+        assert!(filler_only(&Some(View::Shader(0x40, None)), &View::Shader(0x40, None)));
+        // A 2D unordered view reads its mip and plane (words 2 and 3).
+        let uav = |junk: u32, mip: u32| [28, 4, mip, 0, junk, junk, 0, 0, junk, 0];
+        let old = Some(View::Unordered(0x40, 0, Some(uav(1, 0))));
+        assert!(filler_only(&old, &View::Unordered(0x40, 0, Some(uav(2, 0)))));
+        assert!(!filler_only(&old, &View::Unordered(0x40, 0, Some(uav(1, 1)))), "another mip");
+        assert!(!filler_only(&old, &View::Unordered(0x40, 0x50, Some(uav(1, 0)))), "another counter");
     }
 }

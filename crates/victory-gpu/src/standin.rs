@@ -1373,6 +1373,20 @@ pub(crate) fn line() -> Option<String> {
     ))
 }
 
+/// `VICTORY_STANDIN_COPY=1` (off when unset): uploads on the filled path
+/// (`VICTORY_GPU_FILLED`) note the print of the memory they are made from
+/// (`crate::texture::filled_print`), so that the title's write of a view
+/// of a texture with such a copy shows that copy at once
+/// ([`AtWrite::FromCopy`]). Without it that never happened: every upload
+/// with `VICTORY_GPU_FILLED=1` noted none, and `copy_shows` needs one (0
+/// slots made from a filled host copy at the title's write in every run
+/// since the rule). The same idea as the switch of that name on
+/// agent/blackface (6fc6f776), there measured only bundled with others.
+pub(crate) fn copy_rule() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_STANDIN_COPY").is_some_and(|v| v == "1"))
+}
+
 /// Whether the switch of a slot noted at submission `number` may happen
 /// with `finished` submissions finished: a number is noted (the list went
 /// to a submission) and that submission has run. Pure, for testing.

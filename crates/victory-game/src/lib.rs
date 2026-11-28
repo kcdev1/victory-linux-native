@@ -4,6 +4,7 @@
 //! is defined in docs/asset-policy.md.
 
 pub mod modes;
+pub mod output;
 pub mod scale;
 pub mod settings;
 pub mod sgd5;

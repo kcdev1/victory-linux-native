@@ -300,12 +300,29 @@ pub(crate) fn release_held(all: bool) {
     if lock(&WAITING).is_empty() {
         return;
     }
+    // `VICTORY_PAUSE_SAFE=1`: the pause is waited for here, holding no
+    // lock, not in a submission below under ours.
+    if pause_safe() {
+        hold_while_asked(PauseSite::Release);
+    }
     let _one = lock(&RELEASING);
+    /// Marks this thread as running what queues hold while it lives.
+    struct Releasing;
+    impl Drop for Releasing {
+        fn drop(&mut self) {
+            RELEASING_HERE.with(|r| r.set(false));
+        }
+    }
+    RELEASING_HERE.with(|r| r.set(true));
+    let _releasing = Releasing;
     loop {
         let queues = lock(&WAITING).clone();
         let mut moved = false;
         for q in queues {
             // SAFETY: a live queue: one released is taken off the list.
+            // shortcut: off the list, not out of this copy of it; a queue
+            // the title releases for good while it still holds work, during
+            // this loop, would be read after it is freed.
             let held = unsafe { &(*(q as *const Queue)).held };
             let mut held = lock(held);
             loop {
@@ -526,11 +543,10 @@ extern "win64" fn query(this: This, iid: *const Iid, out: *mut This) -> HRESULT 
     )
 }
 extern "win64" fn release(this: This) -> u32 {
-    let left = object::release_boxed::<Queue>(this);
-    if left == 0 {
-        lock(&WAITING).retain(|&q| q != this as usize);
-    }
-    left
+    // Off the waiting list before the queue is freed: the readers that
+    // reach its `held` through the list ([`holding`], [`outstanding`]) do
+    // so under the list's lock.
+    object::release_boxed_then::<Queue>(this, || lock(&WAITING).retain(|&q| q != this as usize))
 }
 
 /// `VICTORY_PAUSE_FILE`: while that file exists the title's submissions
@@ -545,19 +561,270 @@ extern "win64" fn release(this: This) -> u32 {
 /// runs what waited for it; neither came through the queue's calls, so the
 /// card was given work all through a pause. Work already on the card when
 /// the file appears still runs to its end (a frame at most).
-pub(crate) fn hold_while_asked() {
+///
+/// `site` is where the caller waits, for the pause line ([`pause_line`])
+/// and the line said at each resume; with no file there nothing else is
+/// done (a run that never pauses is as before). `VICTORY_PAUSE_SAFE=1`
+/// ([`pause_safe`]): a submission made while this thread runs what queues
+/// hold (under the release lock and a queue's lock) does not wait (the
+/// release waits at its start instead, holding nothing), and a present
+/// settles what is in the air before it waits.
+pub(crate) fn hold_while_asked(site: PauseSite) {
     static FILE: std::sync::OnceLock<Option<std::path::PathBuf>> = std::sync::OnceLock::new();
     let file = FILE.get_or_init(|| std::env::var_os("VICTORY_PAUSE_FILE").map(Into::into));
     let Some(file) = file else { return };
     if !file.exists() {
         return;
     }
-    tracing::info!(thread = crate::host::thread_id(), "paused: the pause file is there");
-    let _noted = crate::stall::begin("the pause file to go (VICTORY_PAUSE_FILE)", 0);
-    while file.exists() {
-        std::thread::sleep(std::time::Duration::from_millis(50));
+    let safe = pause_safe();
+    if safe && site == PauseSite::Present {
+        // Nothing of ours in the air while the card idles.
+        crate::host::settle_for_present();
     }
-    tracing::info!(thread = crate::host::thread_id(), "resumed: the pause file is gone");
+    hold_on(file, site, safe, &PAUSE_STATS, outstanding);
+    // A host GPU failure found during the hold: nothing more goes to the
+    // driver from here (`victory_loader::ending`).
+    use victory_loader::ending::Site;
+    crate::host::ending_guard(match site {
+        PauseSite::Execute | PauseSite::Submit | PauseSite::Release => Site::Submit,
+        PauseSite::Present => Site::Present,
+        PauseSite::Prebuild => Site::Pipelines,
+    });
+}
+
+/// Where a thread waits for the pause file to go ([`hold_while_asked`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PauseSite {
+    /// The top of a title queue's `ExecuteCommandLists`.
+    Execute,
+    /// The top of a present.
+    Present,
+    /// The top of a host submission (`crate::host`).
+    Submit,
+    /// The top of running what queues hold ([`release_held`];
+    /// `VICTORY_PAUSE_SAFE=1` only).
+    Release,
+    /// A pipeline prebuild worker (`crate::pipeline::prebuild`).
+    Prebuild,
+}
+
+const PAUSE_SITES: [(PauseSite, &str); 5] = [
+    (PauseSite::Execute, "queue execute"),
+    (PauseSite::Present, "present"),
+    (PauseSite::Submit, "host submission"),
+    (PauseSite::Release, "release of what queues hold"),
+    (PauseSite::Prebuild, "pipeline prebuild"),
+];
+
+/// `VICTORY_PAUSE_SAFE=1`: no thread waits for the pause file while it
+/// holds the release lock or a queue's lock ([`hold_while_asked`]). Unset:
+/// as before.
+fn pause_safe() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_PAUSE_SAFE").as_deref() == Ok("1"))
+}
+
+thread_local! {
+    /// Whether this thread runs what queues hold ([`release_held`]): it
+    /// holds the release lock and, for each queue in turn, its lock.
+    static RELEASING_HERE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// What was outstanding when a hold began: submissions sent past the host
+/// fence's completed value, submissions started and not finished, title
+/// submissions queues hold (recorded and not sent) and queues whose lock
+/// was taken (not counted), and whether this thread held the release lock.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Outstanding {
+    pub(crate) sent_ahead: u64,
+    pub(crate) unfinished: u64,
+    pub(crate) held_runs: u64,
+    pub(crate) queues_locked: u64,
+    pub(crate) under_release: bool,
+}
+
+fn outstanding() -> Outstanding {
+    let (sent_ahead, unfinished) = crate::host::outstanding();
+    let (mut held_runs, mut queues_locked) = (0, 0);
+    // Locks only tried: this thread may hold one of them.
+    match WAITING.try_lock() {
+        Ok(waiting) => {
+            for &q in waiting.iter() {
+                // SAFETY: a live queue: one released is taken off the list.
+                let held = unsafe { &(*(q as *const Queue)).held };
+                match held.try_lock() {
+                    Ok(held) => held_runs += held.iter().filter(|h| matches!(h, Held::Run(..))).count() as u64,
+                    Err(_) => queues_locked += 1,
+                }
+            }
+        }
+        Err(_) => queues_locked += 1,
+    }
+    let under_release = RELEASING_HERE.with(|r| r.get());
+    Outstanding { sent_ahead, unfinished, held_runs, queues_locked, under_release }
+}
+
+/// The pause line's counters ([`pause_line`]): holds, by site, their
+/// milliseconds and the longest, holds begun under the release lock,
+/// holds skipped there (`VICTORY_PAUSE_SAFE=1`), the most outstanding at a
+/// hold's start ([`Outstanding`]), frames presented during holds; and
+/// since the last line, and the last resume's moment and frame.
+///
+/// With `VICTORY_PAUSE_SAFE=1` "begun under the release lock" is 0 by
+/// construction (a submission there is skipped before it is counted; the
+/// release waits before it takes the lock): what shows the switch engaged
+/// is "skipped there" and the holds at "release of what queues hold". And
+/// "frames presented during" a hold counts presents by other threads only
+/// (a thread holding at a present has not presented yet).
+pub(crate) struct PauseStats {
+    holds: AtomicU64,
+    by_site: [AtomicU64; 5],
+    ms: AtomicU64,
+    longest: AtomicU64,
+    under_release: AtomicU64,
+    skipped: AtomicU64,
+    sent_ahead: AtomicU64,
+    unfinished: AtomicU64,
+    held_runs: AtomicU64,
+    frames_during: AtomicU64,
+    in_all: AtomicU64,
+    resumed_ms: AtomicU64,
+    resumed_frame: AtomicU64,
+}
+
+impl PauseStats {
+    pub(crate) const fn new() -> PauseStats {
+        PauseStats {
+            holds: AtomicU64::new(0),
+            by_site: [const { AtomicU64::new(0) }; 5],
+            ms: AtomicU64::new(0),
+            longest: AtomicU64::new(0),
+            under_release: AtomicU64::new(0),
+            skipped: AtomicU64::new(0),
+            sent_ahead: AtomicU64::new(0),
+            unfinished: AtomicU64::new(0),
+            held_runs: AtomicU64::new(0),
+            frames_during: AtomicU64::new(0),
+            in_all: AtomicU64::new(0),
+            resumed_ms: AtomicU64::new(0),
+            resumed_frame: AtomicU64::new(0),
+        }
+    }
+}
+
+static PAUSE_STATS: PauseStats = PauseStats::new();
+
+/// Waits while `file` exists, at `site`, counting into `stats`: the hold
+/// itself ([`hold_while_asked`]). With `safe`, a host submission made under
+/// the release lock does not wait (counted).
+fn hold_on(
+    file: &std::path::Path,
+    site: PauseSite,
+    safe: bool,
+    stats: &PauseStats,
+    outstanding: impl FnOnce() -> Outstanding,
+) {
+    if safe && site == PauseSite::Submit && RELEASING_HERE.with(|r| r.get()) {
+        stats.skipped.fetch_add(1, Ordering::Relaxed);
+        return;
+    }
+    let at = outstanding();
+    let thread = crate::host::thread_id();
+    tracing::info!(thread, ?site, "paused: the pause file is there");
+    let frame = FRAMES.load(Ordering::Relaxed);
+    let began = std::time::Instant::now();
+    {
+        let _noted = crate::stall::begin("the pause file to go (VICTORY_PAUSE_FILE)", 0);
+        while file.exists() {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+    }
+    let ms = began.elapsed().as_millis() as u64;
+    let during = FRAMES.load(Ordering::Relaxed).saturating_sub(frame);
+    stats.holds.fetch_add(1, Ordering::Relaxed);
+    stats.in_all.fetch_add(1, Ordering::Relaxed);
+    let index = PAUSE_SITES.iter().position(|&(s, _)| s == site).unwrap_or(0);
+    stats.by_site[index].fetch_add(1, Ordering::Relaxed);
+    stats.ms.fetch_add(ms, Ordering::Relaxed);
+    stats.longest.fetch_max(ms, Ordering::Relaxed);
+    stats.under_release.fetch_add(u64::from(at.under_release), Ordering::Relaxed);
+    stats.sent_ahead.fetch_max(at.sent_ahead, Ordering::Relaxed);
+    stats.unfinished.fetch_max(at.unfinished, Ordering::Relaxed);
+    stats.held_runs.fetch_max(at.held_runs, Ordering::Relaxed);
+    stats.frames_during.fetch_add(during, Ordering::Relaxed);
+    stats.resumed_ms.store(crate::host::now_ms() + 1, Ordering::Relaxed);
+    stats.resumed_frame.store(crate::frame::current(), Ordering::Relaxed);
+    tracing::info!(
+        thread,
+        "resumed: the pause file is gone; pause: held {ms} ms at the {}; when it began: {} submissions sent past the \
+         completed host fence, {} started and not finished, {} title submissions held by queues ({} queues' locks \
+         busy, not counted), under the release lock {}; frames presented during it {during}",
+        PAUSE_SITES[index].1,
+        at.sent_ahead,
+        at.unfinished,
+        at.held_runs,
+        at.queues_locked,
+        if at.under_release { "yes" } else { "no" },
+    );
+}
+
+/// The pause line's text of `stats` since the last one, taken; `None`
+/// before the first hold (a run that never pauses says nothing).
+fn pause_text(stats: &PauseStats) -> Option<String> {
+    if stats.in_all.load(Ordering::Relaxed) == 0 {
+        return None;
+    }
+    let take = |n: &AtomicU64| n.swap(0, Ordering::Relaxed);
+    let sites: Vec<String> =
+        PAUSE_SITES.iter().zip(&stats.by_site).map(|((_, name), n)| format!("{name} {}", take(n))).collect();
+    Some(format!(
+        "pause holds since the last line {} (in all {}): {} ms held, the longest {} ms; by site: {}; begun under the \
+         release lock {}, skipped there {} (VICTORY_PAUSE_SAFE={}); at their start the most: submissions sent past the \
+         completed host fence {}, started and not finished {}, title submissions held by queues {}; frames presented \
+         during holds {}",
+        take(&stats.holds),
+        stats.in_all.load(Ordering::Relaxed),
+        take(&stats.ms),
+        take(&stats.longest),
+        sites.join(", "),
+        take(&stats.under_release),
+        take(&stats.skipped),
+        u8::from(pause_safe()),
+        take(&stats.sent_ahead),
+        take(&stats.unfinished),
+        take(&stats.held_runs),
+        take(&stats.frames_during),
+    ))
+}
+
+/// Every 5 s once the run has paused (never before): the pause holds since
+/// the last line ([`PauseStats`]).
+pub(crate) fn pause_line() {
+    static LAST: AtomicU64 = AtomicU64::new(0);
+    let now = crate::host::now_ms();
+    let last = LAST.load(Ordering::Relaxed);
+    if now < last + 5_000 || PAUSE_STATS.in_all.load(Ordering::Relaxed) == 0 {
+        return;
+    }
+    LAST.store(now, Ordering::Relaxed);
+    if let Some(text) = pause_text(&PAUSE_STATS) {
+        tracing::info!("{text}");
+    }
+}
+
+/// For the device-loss line: how long ago the last pause ended, in
+/// milliseconds and frames, or that none did.
+pub(crate) fn pause_since_text() -> String {
+    let at = PAUSE_STATS.resumed_ms.load(Ordering::Relaxed);
+    if at == 0 {
+        return "no pause has ended so far".into();
+    }
+    format!(
+        "the last pause ended {} ms and {} frames ago ({} pauses in all)",
+        crate::host::now_ms().saturating_sub(at - 1),
+        crate::frame::current().saturating_sub(PAUSE_STATS.resumed_frame.load(Ordering::Relaxed)),
+        PAUSE_STATS.in_all.load(Ordering::Relaxed)
+    )
 }
 
 /// Runs the lists' host lists and waits for them (decision 0007). A queue
@@ -566,7 +833,7 @@ pub(crate) extern "win64" fn execute(this: This, count: u32, lists: *const This)
     if lists.is_null() {
         return;
     }
-    hold_while_asked();
+    hold_while_asked(PauseSite::Execute);
     if let Some(host) = crate::host::host() {
         // What goes to the card from here is this queue's (card stamps,
         // off unless asked for).
@@ -1020,7 +1287,7 @@ pub(crate) extern "win64" fn present(
     plane_parameters: *const Plane,
     _parameters: *const u8,
 ) -> HRESULT {
-    hold_while_asked();
+    hold_while_asked(PauseSite::Present);
     #[cfg(feature = "diagnostics")]
     crate::copystat::present_begins();
     // Submissions sent to the card and not waited for are settled first,
@@ -1492,5 +1759,78 @@ mod tests {
         std::thread::sleep(std::time::Duration::from_millis(2));
         Written::GpuTimestamp.write(at[1..].as_mut_ptr().cast(), 8);
         assert!(at[1] > first);
+    }
+
+    /// No pause file named (as in a run that never pauses): every site
+    /// returns at once, nothing is counted, no pause line, and the loss
+    /// line says no pause ended.
+    #[test]
+    fn without_a_pause_nothing_waits_or_is_counted() {
+        if std::env::var_os("VICTORY_PAUSE_FILE").is_some() {
+            return;
+        }
+        let at = std::time::Instant::now();
+        for (site, _) in PAUSE_SITES {
+            hold_while_asked(site);
+        }
+        assert!(at.elapsed() < std::time::Duration::from_millis(40));
+        assert_eq!(PAUSE_STATS.in_all.load(Ordering::Relaxed), 0);
+        assert_eq!(pause_text(&PAUSE_STATS), None);
+        assert_eq!(pause_since_text(), "no pause has ended so far");
+    }
+
+    /// A hold lasts while the file is there and counts its site, length
+    /// and what was outstanding when it began; the line takes them.
+    #[test]
+    fn a_hold_counts_its_site_length_and_what_was_outstanding() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("pause");
+        std::fs::write(&file, b"").unwrap();
+        let gone = file.clone();
+        let remover = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            std::fs::remove_file(gone).unwrap();
+        });
+        let stats = PauseStats::new();
+        let at = std::time::Instant::now();
+        let busy = Outstanding { sent_ahead: 7, unfinished: 2, held_runs: 3, queues_locked: 0, under_release: true };
+        hold_on(&file, PauseSite::Present, false, &stats, || busy);
+        remover.join().unwrap();
+        assert!(at.elapsed() >= std::time::Duration::from_millis(200));
+        assert!(stats.longest.load(Ordering::Relaxed) >= 150);
+        assert_eq!(stats.under_release.load(Ordering::Relaxed), 1);
+        let text = pause_text(&stats).unwrap();
+        assert!(text.starts_with("pause holds since the last line 1 (in all 1): "), "{text}");
+        assert!(text.contains("by site: queue execute 0, present 1, host submission 0,"), "{text}");
+        assert!(text.contains("begun under the release lock 1, skipped there 0"), "{text}");
+        assert!(text.contains("submissions sent past the completed host fence 7, started and not finished 2, title submissions held by queues 3"), "{text}");
+        // Taken: the next line counts from 0, the total stays.
+        let next = pause_text(&stats).unwrap();
+        assert!(next.starts_with("pause holds since the last line 0 (in all 1): 0 ms held"), "{next}");
+    }
+
+    /// `VICTORY_PAUSE_SAFE=1`: a host submission made while this thread
+    /// runs what queues hold does not wait (counted); others do.
+    #[test]
+    fn safe_holds_skip_a_submission_under_the_release_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("pause");
+        std::fs::write(&file, b"").unwrap();
+        let stats = PauseStats::new();
+        RELEASING_HERE.with(|r| r.set(true));
+        let at = std::time::Instant::now();
+        hold_on(&file, PauseSite::Submit, true, &stats, Outstanding::default);
+        RELEASING_HERE.with(|r| r.set(false));
+        assert!(at.elapsed() < std::time::Duration::from_millis(40), "did not wait");
+        assert_eq!((stats.skipped.load(Ordering::Relaxed), stats.in_all.load(Ordering::Relaxed)), (1, 0));
+        // Without the release lock it waits, safe or not.
+        let gone = file.clone();
+        let remover = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            std::fs::remove_file(gone).unwrap();
+        });
+        hold_on(&file, PauseSite::Submit, true, &stats, Outstanding::default);
+        remover.join().unwrap();
+        assert_eq!(stats.in_all.load(Ordering::Relaxed), 1);
     }
 }

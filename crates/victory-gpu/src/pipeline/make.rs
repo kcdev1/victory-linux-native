@@ -67,12 +67,18 @@ impl Pending {
     }
 
     fn make(&self) {
+        self.make_with(|| HostPipeline::new(&self.shaders, self.graphics.as_deref()));
+    }
+
+    /// [`make`](Self::make) with the host's build as `build`: the tests
+    /// give it one without a device.
+    fn make_with(&self, build: impl FnOnce() -> Option<HostPipeline>) {
         self.made.get_or_init(|| {
             // A fault while it is made (the host's own translation of the
             // shaders among them) names the shaders.
             #[cfg(not(windows))]
             victory_loader::linux::signals::note_work(&format!("host pipeline {:?}", self.shaders));
-            let made = HostPipeline::new(&self.shaders, self.graphics.as_deref());
+            let made = no_panic(|| format!("{:?}", self.shaders), build);
             #[cfg(not(windows))]
             victory_loader::linux::signals::clear_work();
             made
@@ -81,6 +87,33 @@ impl Pending {
         let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
         done.notify_all();
     }
+}
+
+/// Pipeline builds that panicked ([`no_panic`]).
+static PANICKED: AtomicU64 = AtomicU64::new(0);
+
+/// `make`'s answer, or `None` (no host pipeline, as for one the host
+/// refuses) if it panics: the panic ends there. Before, it went up through
+/// the pipeline's `OnceLock`, which stayed empty, and ended the worker
+/// thread; every later frame that drew with the pipeline waited for it
+/// within the frame's budget, and with every worker gone nothing was made
+/// any more. Whatever makes a pipeline (the workers, the prebuild, a draw
+/// without workers) comes through here. The first is logged with what
+/// `shaders` names, the others counted in the line of the first power of
+/// two they reach.
+fn no_panic<T>(shaders: impl FnOnce() -> String, make: impl FnOnce() -> Option<T>) -> Option<T> {
+    let made = std::panic::catch_unwind(std::panic::AssertUnwindSafe(make));
+    if made.is_err() {
+        let n = PANICKED.fetch_add(1, Ordering::Relaxed) + 1;
+        if n.is_power_of_two() {
+            tracing::warn!(
+                shaders = shaders(),
+                panics = n,
+                "a host pipeline build panicked: no host pipeline"
+            );
+        }
+    }
+    made.ok().flatten()
 }
 
 /// Why a pipeline has no host pipeline (diagnostics): its shaders that do
@@ -581,6 +614,26 @@ mod tests {
         // Queued already (by the prebuild's `start`): not again.
         fresh.queue_state.store(EARLY, Ordering::Relaxed);
         assert!(!starts_early(&fresh));
+    }
+
+    /// A build that panics leaves its pipeline made, with no host
+    /// pipeline, as a refused one is: the panic does not reach the thread
+    /// that made it (through the path every maker takes, `make`'s), and
+    /// those waiting for it see it done.
+    #[test]
+    fn a_build_that_panics_is_no_host_pipeline() {
+        let p = Arc::new(Pending::new(Vec::new(), None));
+        let before = PANICKED.load(Ordering::Relaxed);
+        let maker = Arc::clone(&p);
+        let made = std::thread::spawn(move || maker.make_with(|| panic!("a build panics"))).join();
+        assert!(made.is_ok(), "the panic ended the thread that made the pipeline");
+        assert!(refused(&p));
+        assert!(PANICKED.load(Ordering::Relaxed) > before);
+        // Made: a later maker does not build it again.
+        p.make_with(|| panic!("built twice"));
+        // An answer goes through as it is.
+        assert_eq!(no_panic(|| "test".into(), || Some(7)), Some(7));
+        assert_eq!(no_panic(|| "test".into(), || None::<u8>), None);
     }
 
     #[test]

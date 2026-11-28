@@ -25,6 +25,7 @@
 #[cfg(windows)]
 mod crash;
 mod crash_log;
+pub mod ending;
 #[cfg(target_os = "linux")]
 pub mod linux;
 pub mod prepare;

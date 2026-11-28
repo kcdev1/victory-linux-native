@@ -39,7 +39,7 @@ warm shader cache.
 | Opening cutscene | plays |
 | Prison cell (first gameplay) | 14.7 fps mean (13.2-15.6), 68 ms a frame, the card busy 59 ms of it (one 125 s run) |
 | Diner (cutscene scene) | 8.5 fps, on an older build. Not timed since |
-| Series X profile (`VICTORY_CONSOLE=series-x`) | diner 6.9 fps, cell 7.9 fps until it faults (one 160 s run, see below) |
+| Series X profile (`VICTORY_CONSOLE=series-x`) | cell 10.5 fps at its own 4K back buffer, 13.9 fps with `VICTORY_OUTPUT=1920x1080` (one 300 s run each); loses the GPU on long hot runs, see below |
 | Peak VRAM | 9.3 GB (Series S), 10.6 GB (Series X) |
 
 The timed build is this tree without the F1 settings menu. This exact tree
@@ -69,12 +69,16 @@ gain less than that. No faster card or other CPU has been tried.
   Series S profile.
 - At some camera cuts one face is black for one frame.
 - Two shader programs are refused on GPUs with 32-lane waves.
-- **The Series X profile stops in the first room on our card.** In two
-  runs of two it ended with a GPU fault (NVIDIA Xid 13, a compute launch
-  with a zero thread dimension) about 200 frames into the prison cell. The
-  cause is being looked for. The default is Series S for that reason; if
-  you try Series X (the F1 menu, or `VICTORY_CONSOLE=series-x`), please
-  report whether your card shows the fault too.
+- **The Series X profile loses the GPU on long runs on our card.** The
+  early fault (NVIDIA Xid 13, a compute launch with a zero thread
+  dimension, about 200 frames into the prison cell) is held back by a
+  launch guard that is on by default: two runs of two faulted without it.
+  With it, three runs of six still lost the device after three to five
+  minutes, each with a different driver error (Xid 13, 39, 69), each with
+  the card at 78-80 C and 10.5 GB of VRAM in use. A 420 s run kept at
+  70 C or below did not. So it looks like heat on our card, not proven.
+  The default is Series S for that reason; if you try Series X (the F1
+  menu, or `VICTORY_CONSOLE=series-x`), please report what your card does.
 - On a 12 GB card the Series X profile runs out of texture room (stand-ins
   and late textures on faces and posters); Series S does not.
 - Only NVIDIA on Wayland has been tried. AMD and Intel GPUs and X11
@@ -213,6 +217,7 @@ The switches a player may change (most are also in the F1 menu):
 | Switch | Default | Effect |
 |--------|---------|--------|
 | `VICTORY_CONSOLE` | `series-s` | `series-x`: the Series X profile, about half the speed on a 12 GB card, about 2 GB more VRAM |
+| `VICTORY_OUTPUT` | unset | the title's output size, e.g. `1920x1080`: on Series X, which asks for a 4K back buffer, about a third faster and 1 GB less VRAM |
 | `VICTORY_RENDER_SCALE` | `0.5` | the world's size before scaling to the window; empty: the title's own |
 | `VICTORY_DISPLAY_MODE` | `1920x1080` | the one display mode the title sees, e.g. `3840x2160` |
 | `VICTORY_FPS_OVERLAY` | `1` | the frame-rate counter |
