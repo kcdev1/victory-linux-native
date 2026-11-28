@@ -1182,6 +1182,10 @@ pub(crate) struct HostTexture {
     /// Made without top mips whose memory was not mapped
     /// ([`making_without`]): made whole once it is, room or not.
     pub(crate) partial: bool,
+    /// `VICTORY_TEXTURE_LEVELS` (`crate::levels`): made from the first
+    /// level the texture's views showed ([`levels_drop`]); a view of a
+    /// more detailed level grows it ([`held_copy`]).
+    pub(crate) held: bool,
     /// `VICTORY_PED_WATCH` (`crate::ped_watch`): a list that uploads into
     /// it was submitted.
     #[cfg(feature = "diagnostics")]
@@ -1237,6 +1241,19 @@ struct Hosted {
     /// A copy on the card wrote a mip of it: never made small
     /// ([`small_drop_of`], [`copied_into_dropped`]).
     copied: std::sync::atomic::AtomicBool,
+    /// `VICTORY_TEXTURE_LEVELS` (`crate::levels`): of the views made of
+    /// it since its host copy was last let go, the most detailed level any
+    /// shows from ([`view_from_level`]); `u32::MAX` until one is made. Its
+    /// next copy starts there ([`levels_drop`]).
+    asked_level: std::sync::atomic::AtomicU32,
+    /// `VICTORY_TEXTURE_LEVELS`: the title level its host copy starts at
+    /// when that copy was cut by the rule alone and may grow
+    /// ([`HostTexture::held`]); 0 for any other copy, or none. Written
+    /// under `made`'s lock ([`note_held`]).
+    held_at: std::sync::atomic::AtomicU32,
+    /// `VICTORY_TEXTURE_LEVELS`: in the queue of copies to grow
+    /// (`crate::levels::grow_later`), so it is put there once.
+    grow_queued: std::sync::atomic::AtomicBool,
 }
 
 /// Counts for the memory line: host copies of textures the title fills
@@ -1296,6 +1313,28 @@ static TARGETS_AT: std::sync::Mutex<std::collections::BTreeMap<u64, usize>> =
 /// the copy from it is recorded. One whose last release is under way (its
 /// count already 0, its `Drop` waiting for the lock) is not taken.
 pub(crate) fn alias_of(this: This) -> Option<object::Kept> {
+    #[cfg(feature = "diagnostics")]
+    use std::sync::atomic::Ordering::Relaxed;
+    let (other, _targets) = alias_found(this)?;
+    let kept = object::Kept::take(other, object::release_boxed::<Resource>);
+    #[cfg(feature = "diagnostics")]
+    if kept.is_none() {
+        // Before the reference, the copy read a texture being freed.
+        static AT_ZERO: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let n = AT_ZERO.fetch_add(1, Relaxed) + 1;
+        if n.is_power_of_two() {
+            tracing::warn!(texture = ?other, times = n, "alias source at refcount 0: no copy from it");
+        }
+    }
+    kept
+}
+
+/// [`alias_of`]'s search: the target found for `this`, with the table's
+/// guard (a texture leaves the table before it is freed), and no
+/// reference taken.
+fn alias_found(
+    this: This,
+) -> Option<(This, std::sync::MutexGuard<'static, std::collections::BTreeMap<u64, usize>>)> {
     use std::sync::atomic::Ordering::Relaxed;
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     if this.is_null()
@@ -1335,17 +1374,15 @@ pub(crate) fn alias_of(this: This) -> Option<object::Kept> {
     if !same {
         return None;
     }
-    let kept = object::Kept::take(other, object::release_boxed::<Resource>);
-    #[cfg(feature = "diagnostics")]
-    if kept.is_none() {
-        // Before the reference, the copy read a texture being freed.
-        static AT_ZERO: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        let n = AT_ZERO.fetch_add(1, Relaxed) + 1;
-        if n.is_power_of_two() {
-            tracing::warn!(texture = ?other, times = n, "alias source at refcount 0: no copy from it");
-        }
-    }
-    kept
+    Some((other, targets))
+}
+
+/// Whether `this` has a target in its memory ([`alias_of`]), without a
+/// reference to it: one taken and given back while the caller holds a
+/// texture's `made` lock could be the target's last, whose `Drop` takes the
+/// textures' table lock, which the sweep holds while it takes `made` locks.
+fn aliased(this: This) -> bool {
+    alias_found(this).is_some()
 }
 
 /// Whether host copies are made on first use. On by default;
@@ -1526,6 +1563,10 @@ fn may_drop(r: &Resource) -> bool {
 /// it is placed, for the log.
 pub(crate) fn copied_into_dropped(this: This) -> bool {
     let r = resource(this);
+    // `VICTORY_TEXTURE_LEVELS`: a copy the rule cut (`crate::levels`).
+    if r.host.held_at.load(std::sync::atomic::Ordering::Relaxed) > 0 {
+        crate::levels::COPIES_LOST.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
     r.host.copied.store(true, std::sync::atomic::Ordering::Relaxed);
     r.host.placed.load(std::sync::atomic::Ordering::Relaxed)
 }
@@ -1592,6 +1633,193 @@ fn partial_cap(desc: &ResourceDesc) -> u32 {
     }
     let shorter = desc.width.min(u64::from(desc.height));
     shorter.ilog2().saturating_sub(2).min(u32::from(desc.mip_levels).saturating_sub(1))
+}
+
+/// `VICTORY_TEXTURE_LEVELS` (`crate::levels`): the title level the host
+/// copy of placed texture `this` (`r`) is made from, for the most detailed
+/// level its views asked for ([`view_from_level`]); the bytes of title
+/// memory past what that level and the smaller ones take (not read); and
+/// the bytes of title memory between level `other` (what the copy starts at
+/// without the rule) and that level, about the VRAM the rule does not make.
+/// (0, 0, 0) with the rule off, nothing asked, or for a texture whose copy
+/// keeps every level: one no copy on the card wrote ([`may_drop`]), not the
+/// alias of a texture the host writes ([`aliased`], whose copies go level by
+/// level), not in an XOR mode, of the shape [`levels_base`] takes.
+fn levels_drop(r: &Resource, this: This, other: u32) -> (u32, u64, u64) {
+    use std::sync::atomic::Ordering::Relaxed;
+    if !crate::levels::on() || !r.host.placed.load(Relaxed) || !may_drop(r) {
+        return (0, 0, 0);
+    }
+    let asked = r.host.asked_level.load(Relaxed);
+    if asked == u32::MAX {
+        return (0, 0, 0);
+    }
+    let base = levels_base(&r.desc, asked);
+    if base == 0 {
+        return (0, 0, 0);
+    }
+    let Some(texture) = texture_layout(&r.desc) else { return (0, 0, 0) };
+    let Some(plane) = texture.planes.first() else { return (0, 0, 0) };
+    // No reference to the target taken: the caller may hold `made`.
+    if plane.layout.desc.swizzle.xor() || aliased(this) {
+        return (0, 0, 0);
+    }
+    let held = plane.layout.held_bytes(base);
+    let saved = if base > other { plane.layout.held_bytes(other).saturating_sub(held) } else { 0 };
+    (base, plane.layout.size.saturating_sub(held), saved)
+}
+
+/// [`crate::levels::base`] for a texture described by `desc` and views
+/// from level `first` on: 0 unless it is 2D of one slice and one sample,
+/// filled by the title ([`fills`]), with two levels or more.
+fn levels_base(desc: &ResourceDesc, first: u32) -> u32 {
+    const TEXTURE_2D: u32 = 3;
+    if first == 0
+        || desc.dimension != TEXTURE_2D
+        || !fills(desc)
+        || desc.sample_count > 1
+        || desc.depth_or_array_size != 1
+        || desc.mip_levels < 2
+    {
+        return 0;
+    }
+    let Some((_, block)) = element(desc.format) else { return 0 };
+    crate::levels::base(desc.width, desc.height, u32::from(desc.mip_levels), block as u32, first)
+}
+
+/// `VICTORY_TEXTURE_LEVELS`: whether a copy starting at title level
+/// `levels` for its views (`crate::levels`) was cut by that alone and may
+/// grow: above the level it would start at without the rule (`other`: the
+/// mip drop, a let go for room, room, memory not mapped), and not cut for
+/// room or memory not mapped at all (`for_room`), whose copies grow, if at
+/// all, within the room under the line. Pure, for testing.
+fn cut_alone(levels: u32, other: u32, for_room: bool) -> bool {
+    levels > other && !for_room
+}
+
+/// `VICTORY_TEXTURE_LEVELS`: the title level a copy grown now starts at:
+/// the mip drop's (`floor`) or the one its views ask (`base`), the higher
+/// ([`whole_copy`]). Pure, for testing.
+fn grown_level(floor: u32, base: u32) -> u32 {
+    floor.max(base)
+}
+
+/// `VICTORY_TEXTURE_LEVELS`: under `made`'s lock, `host` is now title
+/// texture `this`'s host copy, or (`None`) it has none: [`Hosted::held_at`]
+/// says from which level a copy cut by the rule alone starts. A view of a
+/// more detailed level asked meanwhile, which saw the old mark, queues the
+/// growth here (both sides read what the other wrote, in one order).
+fn note_held(r: &Resource, this: This, host: Option<&HostTexture>) {
+    if crate::levels::on() {
+        mark_held(r, this, host.map(|h| if h.held { h.dropped } else { 0 }));
+    }
+}
+
+/// [`note_held`] with the copy's level (0: not cut by the rule alone;
+/// `None`: no copy), the rule taken as on.
+fn mark_held(r: &Resource, this: This, copy: Option<u32>) {
+    use std::sync::atomic::Ordering::SeqCst;
+    let at = copy.unwrap_or(0);
+    r.host.held_at.store(at, SeqCst);
+    if copy.is_none() {
+        // Its next copy starts where its views ask then.
+        r.host.asked_level.store(u32::MAX, SeqCst);
+    }
+    if at > 0 && r.host.asked_level.load(SeqCst) < at {
+        queue_growth(r, this);
+    }
+}
+
+/// Puts title texture `this` in the queue of copies to grow, once.
+fn queue_growth(r: &Resource, this: This) {
+    if !r.host.grow_queued.swap(true, std::sync::atomic::Ordering::SeqCst) {
+        crate::levels::grow_later(this as usize);
+    }
+}
+
+/// `VICTORY_TEXTURE_LEVELS`: a view of title texture `this` from level
+/// `first` on is made: the most detailed level asked is what its next host
+/// copy is made from ([`levels_drop`]). A copy the rule cut above `first`
+/// is queued to grow ([`crate::levels::grow_later`], [`held_copy`]), by
+/// every such view until the pass takes it: an ask is never lost. Called
+/// for every view the host converts
+/// (`crate::descriptor::host::placed_texture`): two atomics unless the
+/// copy lacks the level.
+pub(crate) fn view_from_level(this: This, first: u32) {
+    if this.is_null() || !crate::levels::on() {
+        return;
+    }
+    asked_from(resource(this), this, first);
+}
+
+/// [`view_from_level`], the rule taken as on.
+fn asked_from(r: &Resource, this: This, first: u32) {
+    use std::sync::atomic::Ordering::SeqCst;
+    r.host.asked_level.fetch_min(first, SeqCst);
+    // A copy cut at `held_at` holds every level from there; the level a
+    // copy for `first` starts at is never above `first`
+    // ([`crate::levels::base`]).
+    if first >= r.host.held_at.load(SeqCst) {
+        return;
+    }
+    queue_growth(r, this);
+}
+
+/// `VICTORY_TEXTURE_LEVELS`: the pass took title texture `this` out of the
+/// queue of copies to grow; a view that asks from now on queues it again.
+pub(crate) fn growth_taken(this: This) {
+    if !this.is_null() {
+        resource(this).host.grow_queued.store(false, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+/// `VICTORY_TEXTURE_LEVELS`: title texture `this`, taken out of the queue,
+/// goes back for the next pass: whether the caller puts it back (false: a
+/// view queued it meanwhile).
+pub(crate) fn growth_back(this: This) -> bool {
+    !this.is_null() && !resource(this).host.grow_queued.swap(true, std::sync::atomic::Ordering::SeqCst)
+}
+
+/// `VICTORY_TEXTURE_LEVELS`: the level title texture `this`'s host copy
+/// starts at if the rule alone cut it ([`Hosted::held_at`]), else 0.
+pub(crate) fn held_level(this: This) -> u32 {
+    if this.is_null() {
+        return 0;
+    }
+    resource(this).host.held_at.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// `VICTORY_TEXTURE_LEVELS`: if title texture `this` has a host copy the
+/// rule cut above the level a copy made now would start at ([`whole_copy`]:
+/// the mip drop's level or the one its views ask, the higher), which may
+/// grow (a texture the title fills, the host wrote nothing into, no twin):
+/// its host texture (by address, to tell it in the heap's slots) and the
+/// bytes of the texture in title memory (more than the grown copy takes).
+/// A copy that may never grow (the host wrote it, a twin) loses its mark.
+/// Not a use.
+pub(crate) fn held_copy(this: This) -> Option<(usize, u64)> {
+    use std::sync::atomic::Ordering::Relaxed;
+    use windows::core::Interface;
+    if this.is_null() {
+        return None;
+    }
+    let r = resource(this);
+    if r.desc.dimension == BUFFER {
+        return None;
+    }
+    let bytes = footprint(&r.desc)?.size;
+    let asked = r.host.asked_level.load(Relaxed);
+    let made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
+    let (host, twin) = made.as_ref()?;
+    if twin.is_some() || crate::texture::host_wrote(this as usize) {
+        // shortcut: with `VICTORY_GPU_FILLED` a copy the title writes again
+        // stops being GPU-filled, and would grow again; it does not.
+        r.host.held_at.store(0, Relaxed);
+        return None;
+    }
+    let target = if asked == u32::MAX || !may_drop(r) { 0 } else { grown_level(mip_drop(&r.desc), levels_base(&r.desc, asked)) };
+    (host.held && host.filled && crate::levels::grows(host.dropped, target))
+        .then(|| (host.texture.as_raw() as usize, bytes))
 }
 
 /// How many of the top mips of the texture placed at `address` with the
@@ -1750,6 +1978,13 @@ fn hosted(this: This, make: bool) -> Option<Made> {
             PARTIAL_MADE[1].fetch_add(1, Relaxed);
         }
         let drop = drop.max(partial);
+        // From the first level its views show (`crate::levels`). A copy
+        // this cut alone may grow later: not one cut for room (small, let
+        // go for room) or for memory not mapped, which grow, if at all, by
+        // their own rules within the room under the line.
+        let (levels, not_read, saved) = levels_drop(r, this, drop);
+        let held = cut_alone(levels, drop, small.is_some() || partial > 0 || shrink);
+        let drop = drop.max(levels);
         let texture = match host_texture(&r.desc, drop, r.host.state, clear) {
             Ok(texture) => {
                 if shrink {
@@ -1800,6 +2035,13 @@ fn hosted(this: This, make: bool) -> Option<Made> {
         host.dropped = drop;
         host.small = small.is_some() || partial > 0;
         host.partial = partial > 0;
+        host.held = held;
+        if levels > 0 && levels == drop {
+            use crate::levels::MADE;
+            MADE[0].fetch_add(1, Relaxed);
+            MADE[1].fetch_add(not_read, Relaxed);
+            MADE[2].fetch_add(saved, Relaxed);
+        }
         if partial > 0 {
             PARTIAL_MADE[0].fetch_add(1, Relaxed);
         }
@@ -1814,8 +2056,11 @@ fn hosted(this: This, make: bool) -> Option<Made> {
         if r.host.gone.load(Relaxed) {
             KINDS[4].fetch_add(1, Relaxed);
             KINDS[5].fetch_add(host.bytes, Relaxed);
+            // How long after its let go (`crate::keep`).
+            crate::keep::made_again(this as usize, host.bytes);
         }
         KINDS[6].fetch_add(1, Relaxed);
+        note_held(r, this, Some(&host));
         *made = Some((std::sync::Arc::new(host), twin));
         // Slots the title wrote with views of it while it had no host copy
         // are made before the next submission runs.
@@ -2208,7 +2453,25 @@ pub(crate) fn let_go_idle() {
     if !*ON.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_SWEEP").is_none_or(|v| v != "0")) {
         return;
     }
+    let started = std::time::Instant::now();
     let (idle_ms, idle_frames) = sweep_idle();
+    // `VICTORY_TEXTURE_KEEP` (`crate::keep`): idle copies stay longer while
+    // there is room; past its line only the longest idle go, up to the
+    // bytes that bring the card's use down (`limit`).
+    let keep = crate::keep::on().then(|| crate::keep::rule(crate::host::host().and_then(|h| h.video_memory())));
+    let go_ms = keep.map_or(idle_ms, |rule| rule.idle_ms);
+    let limit = keep.and_then(|rule| rule.most);
+    let why = match keep {
+        None => crate::keep::AGE,
+        Some(rule) if rule.most.is_some() => crate::keep::BUDGET,
+        Some(_) => crate::keep::KEPT,
+    };
+    // Copies that may go under `limit`: when last asked for, and where.
+    let mut oldest: Vec<(u64, usize)> = Vec::new();
+    // Idle copies today's rule lets go that the keep rule holds, and
+    // where, for room ([`let_go_kept`]).
+    let (mut kept_now, mut kept_now_bytes) = (0u64, 0u64);
+    let mut kept_list: Vec<(u64, usize)> = Vec::new();
     // For the trail (`crate::host::trail`): how many went, their bytes,
     // and the first one.
     let (mut went, mut bytes, mut first) = (0u64, 0u64, None);
@@ -2219,6 +2482,21 @@ pub(crate) fn let_go_idle() {
     let filled = crate::filled::on();
     let (mut kept, mut kept_bytes) = (0u64, 0u64);
     let all = textures();
+    // A copy taken out: counted, noted (`crate::keep`) and retired.
+    let mut gone_now = |r: &Resource, at: usize, host: std::sync::Arc<HostTexture>, why: usize| {
+        r.host.gone.store(true, Relaxed);
+        KINDS[2].fetch_add(1, Relaxed);
+        KINDS[3].fetch_add(host.bytes, Relaxed);
+        crate::keep::let_go(at, host.bytes, why);
+        went += 1;
+        bytes += host.bytes;
+        if first.is_none() {
+            first = Some(at);
+        }
+        let freed = host.bytes;
+        crate::host::retire(host);
+        freed
+    };
     for &at in all.iter() {
         // SAFETY: a texture leaves the table before it is freed, under the
         // lock held here (`Drop for Resource`).
@@ -2241,39 +2519,84 @@ pub(crate) fn let_go_idle() {
         }
         let gone = {
             let mut made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
-            let idle = made.as_ref().is_some_and(|(host, _)| {
-                if !crate::host::long_ago(r.host.used.load(Relaxed), idle_ms, idle_frames)
-                    || std::sync::Arc::strong_count(host) != 1
+            let used = r.host.used.load(Relaxed);
+            let unheld = made.as_ref().is_some_and(|(host, _)| {
+                if std::sync::Arc::strong_count(host) != 1
+                    || !crate::host::long_ago(used, go_ms.min(idle_ms), idle_frames)
                 {
                     return false;
                 }
                 if crate::host::references(&host.texture) == 1 {
                     return true;
                 }
-                held += 1;
-                held_bytes += host.bytes;
+                if crate::host::long_ago(used, go_ms, idle_frames) {
+                    held += 1;
+                    held_bytes += host.bytes;
+                }
                 false
             });
-            if idle {
+            let idle = unheld && crate::host::long_ago(used, go_ms, idle_frames);
+            if idle && limit.is_some() {
+                // Oldest first, after the walk.
+                oldest.push((used, at));
+                None
+            } else if idle {
                 // Under the lock: the next use must not find the staging
-                // state of the texture let go (it says "uploaded").
+                // state of the texture let go (it says "uploaded"). Its
+                // next copy is made from what its views ask then.
                 crate::texture::unstage(at as This);
+                note_held(r, at as This, None);
                 made.take()
             } else {
+                if unheld && keep.is_some() {
+                    kept_now += 1;
+                    kept_now_bytes += made.as_ref().map_or(0, |(host, _)| host.bytes);
+                    kept_list.push((used, at));
+                }
                 None
             }
         };
         if let Some((host, _)) = gone {
-            r.host.gone.store(true, Relaxed);
-            KINDS[2].fetch_add(1, Relaxed);
-            KINDS[3].fetch_add(host.bytes, Relaxed);
-            went += 1;
-            bytes += host.bytes;
-            if first.is_none() {
-                first = Some(at);
-            }
-            crate::host::retire(host);
+            gone_now(r, at, host, why);
         }
+    }
+    if let Some(most) = limit {
+        // The longest idle first, until enough bytes went; each looked at
+        // again under its lock (asked for meanwhile, it stays).
+        oldest.sort_unstable();
+        let mut freed = 0u64;
+        for (_, at) in oldest {
+            // SAFETY: as above; the table's lock is still held.
+            let r = unsafe { &*(at as *const Resource) };
+            let mut made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(bytes) = made.as_ref().map(|(host, _)| host.bytes) else { continue };
+            let still = made.as_ref().is_some_and(|(host, _)| {
+                std::sync::Arc::strong_count(host) == 1
+                    && crate::host::references(&host.texture) == 1
+                    && crate::host::long_ago(r.host.used.load(Relaxed), go_ms, idle_frames)
+            });
+            if freed >= most || !still {
+                if still {
+                    kept_now += 1;
+                    kept_now_bytes += bytes;
+                    kept_list.push((r.host.used.load(Relaxed), at));
+                }
+                continue;
+            }
+            crate::texture::unstage(at as This);
+            let Some((host, _)) = made.take() else { continue };
+            note_held(r, at as This, None);
+            drop(made);
+            freed += gone_now(r, at, host, why);
+        }
+    }
+    if keep.is_some() {
+        crate::keep::KEPT_NOW[0].store(kept_now, Relaxed);
+        crate::keep::KEPT_NOW[1].store(kept_now_bytes, Relaxed);
+        // The longest idle first; under the table's lock, as
+        // [`let_go_kept`] reads it.
+        kept_list.sort_unstable();
+        *KEPT_COPIES.lock().unwrap_or_else(|e| e.into_inner()) = kept_list;
     }
     if filled {
         crate::filled::KEPT[0].store(kept, Relaxed);
@@ -2281,6 +2604,8 @@ pub(crate) fn let_go_idle() {
     }
     HELD_IDLE[0].store(held, Relaxed);
     HELD_IDLE[1].store(held_bytes, Relaxed);
+    drop(all);
+    crate::keep::swept(started.elapsed().as_micros() as u64);
     if went > 0 {
         crate::host::trail(|| {
             format!(
@@ -2290,6 +2615,87 @@ pub(crate) fn let_go_idle() {
             )
         });
     }
+}
+
+/// `VICTORY_TEXTURE_KEEP` (`crate::keep`): the copies the keep rule held at
+/// the last sweep ([`let_go_idle`]), the longest idle first: when last
+/// asked for (`crate::host::moment`), and the title texture. Written and
+/// read under the textures' table lock.
+static KEPT_COPIES: std::sync::Mutex<Vec<(u64, usize)>> = std::sync::Mutex::new(Vec::new());
+
+/// `VICTORY_TEXTURE_KEEP` (`crate::keep`): room for the textures picked by
+/// index from the copies the keep rule holds, as the last sweep listed them
+/// ([`KEPT_COPIES`]; no walk of every texture here, on the thread that
+/// records the title's list): those no list and no slot holds still, idle
+/// `crate::keep::FULLER_GO_MS` and 4 frames, the longest idle first, until
+/// `wanted` bytes went. Their bytes count as room made until freed
+/// (`crate::room::Freeing`), as a let go for room's do. Returns the bytes
+/// let go (counted in `crate::keep::ROOM_KEPT`, with the times they were
+/// fewer than asked). At most four times a second.
+pub(crate) fn let_go_kept(wanted: u64) -> u64 {
+    use std::sync::atomic::Ordering::Relaxed;
+    static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    const IDLE_FRAMES: u64 = 4;
+    let now = crate::host::now_ms();
+    let last = LAST.load(Relaxed);
+    if wanted == 0 || (last != 0 && now < last + 250) || LAST.compare_exchange(last, now.max(1), Relaxed, Relaxed).is_err() {
+        return 0;
+    }
+    let started = std::time::Instant::now();
+    let all = textures();
+    let mut list = KEPT_COPIES.lock().unwrap_or_else(|e| e.into_inner());
+    let mut freed = 0u64;
+    let mut looked = 0;
+    for &(_, at) in list.iter() {
+        if freed >= wanted {
+            break;
+        }
+        looked += 1;
+        // Released since the sweep.
+        if !all.contains(&at) {
+            continue;
+        }
+        // SAFETY: in the table, under its lock (`Drop for Resource`).
+        let r = unsafe { &*(at as *const Resource) };
+        if crate::texture::host_wrote(at) {
+            continue;
+        }
+        let mut made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
+        let still = made.as_ref().is_some_and(|(host, _)| {
+            std::sync::Arc::strong_count(host) == 1
+                && crate::host::references(&host.texture) == 1
+                && crate::host::long_ago(r.host.used.load(Relaxed), crate::keep::FULLER_GO_MS, IDLE_FRAMES)
+        });
+        if !still {
+            continue;
+        }
+        // Under the lock, as in `let_go_idle`.
+        crate::texture::unstage(at as This);
+        let Some((host, _)) = made.take() else { continue };
+        r.host.gone.store(true, Relaxed);
+        note_held(r, at as This, None);
+        drop(made);
+        KINDS[2].fetch_add(1, Relaxed);
+        KINDS[3].fetch_add(host.bytes, Relaxed);
+        crate::keep::let_go(at, host.bytes, crate::keep::ROOM);
+        let bytes = host.bytes;
+        freed += bytes;
+        // The copy first, then what tells its bytes freed.
+        crate::host::retire((host, crate::room::Freeing::new(bytes)));
+    }
+    // Those looked at went, or are asked for again, or gone: the next
+    // sweep lists them anew.
+    list.drain(..looked);
+    drop(list);
+    drop(all);
+    use crate::keep::ROOM_KEPT;
+    ROOM_KEPT[0].fetch_add(1, Relaxed);
+    ROOM_KEPT[1].fetch_add(freed, Relaxed);
+    if freed < wanted {
+        ROOM_KEPT[2].fetch_add(1, Relaxed);
+    }
+    ROOM_KEPT[3].fetch_add(started.elapsed().as_micros() as u64, Relaxed);
+    freed
 }
 
 /// A host copy that might be let go for room (`crate::room`): its title
@@ -2393,12 +2799,14 @@ pub(crate) fn let_go_for_room(
     // Under the lock, as in `let_go_idle`.
     crate::texture::unstage(resource as This);
     let (host, _) = made.take()?;
+    note_held(r, resource as This, None);
     drop(made);
     let shrink = mips && host.dropped == 0 && mip_droppable(&r.desc);
     if shrink {
         r.host.shrink.store(true, Relaxed);
     }
     r.host.gone.store(true, Relaxed);
+    crate::keep::let_go(resource, host.bytes, crate::keep::ROOM);
     KINDS[2].fetch_add(1, Relaxed);
     KINDS[3].fetch_add(host.bytes, Relaxed);
     let bytes = host.bytes;
@@ -2457,7 +2865,11 @@ pub(crate) fn whole_copy(this: This) -> Option<std::sync::Arc<HostTexture>> {
         .clear
         .as_ref()
         .map_or(std::ptr::null(), |c| std::ptr::from_ref(c).cast::<c_void>());
-    let drop = if may_drop(r) { mip_drop(&r.desc) } else { 0 };
+    // From the first level its views show now (`crate::levels`); it may
+    // grow again only if that cut it, not the mip drop.
+    let floor = if may_drop(r) { mip_drop(&r.desc) } else { 0 };
+    let (levels, _, _) = levels_drop(r, this, floor);
+    let drop = if may_drop(r) { grown_level(floor, levels) } else { 0 };
     let texture = host_texture(&r.desc, drop, r.host.state, clear).ok()?;
     let state = crate::host::legal_state(&texture, crate::host::texture_state(r.host.state));
     let origin = match r.backing {
@@ -2472,6 +2884,7 @@ pub(crate) fn whole_copy(this: This) -> Option<std::sync::Arc<HostTexture>> {
     let mut host = HostTexture::new(texture, state, origin, span);
     host.filled = true;
     host.dropped = drop;
+    host.held = may_drop(r) && cut_alone(levels, floor, false);
     KINDS[0].fetch_add(1, Relaxed);
     KINDS[1].fetch_add(host.bytes, Relaxed);
     KINDS[6].fetch_add(1, Relaxed);
@@ -2504,6 +2917,7 @@ pub(crate) fn swap_whole(this: This, small: usize, whole: std::sync::Arc<HostTex
     }
     // Under the lock, as in `let_go_idle`.
     crate::texture::unstage(this);
+    note_held(r, this, Some(&whole));
     let Some((old, _)) = made.replace((whole, None)) else {
         return false;
     };
@@ -2718,6 +3132,7 @@ impl HostTexture {
             dropped: 0,
             small: false,
             partial: false,
+            held: false,
             #[cfg(feature = "diagnostics")]
             uploaded: std::sync::atomic::AtomicBool::new(false),
             first_fill: std::sync::atomic::AtomicU64::new(0),
@@ -3143,6 +3558,9 @@ fn hand_out_resource(
             starved: std::sync::atomic::AtomicBool::new(false),
             shrink: std::sync::atomic::AtomicBool::new(false),
             copied: std::sync::atomic::AtomicBool::new(false),
+            asked_level: std::sync::atomic::AtomicU32::new(u32::MAX),
+            held_at: std::sync::atomic::AtomicU32::new(0),
+            grow_queued: std::sync::atomic::AtomicBool::new(false),
         },
     });
     // The host copy waits for the texture's first use ([`Hosted`]).
@@ -3412,6 +3830,63 @@ pub(crate) fn placed_bytes(desc: &[u32; 14]) -> Option<u64> {
         return None;
     }
     footprint(&d).map(|f| f.size)
+}
+
+/// `VICTORY_TEXTURE_LEVELS` (`crate::levels`): the bytes from the start
+/// of a texture placed at `address` with the description words `desc`
+/// that its host copy is read from for a view from level `first` on: what
+/// the copy's first level and the smaller ones take, that level being the
+/// lowest of `first` and what the texture's views asked ([`view_from_level`],
+/// [`levels_base`]). [`placed_bytes`] with the rule off and for a texture
+/// whose copy keeps every level. Worked out once per description and level
+/// on each thread.
+pub(crate) fn placed_held_bytes(address: u64, desc: &[u32; 14], first: u32) -> Option<u64> {
+    use std::sync::atomic::Ordering::Relaxed;
+    if !crate::levels::on() || first == 0 {
+        return placed_bytes(desc);
+    }
+    let first = match placed_known(address, desc) {
+        Some(t) => {
+            let r = resource(t);
+            if !may_drop(r) {
+                return placed_bytes(desc);
+            }
+            first.min(r.host.asked_level.load(Relaxed))
+        }
+        None => first,
+    };
+    if first == 0 {
+        return placed_bytes(desc);
+    }
+    thread_local! {
+        static HELD: std::cell::RefCell<std::collections::HashMap<([u32; 14], u32), Option<u64>>> =
+            std::cell::RefCell::new(std::collections::HashMap::new());
+    }
+    let key = (unpadded(desc), first);
+    if let Some(known) = HELD.with(|h| h.borrow().get(&key).copied()) {
+        return known;
+    }
+    // SAFETY: 56 bytes in the description's layout.
+    let d = unsafe { desc.as_ptr().cast::<ResourceDesc>().read_unaligned() };
+    let bytes = if d.dimension == BUFFER {
+        None
+    } else {
+        let base = levels_base(&d, first);
+        let held = texture_layout(&d).and_then(|t| {
+            let layout = &t.planes.first()?.layout;
+            (base > 0 && !layout.desc.swizzle.xor()).then(|| layout.held_bytes(base))
+        });
+        held.or_else(|| placed_bytes(desc))
+    };
+    HELD.with(|h| {
+        let mut h = h.borrow_mut();
+        // A few thousand descriptions; bounded all the same.
+        if h.len() >= 1 << 16 {
+            h.clear();
+        }
+        h.insert(key, bytes);
+    });
+    bytes
 }
 
 /// The format of a 2D texture placed with the description words `desc`
@@ -3764,6 +4239,112 @@ mod tests {
             layout: 0,
             ..buffer(0)
         }
+    }
+
+    /// `VICTORY_TEXTURE_LEVELS`: a copy starts at the view's first level
+    /// only for a 2D texture of one slice and one sample the title fills,
+    /// with whole blocks there; any other keeps every level.
+    #[test]
+    fn copies_from_the_first_viewed_level_are_2d_textures_the_title_fills() {
+        let bc1 = texture(512, 512, 71, 10);
+        assert_eq!(levels_base(&bc1, 0), 0);
+        assert_eq!(levels_base(&bc1, 2), 2);
+        assert_eq!(levels_base(&bc1, 9), 7, "whole blocks of four");
+        assert_eq!(levels_base(&texture(512, 512, 28, 10), 9), 9, "one texel a block");
+        assert_eq!(levels_base(&texture(1000, 600, 28, 10), 5), 3, "exact halving");
+        assert_eq!(levels_base(&texture(512, 512, 71, 1), 3), 0, "one level");
+        assert_eq!(levels_base(&ResourceDesc { depth_or_array_size: 6, ..bc1 }, 2), 0, "an array");
+        assert_eq!(levels_base(&ResourceDesc { sample_count: 4, ..bc1 }, 2), 0, "multisampled");
+        assert_eq!(levels_base(&ResourceDesc { flags: 1, ..bc1 }, 2), 0, "a target");
+        assert_eq!(levels_base(&ResourceDesc { flags: 4, ..bc1 }, 2), 0, "unordered access");
+        assert_eq!(levels_base(&ResourceDesc { dimension: 4, ..bc1 }, 2), 0, "a volume");
+        assert_eq!(levels_base(&ResourceDesc { format: 0, ..bc1 }, 2), 0, "no known format");
+    }
+
+    /// `VICTORY_TEXTURE_LEVELS`: only a copy the rule alone cut may grow,
+    /// and a grown copy starts no lower than the mip drop. A copy made
+    /// small at level 4 for room whose views ask level 2 is not the rule's
+    /// to grow (its room line decides), and a copy at level 1 that the mip
+    /// drop alone also cuts to 1 is not grown to the same level again.
+    #[test]
+    fn only_copies_the_rule_alone_cut_grow_and_never_to_the_same_level() {
+        assert!(cut_alone(3, 0, false));
+        assert!(cut_alone(3, 1, false), "the rule cut more than the mip drop");
+        assert!(!cut_alone(1, 1, false), "the mip drop cut it as much");
+        assert!(!cut_alone(2, 4, false), "made small at 4");
+        assert!(!cut_alone(5, 4, true), "cut for room too");
+        assert!(!cut_alone(0, 0, false));
+        // A copy the rule cut at 3, the mip drop at 1, a view from 0: to 1.
+        assert_eq!(grown_level(1, 0), 1);
+        assert!(crate::levels::grows(3, grown_level(1, 0)));
+        // A copy at 1 under the mip drop's 1: no growth to 1 again.
+        assert!(!crate::levels::grows(1, grown_level(1, 0)));
+        assert_eq!(grown_level(0, 2), 2);
+    }
+
+    /// `VICTORY_TEXTURE_LEVELS`: a view of a level the copy lacks queues
+    /// its growth once, every such view until the pass takes it queues it
+    /// again (an ask is never lost), a copy made after a view asked lower
+    /// queues itself, and a let go forgets both. No device: the texture is
+    /// made on first use.
+    #[test]
+    fn a_growth_ask_is_queued_once_and_never_lost() {
+        let _queue = crate::levels::TEST_QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+        let memory: &'static mut [u8] = Box::leak(vec![0u8; 4096].into_boxed_slice());
+        let address = memory.as_mut_ptr() as u64;
+        let desc = texture(512, 512, 71, 10);
+        let mut words = [0u32; 14];
+        words[0] = desc.dimension;
+        words[4] = desc.width as u32;
+        words[6] = desc.height;
+        words[7] = u32::from(desc.depth_or_array_size) | u32::from(desc.mip_levels) << 16;
+        words[8] = desc.format;
+        words[9] = desc.sample_count;
+        let t = texture_at(address, &words).expect("a placed texture");
+        let r = resource(t);
+        let queued = |t: This| {
+            let all = crate::levels::take_grow(usize::MAX);
+            let n = all.iter().filter(|&&x| x == t as usize).count();
+            crate::levels::grow_again(&all.into_iter().filter(|&x| x != t as usize).collect::<Vec<_>>());
+            n
+        };
+        // No copy yet: the ask is noted only.
+        asked_from(r, t, 3);
+        assert_eq!(r.host.asked_level.load(std::sync::atomic::Ordering::SeqCst), 3);
+        assert_eq!(queued(t), 0);
+        // A copy from level 3: views from 3 or higher ask nothing.
+        mark_held(r, t, Some(3));
+        asked_from(r, t, 3);
+        asked_from(r, t, 5);
+        assert!(!r.host.grow_queued.load(std::sync::atomic::Ordering::SeqCst));
+        // From 1 and 0: queued once.
+        asked_from(r, t, 1);
+        asked_from(r, t, 0);
+        assert_eq!(queued(t), 1);
+        // Taken by the pass (`queued` took it out): the next view asks again.
+        growth_taken(t);
+        asked_from(r, t, 1);
+        assert_eq!(queued(t), 1);
+        growth_taken(t);
+        // Put back after a failed start, unless a view queued it meanwhile.
+        assert!(growth_back(t));
+        assert!(!growth_back(t));
+        growth_taken(t);
+        // A copy made from level 4 while a view asked from 0 meanwhile
+        // queues itself.
+        mark_held(r, t, Some(4));
+        assert_eq!(queued(t), 1);
+        growth_taken(t);
+        // Let go: no copy, nothing asked; a view of level 0 asks nothing.
+        mark_held(r, t, None);
+        assert_eq!(r.host.asked_level.load(std::sync::atomic::Ordering::SeqCst), u32::MAX);
+        asked_from(r, t, 0);
+        assert_eq!(queued(t), 0);
+        // A copy no rule cut (0) never grows.
+        mark_held(r, t, Some(0));
+        asked_from(r, t, 0);
+        assert_eq!(queued(t), 0);
+        assert_eq!(held_level(t), 0);
     }
 
     /// A texture made small for want of room (512 a side unless

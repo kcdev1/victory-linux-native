@@ -208,7 +208,7 @@ const SET_SWITCHES: [&str; 31] = [
 /// `output` mode key ([`KeyMode::Output`]) of a run without them is the
 /// key it was before they were added, so a filled cache stays good for
 /// such runs. For switches whose default leaves the output unchanged.
-const SET_ONLY_SWITCHES: [&str; 3] = [
+const SET_ONLY_SWITCHES: [&str; 4] = [
     // Marks of the textures programs read by heap index
     // (`descriptor::host::texture_feedback_switch`).
     "VICTORY_TEXTURE_FEEDBACK",
@@ -221,6 +221,10 @@ const SET_ONLY_SWITCHES: [&str; 3] = [
     // `IC_GATHER_PROGRAM`); no other entry changes an output, so the key
     // holds those two entries alone ([`set_only_value`]).
     "VICTORY_HOST_RT_IC",
+    // `1` or `on`: a cache cell with no room passes every reader's room
+    // test (`victory_shader::rooms`); `count` and the other values change
+    // no output, so the key holds `1` alone ([`set_only_value`]).
+    "VICTORY_CACHE_ROOMS",
 ];
 
 /// What the key holds of set-only switch `name` set to `value` (`None`: as
@@ -229,6 +233,10 @@ const SET_ONLY_SWITCHES: [&str; 3] = [
 /// `bridge` among them), so `shadow,bridge=0.19` has `shadow`'s key and
 /// `bridge` alone none (the key `shadow` had before).
 fn set_only_value(name: &str, value: &std::ffi::OsStr) -> Option<Vec<u8>> {
+    if name == "VICTORY_CACHE_ROOMS" {
+        let on = victory_shader::rooms::parse(Some(&value.to_string_lossy())).unwrap_or(false);
+        return on.then(|| b"1".to_vec());
+    }
     if name != "VICTORY_HOST_RT_IC" {
         return Some(value.as_encoded_bytes().to_vec());
     }
@@ -1667,6 +1675,18 @@ mod tests {
             }
             // As before for `shadow`: the bytes of the value as it was set.
             assert_eq!(set_only_value(NAME, std::ffi::OsStr::new("shadow")).as_deref(), Some(&b"shadow"[..]));
+        }
+    }
+
+    /// `VICTORY_CACHE_ROOMS` keys only the translations it changes: `1` or
+    /// `on` as `1`; `count`, `0`, `off` as unset.
+    #[test]
+    fn the_cache_rooms_rule_alone_is_in_the_key() {
+        let key = |v: &str| set_only_value("VICTORY_CACHE_ROOMS", std::ffi::OsStr::new(v));
+        assert_eq!(key("1").as_deref(), Some(&b"1"[..]));
+        assert_eq!(key("on"), key("1"));
+        for none in ["count", "0", "off", "", "2"] {
+            assert_eq!(key(none), None, "{none}");
         }
     }
 

@@ -250,6 +250,22 @@ pub(crate) fn op(list: usize, what: impl FnOnce() -> String) {
     if let Some((_, f)) = file.as_mut() {
         let _ = writeln!(f, "{} list {list:#x} {what}", c.1);
     }
+    let number = c.1;
+    drop(guard);
+    LAST_OP.lock().unwrap_or_else(|e| e.into_inner()).insert(list, (frame, number));
+}
+
+/// The number [`op`] last gave a line of each list, and its frame.
+#[cfg(feature = "diagnostics")]
+static LAST_OP: std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<usize, (u64, u64)>>> =
+    std::sync::LazyLock::new(Default::default);
+
+/// The frame and number of the last line [`op`] wrote for `list` (the
+/// `<op>` at the head of a `frame-<n>-ops.txt` line), if any: a list is
+/// recorded by one thread, so right after a draw's line it is that draw's.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn last_op(list: usize) -> Option<(u64, u64)> {
+    LAST_OP.lock().unwrap_or_else(|e| e.into_inner()).get(&list).copied()
 }
 
 /// The last lines of [`op`] before the world.
@@ -1076,6 +1092,14 @@ pub(crate) fn dump_after(frame: u64) {
 /// runs it: what a pass wrote (after a dispatch), and what a draw read
 /// of a buffer it does not write. Needs `VICTORY_CAPTURE` and captured
 /// frames, as the other dumps.
+///
+/// Two more kinds of binding are taken: views a program picks from the
+/// view heap by an index in a root constant (`rc<slot>.<word>`,
+/// [`PICKED`]), and, for a dispatch of any program that writes argument
+/// records of a named program's indirect draws (the title's GPU cull
+/// passes, found by the unordered access views they bind, [`feeds_named`]),
+/// all of its bindings (`(feeds <program>)` in the snapshot's head,
+/// [`Snap::Feeder`]).
 fn after_buffers_list() -> &'static [String] {
     static LIST: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
     LIST.get_or_init(|| {
@@ -1115,12 +1139,60 @@ const AFTER_WINDOW_MOST: u64 = 4 << 20;
 
 /// A window of `VICTORY_DUMP_AFTER_BUFFERS_RANGE`: the binding's label
 /// (`s0+24`), the first byte from the view's start (on a word), and the
-/// bytes wanted.
+/// bytes wanted; or, with `via`, a first byte read from a word of another
+/// binding ([`Via`]) when the op is recorded (`from` then unused).
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Window {
     label: String,
     from: u64,
     len: u64,
+    via: Option<Via>,
+    /// For a window [`resolve_windows`] found through its [`Via`]: the
+    /// word it was read from, for its line.
+    note: String,
+}
+
+/// A window's first byte taken from a word the op's records hold
+/// (`<label>/<offset>[<<shift][&mask]`): the 32-bit word at `offset`
+/// bytes into the view of binding `label`, read from title memory when
+/// the op is recorded, shifted left and masked as 32-bit numbers, as a
+/// shader does that finds its data in a big pool by a word of its own
+/// per-draw record (the ped programs `MS_VS_PedTransformPreSkinD*` and
+/// `MS_VS_LinearDepthPreSkin`: word 0x54 of their `s1+0` record gives,
+/// shifted left 4 and masked with 0x0ffffff0, where the draw's skinned
+/// vertices begin in the 50 MiB (`s0+672`) or 26 MiB (`s0+264`) pool the
+/// skinning passes write).
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Via {
+    label: String,
+    offset: u64,
+    shift: u32,
+    mask: u32,
+}
+
+impl Via {
+    /// The window's first byte for the word read (down to a word).
+    fn start(&self, word: u32) -> u64 {
+        u64::from(word.checked_shl(self.shift).unwrap_or(0) & self.mask) & !3
+    }
+}
+
+/// [`Via`] from its text (`s1+0/0x54<<4&0x0ffffff0`); `None` if malformed.
+fn parse_via(text: &str) -> Option<Via> {
+    let (label, rest) = text.split_once('/')?;
+    let label = label.trim().to_ascii_lowercase();
+    if label.is_empty() {
+        return None;
+    }
+    let (rest, mask) = match rest.split_once('&') {
+        Some((rest, mask)) => (rest, u32::try_from(parse_number(mask)?).ok()?),
+        None => (rest, u32::MAX),
+    };
+    let (offset, shift) = match rest.split_once("<<") {
+        Some((offset, shift)) => (offset, u32::try_from(parse_number(shift)?).ok().filter(|&s| s < 32)?),
+        None => (rest, 0),
+    };
+    Some(Via { label, offset: parse_number(offset)?, shift, mask })
 }
 
 /// `VICTORY_DUMP_AFTER_BUFFERS_RANGE=<label>:<from>:<bytes>,...` (numbers
@@ -1131,7 +1203,9 @@ struct Window {
 /// a label may have several windows, each its own line (`window +<from>`).
 /// For a table larger than the first bytes show: the light mixer reads
 /// cells of a 655,360-byte probe grid at the light's place, and the
-/// probes' records they point to.
+/// probes' records they point to. `<from>` may instead be read from a
+/// word of another binding ([`Via`]: `s0+672:s1+0/0x54<<4&0x0ffffff0:0x20000`);
+/// its line then names the word.
 fn after_windows() -> &'static [Window] {
     static WINDOWS: std::sync::OnceLock<Vec<Window>> = std::sync::OnceLock::new();
     WINDOWS.get_or_init(|| {
@@ -1163,11 +1237,22 @@ fn parse_windows(value: &str) -> (Vec<Window>, Vec<String>) {
     for entry in value.split(',').map(str::trim).filter(|e| !e.is_empty()) {
         let fields: Vec<&str> = entry.split(':').collect();
         let window = match fields.as_slice() {
+            [label, from, len] if !label.trim().is_empty() && from.contains('/') => {
+                parse_via(from).zip(parse_number(len)).filter(|&(_, len)| len >= 4).map(|(via, len)| Window {
+                    label: label.trim().to_ascii_lowercase(),
+                    from: 0,
+                    len,
+                    via: Some(via),
+                    note: String::new(),
+                })
+            }
             [label, from, len] if !label.trim().is_empty() => {
                 parse_number(from).zip(parse_number(len)).filter(|&(_, len)| len >= 4).map(|(from, len)| Window {
                     label: label.trim().to_ascii_lowercase(),
                     from: from & !3,
                     len,
+                    via: None,
+                    note: String::new(),
                 })
             }
             _ => None,
@@ -1178,6 +1263,262 @@ fn parse_windows(value: &str) -> (Vec<Window>, Vec<String>) {
         }
     }
     (windows, refused)
+}
+
+/// The windows of one op ([`after_windows`]): each [`Via`] window's first
+/// byte read through `word` (the 32-bit word at a binding's label and
+/// byte offset, read from title memory; `None`: the op has no such
+/// binding or the word is unreadable), with the word named in its note.
+/// A window whose word is not read keeps its `via`, and [`plan_copies`]
+/// names it as not copied.
+fn resolve_windows(windows: &[Window], word: &mut dyn FnMut(&str, u64) -> Option<u32>) -> Vec<Window> {
+    windows
+        .iter()
+        .map(|w| {
+            let Some(via) = &w.via else { return w.clone() };
+            match word(&via.label, via.offset) {
+                Some(value) => Window {
+                    label: w.label.clone(),
+                    from: via.start(value),
+                    len: w.len,
+                    via: None,
+                    note: format!(" from word {value:#010x} at {}+{:#x}", via.label, via.offset),
+                },
+                None => w.clone(),
+            }
+        })
+        .collect()
+}
+
+/// `VICTORY_DUMP_AFTER_BUFFERS_SIZE=<bytes>,...`: buffer snapshots only of
+/// the ops that bind a buffer view of exactly one of these sizes (a mesh
+/// named by its meshlet buffer: the 44,848-byte `s1+24`/`s1+8`/`s1+16`
+/// view, taken for the diner's menu tray in runs bp1-bp3, decodes to a
+/// pair of shoes, 2026-11-28), so that big windows of a program drawn
+/// dozens of times a frame fit the frame's room. Unset: every op of the
+/// named programs. Dispatches feeding named draws ([`Snap::Feeder`]) are
+/// not held to it.
+fn after_sizes() -> &'static [u64] {
+    static SIZES: std::sync::OnceLock<Vec<u64>> = std::sync::OnceLock::new();
+    SIZES.get_or_init(|| parse_sizes(&std::env::var("VICTORY_DUMP_AFTER_BUFFERS_SIZE").unwrap_or_default()))
+}
+
+/// The sizes of [`after_sizes`]: numbers, decimal or hex; others left out.
+fn parse_sizes(value: &str) -> Vec<u64> {
+    value.split(',').filter_map(parse_number).filter(|&n| n > 0).collect()
+}
+
+/// Whether an op binding views of `lens` bytes is snapshotted under
+/// [`after_sizes`] (`sizes`; empty: every op).
+fn binds_a_size(sizes: &[u64], lens: impl IntoIterator<Item = u64>) -> bool {
+    sizes.is_empty() || lens.into_iter().any(|len| sizes.contains(&len))
+}
+
+/// Whether `VICTORY_DUMP_AFTER_BUFFERS` names any shader (with a capture
+/// folder), in any frame: indirect draws of the named programs then note
+/// their argument records ([`note_fed`]) in frames not captured too.
+pub(crate) fn after_buffers_named() -> bool {
+    !after_buffers_list().is_empty()
+}
+
+/// The title addresses of the argument records of the indirect draws of
+/// programs `VICTORY_DUMP_AFTER_BUFFERS` names, as seen in the frame being
+/// built and the one before (joined ranges, `[start, end)`; [`Fed`]): a
+/// dispatch of a captured frame that binds an unordered access view over
+/// one of them writes the records such a draw executes (the title's GPU
+/// cull passes), and is snapshotted with them ([`feeds_named`],
+/// `snapshot_buffers` with [`Snap::Feeder`]). Learnt from the frame
+/// before too: the cull passes of a frame run before its draws.
+static FED: std::sync::Mutex<Fed> = std::sync::Mutex::new(Fed { frame: 0, now: Vec::new(), before: Vec::new() });
+
+/// The joined ranges [`FED`] keeps at most, in each of its two frames.
+const FED_MOST: usize = 256;
+
+/// [`FED`]'s ranges by the frame they were noted in: the frame being built
+/// (`now`) and the one before it (`before`). Older ones are let go, so
+/// memory the title gives to something else later (or a big view a pass
+/// binds over it then) is not taken for argument records: a false feeder
+/// takes room the real ones need.
+struct Fed {
+    frame: u64,
+    now: Vec<(u64, u64)>,
+    before: Vec<(u64, u64)>,
+}
+
+impl Fed {
+    /// Moves on to frame `frame`: what was noted in the frame right before
+    /// it is kept as `before`, anything older let go.
+    fn roll(&mut self, frame: u64) {
+        if frame == self.frame {
+            return;
+        }
+        if frame == self.frame + 1 {
+            self.before = std::mem::take(&mut self.now);
+        } else {
+            self.before.clear();
+            self.now.clear();
+        }
+        self.frame = frame;
+    }
+
+    /// Notes `[address, address + len)` in frame `frame` ([`add_range`]).
+    fn note(&mut self, frame: u64, address: u64, len: u64) -> bool {
+        self.roll(frame);
+        add_range(&mut self.now, address, len, FED_MOST)
+    }
+
+    /// Whether `[address, address + len)` overlaps records noted in frame
+    /// `frame` or the one before ([`overlaps`]).
+    fn covers(&mut self, frame: u64, address: u64, len: u64) -> bool {
+        self.roll(frame);
+        overlaps(&self.now, address, len) || overlaps(&self.before, address, len)
+    }
+
+    fn len(&self) -> usize {
+        self.now.len() + self.before.len()
+    }
+}
+
+/// The readback memory a frame's snapshots of feeding dispatches take at
+/// most (of [`AFTER_BUFFERS_FRAME`]): they run before the draws they feed,
+/// and must leave room for them.
+const AFTER_FEEDERS_FRAME: u64 = 4 << 20;
+
+/// [`FED`]: the argument records `[address, address + len)` of an indirect
+/// draw of a named program.
+pub(crate) fn note_fed(address: u64, len: u64) {
+    let frame = crate::queue::presented() + 1;
+    let mut fed = FED.lock().unwrap_or_else(|e| e.into_inner());
+    if !fed.note(frame, address, len) {
+        static FULL: std::sync::Once = std::sync::Once::new();
+        FULL.call_once(|| {
+            tracing::info!(
+                most = FED_MOST,
+                "VICTORY_DUMP_AFTER_BUFFERS: {FED_MOST} ranges of argument records noted in a frame; records of later draws are not followed to the dispatches that write them"
+            );
+        });
+    }
+}
+
+/// Whether `[address, address + len)` (a dispatch's unordered access view)
+/// covers argument records of a named program's indirect draw noted in
+/// this frame or the one before ([`FED`]).
+pub(crate) fn feeds_named(address: u64, len: u64) -> bool {
+    let frame = crate::queue::presented() + 1;
+    FED.lock().unwrap_or_else(|e| e.into_inner()).covers(frame, address, len)
+}
+
+/// Adds `[address, address + len)` to `ranges` (sorted, each `[start,
+/// end)`, those that overlap or touch joined); false, with nothing added,
+/// when it would make more than `most` ranges or is empty.
+fn add_range(ranges: &mut Vec<(u64, u64)>, address: u64, len: u64, most: usize) -> bool {
+    let Some(end) = address.checked_add(len).filter(|_| len > 0) else {
+        return false;
+    };
+    // The ranges that overlap or touch it, joined with it.
+    let first = ranges.partition_point(|&(_, e)| e < address);
+    let last = ranges.partition_point(|&(s, _)| s <= end);
+    if first == last {
+        if ranges.len() >= most {
+            return false;
+        }
+        ranges.insert(first, (address, end));
+        return true;
+    }
+    let joined = (ranges[first].0.min(address), ranges[last - 1].1.max(end));
+    ranges.splice(first..last, [joined]);
+    true
+}
+
+/// Whether `[address, address + len)` overlaps one of `ranges` ([`add_range`]).
+fn overlaps(ranges: &[(u64, u64)], address: u64, len: u64) -> bool {
+    let end = address.saturating_add(len.max(1));
+    let i = ranges.partition_point(|&(_, e)| e <= address);
+    ranges.get(i).is_some_and(|&(s, _)| s < end)
+}
+
+/// What a buffer snapshot is for ([`snapshot_buffers`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Snap {
+    /// An op of a program `VICTORY_DUMP_AFTER_BUFFERS` names.
+    Named,
+    /// A dispatch that writes argument records of a named program's
+    /// indirect draws ([`feeds_named`]): its bindings, whatever its
+    /// program, within [`AFTER_FEEDERS_FRAME`] and not held to
+    /// `VICTORY_DUMP_AFTER_BUFFERS_SIZE`.
+    Feeder,
+    /// `VICTORY_DUMP_AFTER_ORDER`: the op's place on the card only.
+    Order,
+}
+
+/// Whether a snapshot of `bytes` fits a frame whose snapshots took
+/// `used` bytes, `feeders` of them for [`Snap::Feeder`] ones; why not.
+fn room_for(kind: Snap, used: u64, feeders: u64, bytes: u64) -> Result<(), &'static str> {
+    if used.saturating_add(bytes) > AFTER_BUFFERS_FRAME {
+        return Err("frame");
+    }
+    if kind == Snap::Feeder && feeders.saturating_add(bytes) > AFTER_FEEDERS_FRAME {
+        return Err("feeders");
+    }
+    Ok(())
+}
+
+/// Bindings a shader picks from the view heap by an index in a root
+/// constant (SM 6.6 dynamic resources) are labelled `rc<slot>.<word>`
+/// (the root parameter and the word of its constants that held the
+/// index); windows found through a word get `~submit` lines on such a
+/// binding ([`submit_reads`]): the title's CPU writes what these hold
+/// (instance records, matrices), and they are brought up to date once a
+/// frame (`crate::draw`'s `heap_buffers`), not per list.
+pub(crate) const PICKED: &str = "rc";
+
+/// `VICTORY_DUMP_AFTER_BUFFERS_TITLE=1`: each copied binding of a buffer
+/// snapshot also gets a `~title` line, title memory's bytes of the same
+/// range when the op is recorded, with what the host copy holds of it
+/// then in its brackets ([`crate::shadow::Shadow::state_text`]); and each
+/// copied binding but a window found through a word (a pool shaders
+/// write) a `~submit` line, title memory's bytes when the op's list is
+/// submitted (its submission-time steps, before that submission's
+/// refreshes are copied: what they copy, unless the title writes it
+/// meanwhile). For data the CPU writes (per-draw records, matrices), a
+/// `~submit` line that differs from the `~after` line is a card copy not
+/// current at the draw, and a `~title` line that differs where `~submit`
+/// does not is the title writing the record after recording the op. A
+/// table's constant buffer is filled into scratch memory at submission
+/// (its `~after` line says `constants filled at submission`): its `~after`
+/// bytes are the host copy's, not what the op read. For data shaders write
+/// (a skinning pool), title memory gets the card's bytes only after a
+/// submission's copy-back, so it shows an older state.
+fn after_title() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_DUMP_AFTER_BUFFERS_TITLE").is_ok_and(|v| v.trim() == "1"))
+}
+
+/// `VICTORY_DUMP_AFTER_ORDER=<hash>,...`: in a captured frame, for each op
+/// with a stage these name, a line in `frame-<n>-after-buffers.txt` with
+/// no bytes (`#<n> order [...]`): the op, its list and its place on the
+/// card ([`snap_place`]). With the snapshots' own places it gives the order
+/// on the card of a pass that writes a pool (the ped skinning) and the
+/// draws that read it, which the listing (in recording order) does not.
+fn after_order_list() -> &'static [String] {
+    static LIST: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+    LIST.get_or_init(|| {
+        if folder().is_none() {
+            return Vec::new();
+        }
+        parse_hashes(&std::env::var("VICTORY_DUMP_AFTER_ORDER").unwrap_or_default())
+    })
+}
+
+/// Whether the frame being built is captured and
+/// `VICTORY_DUMP_AFTER_ORDER` names any shader.
+pub(crate) fn after_order_now() -> bool {
+    !after_order_list().is_empty() && listed(crate::queue::presented() + 1)
+}
+
+/// Whether `VICTORY_DUMP_AFTER_ORDER` names shader `hash`.
+pub(crate) fn after_order_shader(hash: &str) -> bool {
+    after_order_list().iter().any(|w| hash.starts_with(w.as_str()))
 }
 
 /// The bytes of a window copied ([`Window`]): from `from` of a view of
@@ -1202,6 +1543,20 @@ pub(crate) struct Binding {
     pub(crate) len: u64,
     /// The host copy the op's view is on, as its binding found it.
     pub(crate) copy: Option<std::sync::Arc<crate::shadow::Shadow>>,
+    /// A table's constant buffer: the op reads bytes filled into scratch
+    /// memory at submission, not `copy` (its line says so).
+    pub(crate) filled: bool,
+    /// With no `copy`: a buffer of ours the op reads, left in
+    /// `INDIRECT_ARGUMENT`, and where `address`'s bytes are in it (an
+    /// indirect op's records as the clamp wrote them, `crate::indirect`).
+    pub(crate) scratch: Option<(ID3D12Resource, u64)>,
+    /// Bytes the card writes (a cull pass's records) or ours: title
+    /// memory does not hold them, so they get no `~title` or `~submit`
+    /// line ([`after_title`]).
+    pub(crate) card_only: bool,
+    /// A view picked from the heap by a root constant ([`PICKED`]): its
+    /// heap index, named on its lines.
+    pub(crate) picked: Option<u32>,
 }
 
 /// One binding's place in a buffer snapshot: label, title address, bytes,
@@ -1217,7 +1572,32 @@ struct Copied {
     window: Option<u64>,
     at: Result<u64, &'static str>,
     host: String,
+    /// A window found through a word ([`resolve_windows`]): that word.
+    note: String,
+    /// `VICTORY_DUMP_AFTER_BUFFERS_TITLE` ([`after_title`]): title
+    /// memory's bytes of the range when the op was recorded (`None`:
+    /// unreadable), and what the host copy held of it then.
+    title: Option<Option<Vec<u8>>>,
+    state: String,
 }
+
+/// Where a buffer snapshot's op ran ([`snap_place`]), set when its list's
+/// submission-time steps run: its place among every snapshot and order
+/// line of all submissions ([`RUN_ORDER`]), the frames presented then,
+/// and title memory's bytes then of the entries `~submit` lines are for
+/// (their index in `copied`; `None`: unreadable).
+struct Placed {
+    run: u64,
+    presented: u64,
+    title: Vec<(usize, Option<Vec<u8>>)>,
+}
+
+/// The snapshots and order lines whose lists' submission-time steps have
+/// run, in the order they ran: submissions one at a time (under the
+/// submission lock), each's lists in the order they go to the card, each
+/// list's steps in recording order. Two ops of one list, or of two lists
+/// of one submission, are told apart by it, as submission numbers cannot.
+static RUN_ORDER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// What the card held in an op's buffers right after it ([`snapshot_buffers`]).
 struct BufferSnap {
@@ -1230,6 +1610,14 @@ struct BufferSnap {
     copied: Vec<Copied>,
     submitted: std::sync::Arc<std::sync::atomic::AtomicU64>,
     why: String,
+    /// The number of the listing's line last written for its list when it
+    /// was taken (the op's own, unless a target snapshot came between).
+    op: Option<u64>,
+    /// An order line (`VICTORY_DUMP_AFTER_ORDER`): no bindings asked for.
+    order: bool,
+    /// A dispatch feeding named draws ([`Snap::Feeder`]).
+    feeder: bool,
+    placed: std::sync::Arc<std::sync::OnceLock<Placed>>,
 }
 
 static BUFFER_SNAPS: std::sync::Mutex<Vec<BufferSnap>> = std::sync::Mutex::new(Vec::new());
@@ -1289,6 +1677,9 @@ fn plan_copies(wants: &[Want], windows: &[Window]) -> (Vec<Copied>, Vec<(usize, 
                 window: None,
                 at: Err("no host copy"),
                 host: String::new(),
+                note: String::new(),
+                title: None,
+                state: String::new(),
             });
             continue;
         };
@@ -1303,16 +1694,32 @@ fn plan_copies(wants: &[Want], windows: &[Window]) -> (Vec<Copied>, Vec<(usize, 
                     window: None,
                     at: Err("no bytes"),
                     host: held.clone(),
+                    note: String::new(),
+                    title: None,
+                    state: String::new(),
                 });
                 continue;
             }
             sources.push((i, b.address, len, copied.len()));
-            copied.push(Copied { label: b.label.to_owned(), address: b.address, len, window: None, at: Ok(0), host: held.clone() });
+            copied.push(Copied {
+                label: b.label.to_owned(),
+                address: b.address,
+                len,
+                window: None,
+                at: Ok(0),
+                host: held.clone(),
+                note: String::new(),
+                title: None,
+                state: String::new(),
+            });
             continue;
         }
         for w in mine {
             let address = b.address + w.from;
             let (len, at) = match window_len(b.len, *left, w.from, w.len) {
+                // A window whose first byte was to be read from a word
+                // that was not ([`resolve_windows`]).
+                _ if w.via.is_some() => (w.len, Err("window start not read")),
                 Ok(0) => (w.len, Err("no bytes")),
                 Ok(len) => {
                     sources.push((i, address, len, copied.len()));
@@ -1320,7 +1727,17 @@ fn plan_copies(wants: &[Want], windows: &[Window]) -> (Vec<Copied>, Vec<(usize, 
                 }
                 Err(why) => (w.len, Err(why)),
             };
-            copied.push(Copied { label: b.label.to_owned(), address, len, window: Some(w.from), at, host: held.clone() });
+            copied.push(Copied {
+                label: b.label.to_owned(),
+                address,
+                len,
+                window: Some(w.from),
+                at,
+                host: held.clone(),
+                note: w.note.clone(),
+                title: None,
+                state: String::new(),
+            });
         }
     }
     let (offsets, bytes) = buffer_layout(&sources.iter().map(|s| s.2).collect::<Vec<_>>());
@@ -1337,7 +1754,9 @@ fn plan_copies(wants: &[Want], windows: &[Window]) -> (Vec<Copied>, Vec<(usize, 
 /// [`dump_buffers`]. Each copy goes from
 /// the host copy the binding is on; between a wait for what earlier
 /// commands wrote and the next command, which may write it again. The
-/// listing's line for the snapshot (its step), if one was taken.
+/// listing's line for the snapshot (its step), if one was taken. With
+/// `order` (`VICTORY_DUMP_AFTER_ORDER`) nothing is copied and no line is
+/// given: only the op's place on the card is written ([`Placed`]).
 ///
 /// shortcut: a host copy shaders may write is named in the
 /// unordered-access state on both sides of the copy (to the copy source
@@ -1353,10 +1772,18 @@ pub(crate) fn snapshot_buffers(
     bindings: &[Binding],
     stages: &str,
     why: &str,
+    kind: Snap,
 ) -> Option<String> {
     let frame = crate::queue::presented() + 1;
     let host = crate::host::host()?;
-    {
+    let order = kind == Snap::Order;
+    // An order line takes no room and is not counted against the
+    // program's snapshots.
+    let bindings = if order { &[][..] } else { bindings };
+    if kind == Snap::Named && !binds_a_size(after_sizes(), bindings.iter().map(|b| b.len)) {
+        return None;
+    }
+    if !order {
         let snaps = BUFFER_SNAPS.lock().unwrap_or_else(|e| e.into_inner());
         if snaps.iter().filter(|s| s.frame == frame && s.stages == stages).count() >= AFTER_BUFFERS_EACH {
             static FULL: std::sync::Mutex<(u64, Vec<String>)> = std::sync::Mutex::new((0, Vec::new()));
@@ -1375,44 +1802,103 @@ pub(crate) fn snapshot_buffers(
             return None;
         }
     }
+    let scratch_held = |b: &Binding| {
+        let (buffer, at) = b.scratch.as_ref()?;
+        // SAFETY: a live buffer.
+        let size = unsafe { buffer.GetDesc() }.Width;
+        Some((size.saturating_sub(*at), format!("clamp scratch +{at:#x}")))
+    };
     let wants: Vec<Want> = bindings
         .iter()
         .map(|b| Want {
             label: &b.label,
             address: b.address,
             len: b.len,
-            held: b.copy.as_ref().map(|copy| {
+            held: b.copy.as_ref().map_or_else(|| scratch_held(b), |copy| {
                 let host = format!(
-                    "copy {} gpu {:#x}{}{}{}",
+                    "copy {} gpu {:#x}{}{}{}{}",
                     copy.id(),
                     copy.gpu(b.address),
                     if copy.carded() { " card" } else { "" },
                     if copy.window() { " window" } else { "" },
-                    if copy.is_copy() { "" } else { " in place" }
+                    if copy.is_copy() { "" } else { " in place" },
+                    if b.filled { " constants filled at submission" } else { "" }
                 );
-                (copy.left(b.address), host)
+                let host = match b.picked {
+                    Some(index) => format!("{host} heap {index}"),
+                    None => host,
+                };
+                Some((copy.left(b.address), host))
             }),
         })
         .collect();
-    let (copied, planned, bytes) = plan_copies(&wants, after_windows());
-    // (host copy, title address, bytes, place in the readback buffer)
-    let sources: Vec<(std::sync::Arc<crate::shadow::Shadow>, u64, u64, u64)> = planned
+    let card_only = |label: &str| bindings.iter().any(|b| b.label == label && b.card_only);
+    // A window found through a word: the word as title memory holds it now.
+    let windows = resolve_windows(after_windows(), &mut |label, offset| {
+        let b = bindings.iter().find(|b| b.label == label)?;
+        let mut word = [0u8; 4];
+        crate::host::read_into((b.address + offset) as *const u8, &mut word).then(|| u32::from_le_bytes(word))
+    });
+    let (mut copied, planned, bytes) = plan_copies(&wants, &windows);
+    if after_title() {
+        for c in copied.iter_mut().filter(|c| c.at.is_ok() && !card_only(&c.label)) {
+            let mut title = vec![0u8; c.len as usize];
+            c.title = Some(crate::host::read_into(c.address as *const u8, &mut title).then_some(title));
+            if let Some(copy) = bindings.iter().find(|b| b.label == c.label).and_then(|b| b.copy.as_ref()) {
+                c.state = copy.state_text(c.address, c.len);
+            }
+        }
+    }
+    #[cfg(feature = "diagnostics")]
+    let op = last_op(std::ptr::from_ref(list) as usize).filter(|o| o.0 == frame).map(|o| o.1);
+    #[cfg(not(feature = "diagnostics"))]
+    let op = None;
+    // (buffer, offset in it, bytes, place in the readback buffer, the
+    // state it is in when shaders may write it or it is ours)
+    let sources: Vec<(ID3D12Resource, u64, u64, u64, Option<D3D12_RESOURCE_STATES>)> = planned
         .iter()
-        .filter_map(|&(i, address, len, at)| bindings[i].copy.clone().map(|copy| (copy, address, len, at)))
+        .filter_map(|&(i, address, len, at)| {
+            let b = &bindings[i];
+            if let Some(copy) = &b.copy {
+                // SAFETY: a live buffer.
+                let writable =
+                    unsafe { copy.buffer.GetDesc() }.Flags.0 & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0 != 0;
+                let state = writable.then_some(D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+                return Some((copy.buffer.clone(), copy.offset(address), len, at, state));
+            }
+            let (buffer, base) = b.scratch.as_ref()?;
+            let state = Some(D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT);
+            Some((buffer.clone(), base + (address - b.address), len, at, state))
+        })
         .collect();
     let mut snaps = BUFFER_SNAPS.lock().unwrap_or_else(|e| e.into_inner());
     let step = snaps.iter().filter(|s| s.frame == frame).count() as u32;
     let used: u64 = snaps.iter().filter(|s| s.frame == frame).map(|s| s.bytes).sum();
-    if used.saturating_add(bytes) > AFTER_BUFFERS_FRAME {
-        static FULL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        if FULL.swap(frame, std::sync::atomic::Ordering::Relaxed) != frame {
-            tracing::info!(
-                frame,
-                most_mib = AFTER_BUFFERS_FRAME >> 20,
-                "VICTORY_DUMP_AFTER_BUFFERS: frame {frame} has more buffer snapshots than fit; the rest are not taken"
-            );
+    let feeders: u64 = snaps.iter().filter(|s| s.frame == frame && s.feeder).map(|s| s.bytes).sum();
+    match room_for(kind, used, feeders, bytes) {
+        Ok(()) => {}
+        Err("feeders") => {
+            static FULL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            if FULL.swap(frame, std::sync::atomic::Ordering::Relaxed) != frame {
+                tracing::info!(
+                    frame,
+                    most_mib = AFTER_FEEDERS_FRAME >> 20,
+                    "VICTORY_DUMP_AFTER_BUFFERS: frame {frame} has more snapshots of dispatches feeding named draws than fit; the rest are not taken"
+                );
+            }
+            return None;
         }
-        return None;
+        Err(_) => {
+            static FULL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            if FULL.swap(frame, std::sync::atomic::Ordering::Relaxed) != frame {
+                tracing::info!(
+                    frame,
+                    most_mib = AFTER_BUFFERS_FRAME >> 20,
+                    "VICTORY_DUMP_AFTER_BUFFERS: frame {frame} has more buffer snapshots than fit; the rest are not taken"
+                );
+            }
+            return None;
+        }
     }
     let mut readback: Option<ID3D12Resource> = None;
     if !sources.is_empty() {
@@ -1448,36 +1934,37 @@ pub(crate) fn snapshot_buffers(
             tracing::info!(frame, "VICTORY_DUMP_AFTER_BUFFERS: no readback buffer for [{why}]");
             return None;
         };
-        for (copy, address, len, at) in &sources {
-            // SAFETY: a live buffer.
-            let writable = unsafe { copy.buffer.GetDesc() }.Flags.0 & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0 != 0;
+        for (buffer, from, len, at, state) in &sources {
             // SAFETY: an open list; live buffers; the range lies in the
-            // host copy (`Shadow::left`) and in the readback buffer.
+            // host copy (`Shadow::left`) or scratch buffer and in the
+            // readback buffer.
             unsafe {
                 let l = &list.list;
-                if writable {
-                    l.ResourceBarrier(&[crate::host::transition(
-                        &copy.buffer,
-                        D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-                        D3D12_RESOURCE_STATE_COPY_SOURCE,
-                    )]);
+                if let Some(state) = *state {
+                    l.ResourceBarrier(&[crate::host::transition(buffer, state, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
                 }
-                l.CopyBufferRegion(to, *at, &copy.buffer, copy.offset(*address), *len);
-                if writable {
-                    l.ResourceBarrier(&[crate::host::transition(
-                        &copy.buffer,
-                        D3D12_RESOURCE_STATE_COPY_SOURCE,
-                        D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-                    )]);
+                l.CopyBufferRegion(to, *at, buffer, *from, *len);
+                if let Some(state) = *state {
+                    l.ResourceBarrier(&[crate::host::transition(buffer, D3D12_RESOURCE_STATE_COPY_SOURCE, state)]);
                 }
             }
-            list.keep(&copy.buffer);
+            list.keep(buffer);
         }
         list.keep(to);
     }
     let submitted = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let placed = std::sync::Arc::new(std::sync::OnceLock::new());
     {
         let submitted = submitted.clone();
+        let placed = placed.clone();
+        // `~submit` lines: every copied binding but the windows found
+        // through a word (pools shaders write; title memory there is older).
+        // Nor bytes the card writes ([`Binding::card_only`]).
+        let reads: Vec<(usize, u64, u64)> = if after_title() {
+            submit_reads(&copied).into_iter().filter(|&(i, ..)| !card_only(&copied[i].label)).collect()
+        } else {
+            Vec::new()
+        };
         list.defer_host(move || {
             let _ = submitted.compare_exchange(
                 0,
@@ -1485,7 +1972,25 @@ pub(crate) fn snapshot_buffers(
                 std::sync::atomic::Ordering::AcqRel,
                 std::sync::atomic::Ordering::Acquire,
             );
+            placed.get_or_init(|| Placed {
+                run: RUN_ORDER.fetch_add(1, std::sync::atomic::Ordering::AcqRel) + 1,
+                presented: crate::queue::presented(),
+                title: reads
+                    .iter()
+                    .map(|&(i, address, len)| {
+                        let mut title = vec![0u8; len as usize];
+                        (i, crate::host::read_into(address as *const u8, &mut title).then_some(title))
+                    })
+                    .collect(),
+            });
         });
+    }
+    if kind == Snap::Feeder && !snaps.iter().any(|s| s.frame == frame && s.feeder) {
+        tracing::info!(
+            frame,
+            "VICTORY_DUMP_AFTER_BUFFERS: frame {frame}: first dispatch feeding named draws' argument records snapshotted ({} record ranges noted) [{why}]",
+            FED.lock().unwrap_or_else(|e| e.into_inner()).len()
+        );
     }
     let line = format!(
         "BUFFERS AFTER #{step}: {} of {} views and windows copied ({} bindings), in frame-{frame}-after-buffers.txt",
@@ -1502,8 +2007,26 @@ pub(crate) fn snapshot_buffers(
         copied,
         submitted,
         why: why.to_owned(),
+        op,
+        order,
+        feeder: kind == Snap::Feeder,
+        placed,
     });
-    Some(line)
+    (!order).then_some(line)
+}
+
+/// The entries of `copied` that get a `~submit` line ([`after_title`]):
+/// (index, title address, bytes) of each copied one but the windows found
+/// through a word (pools shaders write), unless on a view picked from the
+/// heap ([`PICKED`]: records the CPU writes, found through a word of the
+/// pass's own constants).
+fn submit_reads(copied: &[Copied]) -> Vec<(usize, u64, u64)> {
+    copied
+        .iter()
+        .enumerate()
+        .filter(|(_, c)| c.at.is_ok() && (c.note.is_empty() || c.label.starts_with(PICKED)))
+        .map(|(i, c)| (i, c.address, c.len))
+        .collect()
 }
 
 /// A copy of buffer bytes made on the card ([`card_copy`]), read once the
@@ -1684,7 +2207,7 @@ fn buffer_line(c: &Copied, bytes: Option<&[u8]>) -> String {
     use std::fmt::Write;
     let mut text = format!("    ~after {} at {:#x} bytes {}", c.label, c.address, c.len);
     if let Some(from) = c.window {
-        let _ = write!(text, " window +{from:#x}");
+        let _ = write!(text, " window +{from:#x}{}", c.note);
     }
     match (bytes, c.at) {
         (Some(bytes), Ok(_)) => {
@@ -1697,6 +2220,54 @@ fn buffer_line(c: &Copied, bytes: Option<&[u8]>) -> String {
         (_, Err(why)) => {
             let _ = write!(text, ": {why}");
         }
+    }
+    text
+}
+
+/// The end of a buffer snapshot's head line: the listing's op number, the
+/// submission that ran it, and, once its list's submission-time steps ran
+/// ([`Placed`]), its place in the order they ran (`run`: the order on the
+/// card of ops of one list and of lists of one submission too) and the
+/// frames presented then (`presented`: two frames' work recorded in one
+/// captured frame's file is told apart by it).
+fn snap_place(op: Option<u64>, submitted: u64, placed: Option<&Placed>) -> String {
+    let op = op.map_or_else(String::new, |op| format!(" op {op}"));
+    let placed = placed.map_or_else(String::new, |p| format!(" run {} presented {}", p.run, p.presented));
+    format!("{op} submission {submitted}{placed}")
+}
+
+/// A binding's `~title` line (`VICTORY_DUMP_AFTER_BUFFERS_TITLE`; `kind`
+/// `title`) or `~submit` line (`submit`): title memory's bytes of its
+/// range when the op was recorded, or when its list was submitted
+/// (`title`; `None`: unreadable), how many of its words differ from the
+/// card's (`card`), and in brackets what the host copy held of it at
+/// recording (`state`; a `~submit` line has none); the words only where
+/// some differ.
+fn title_line(kind: &str, c: &Copied, title: Option<&[u8]>, card: Option<&[u8]>, state: Option<&str>) -> String {
+    use std::fmt::Write;
+    let mut text = format!("    ~{kind} {} at {:#x} bytes {}", c.label, c.address, c.len);
+    let state = state.map_or_else(String::new, |s| format!(" [{s}]"));
+    let Some(title) = title else {
+        let _ = write!(text, ": unreadable{state}");
+        return text;
+    };
+    let words = |b: &[u8]| b.chunks_exact(4).map(|w| u32::from_le_bytes([w[0], w[1], w[2], w[3]])).collect::<Vec<_>>();
+    let mine = words(title);
+    match card {
+        Some(card) => {
+            let differ = mine.iter().zip(words(card)).filter(|(a, b)| **a != *b).count();
+            let _ = write!(text, " differ {differ} of {} words{state}", mine.len());
+            if differ == 0 {
+                return text;
+            }
+        }
+        None => {
+            text.push_str(&state);
+        }
+    }
+    text.push(':');
+    for w in mine {
+        let _ = write!(text, " {w:08x}");
     }
     text
 }
@@ -1741,13 +2312,19 @@ fn dump_buffers(frame: u64) {
         let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(path) else {
             continue;
         };
-        let mut text = format!("#{} [{}]", s.step, s.why);
+        let mut text = format!(
+            "#{}{} [{}]{}",
+            s.step,
+            if s.order { " order" } else { "" },
+            s.why,
+            snap_place(s.op, s.submitted.load(std::sync::atomic::Ordering::Acquire), s.placed.get())
+        );
         let mut data: *mut std::ffi::c_void = std::ptr::null_mut();
         // SAFETY: the copy finished (its list ran); the mapping spans the
         // buffer, and every binding's bytes lie in it.
         unsafe {
             let mapped = s.readback.as_ref().is_some_and(|r| r.Map(0, None, Some(&mut data)).is_ok());
-            for c in &s.copied {
+            for (i, c) in s.copied.iter().enumerate() {
                 let bytes = match c.at {
                     Ok(at) if mapped => {
                         Some(std::slice::from_raw_parts(data.cast::<u8>().add(at as usize), c.len as usize))
@@ -1756,6 +2333,14 @@ fn dump_buffers(frame: u64) {
                 };
                 text.push('\n');
                 text.push_str(&buffer_line(c, bytes));
+                if let Some(title) = &c.title {
+                    text.push('\n');
+                    text.push_str(&title_line("title", c, title.as_deref(), bytes, Some(&c.state)));
+                }
+                if let Some((_, title)) = s.placed.get().and_then(|p| p.title.iter().find(|t| t.0 == i)) {
+                    text.push('\n');
+                    text.push_str(&title_line("submit", c, title.as_deref(), bytes, None));
+                }
             }
             if mapped && let Some(r) = &s.readback {
                 r.Unmap(0, None);
@@ -2534,8 +3119,8 @@ mod tests {
         assert_eq!(
             windows,
             vec![
-                super::Window { label: "s0+24".into(), from: 0x10000, len: 0x2000 },
-                super::Window { label: "s0+296".into(), from: 4, len: 1835008 },
+                super::Window { label: "s0+24".into(), from: 0x10000, len: 0x2000, via: None, note: String::new() },
+                super::Window { label: "s0+296".into(), from: 4, len: 1835008, via: None, note: String::new() },
             ]
         );
         assert_eq!(refused, vec!["x:1", "s1+8::4", "s0+0:0:2", ":0:8"]);
@@ -2566,7 +3151,7 @@ mod tests {
     /// not copied.
     #[test]
     fn buffer_windows_land_on_their_entries() {
-        let w = |label: &str, from, len| super::Window { label: label.into(), from, len };
+        let w = |label: &str, from, len| super::Window { label: label.into(), from, len, via: None, note: String::new() };
         let windows = [w("s0+24", 0x10000, 0x2000), w("s0+296", 0, 1_835_008), w("s0+24", 0, 64), w("s0+24", 1 << 20, 8)];
         let held = |left: u64, host: &str| Some((left, host.to_owned()));
         let wants = [
@@ -2617,6 +3202,9 @@ mod tests {
             window: Some(0x10000),
             at: Ok(0),
             host: "copy 195 gpu 0x1aa120000".into(),
+            note: String::new(),
+            title: None,
+            state: String::new(),
         };
         assert_eq!(
             super::buffer_line(&c, Some(&[0xff, 0xff, 0xff, 0xff])),
@@ -2635,6 +3223,9 @@ mod tests {
             window: None,
             at: Ok(256),
             host: "copy 7 gpu 0x1000 card".into(),
+            note: String::new(),
+            title: None,
+            state: String::new(),
         };
         let words = [0x00, 0x00, 0x80, 0x3f, 0x00, 0x00, 0xc0, 0x3f];
         assert_eq!(
@@ -2644,6 +3235,213 @@ mod tests {
         assert_eq!(super::buffer_line(&c, None), "    ~after s0+520 at 0xb5ec0ba00 bytes 8: unreadable");
         let none = super::Copied { at: Err("no host copy"), host: String::new(), ..c };
         assert_eq!(super::buffer_line(&none, None), "    ~after s0+520 at 0xb5ec0ba00 bytes 8: no host copy");
+    }
+
+    /// A window's first byte read from a word of another binding: label,
+    /// byte offset, then a 32-bit shift and mask, in that order; the ped
+    /// programs' pool start (word 0x54 of `s1+0`, shifted 4, masked).
+    #[test]
+    fn windows_through_a_word_are_parsed() {
+        let (windows, refused) =
+            super::parse_windows("s0+672:S1+0/0x54<<4&0x0ffffff0:0x20000,s0+264:s1+0/84:64,x:/4:8,y:s1+0/4<<32:8,z:s1+0/q:8");
+        let via = |offset, shift, mask| Some(super::Via { label: "s1+0".into(), offset, shift, mask });
+        assert_eq!(
+            windows,
+            vec![
+                super::Window { label: "s0+672".into(), from: 0, len: 0x20000, via: via(0x54, 4, 0x0fff_fff0), note: String::new() },
+                super::Window { label: "s0+264".into(), from: 0, len: 64, via: via(84, 0, u32::MAX), note: String::new() },
+            ]
+        );
+        assert_eq!(refused, vec!["x:/4:8", "y:s1+0/4<<32:8", "z:s1+0/q:8"]);
+        let v = via(0x54, 4, 0x0fff_fff0).unwrap();
+        // A 32-bit shift: the top bits (flags) are lost, as on the card.
+        assert_eq!(v.start(0x3100_8a2b), 0x008a_2b0);
+        assert_eq!(super::Via { label: "a".into(), offset: 0, shift: 0, mask: u32::MAX }.start(0x1003), 0x1000);
+    }
+
+    /// Each op's windows through a word are found from the word its
+    /// binding holds; one whose word is not read stays unresolved and is
+    /// named as not copied, not copied from the view's start.
+    #[test]
+    fn windows_through_a_word_land_where_the_word_says() {
+        let (windows, _) = super::parse_windows("s0+672:s1+0/0x54<<4&0x0ffffff0:0x100,s1+0:0:128,s0+264:s9+0/0:16");
+        let resolved = super::resolve_windows(&windows, &mut |label, offset| {
+            (label == "s1+0" && offset == 0x54).then_some(0x0100_0400)
+        });
+        assert_eq!(resolved[0].from, 0x4000);
+        assert_eq!(resolved[0].via, None);
+        assert_eq!(resolved[0].note, " from word 0x01000400 at s1+0+0x54");
+        assert_eq!(resolved[1], windows[1]);
+        assert!(resolved[2].via.is_some());
+        let held = |host: &str| Some((1u64 << 30, host.to_owned()));
+        let wants = [
+            super::Want { label: "s0+672", address: 0xcc5250000, len: 52_428_800, held: held("copy 1") },
+            super::Want { label: "s0+264", address: 0xcc8450000, len: 26_214_400, held: held("copy 2") },
+        ];
+        let (copied, planned, _) = super::plan_copies(&wants, &resolved);
+        let entries: Vec<_> = copied.iter().map(|c| (c.label.as_str(), c.address, c.len, c.at)).collect();
+        assert_eq!(
+            entries,
+            vec![("s0+672", 0xcc5254000, 0x100, Ok(0)), ("s0+264", 0xcc8450000, 16, Err("window start not read"))]
+        );
+        assert_eq!(planned, vec![(0, 0xcc5254000, 0x100, 0)]);
+        assert_eq!(
+            super::buffer_line(&copied[0], Some(&[1, 0, 0, 0])),
+            "    ~after s0+672 at 0xcc5254000 bytes 256 window +0x4000 from word 0x01000400 at s1+0+0x54 [copy 1]: 00000001"
+        );
+    }
+
+    /// `VICTORY_DUMP_AFTER_BUFFERS_SIZE`: only ops binding a view of one of
+    /// the sizes; unset, every op.
+    #[test]
+    fn snapshots_are_kept_to_ops_of_a_size() {
+        let sizes = super::parse_sizes("44848, 0x10,x,0");
+        assert_eq!(sizes, vec![44848, 16]);
+        assert!(super::binds_a_size(&sizes, [128, 44848, 0]));
+        assert!(!super::binds_a_size(&sizes, [128, 44849]));
+        assert!(super::binds_a_size(&[], [1]));
+    }
+
+    /// A `~title` line: title memory's words where they differ from the
+    /// card's, and only the count where none do; a `~submit` line the same
+    /// without the copy's state; a snapshot's head names its op, its
+    /// submission and, once its list ran, its place in the run order and
+    /// the frames presented then.
+    #[test]
+    fn title_lines_name_what_differs_from_the_card() {
+        let c = super::Copied {
+            label: "s1+40".into(),
+            address: 0x1103430,
+            len: 8,
+            window: None,
+            at: Ok(0),
+            host: "copy 1 gpu 0x10".into(),
+            note: String::new(),
+            title: None,
+            state: "1 pages taken at askings 3..3, 0 in part, 0 never".into(),
+        };
+        let state = Some(c.state.as_str());
+        let card = [0, 0, 0x80, 0x3f, 1, 0, 0, 0];
+        let same = super::title_line("title", &c, Some(&card), Some(&card), state);
+        assert_eq!(same, "    ~title s1+40 at 0x1103430 bytes 8 differ 0 of 2 words [1 pages taken at askings 3..3, 0 in part, 0 never]");
+        let other = [0, 0, 0x80, 0x3f, 2, 0, 0, 0];
+        assert!(super::title_line("title", &c, Some(&other), Some(&card), state).ends_with("differ 1 of 2 words [1 pages taken at askings 3..3, 0 in part, 0 never]: 3f800000 00000002"));
+        assert!(super::title_line("title", &c, None, Some(&card), state).ends_with(": unreadable [1 pages taken at askings 3..3, 0 in part, 0 never]"));
+        assert_eq!(super::title_line("submit", &c, Some(&card), Some(&card), None), "    ~submit s1+40 at 0x1103430 bytes 8 differ 0 of 2 words");
+        assert_eq!(super::title_line("submit", &c, Some(&other), None, None), "    ~submit s1+40 at 0x1103430 bytes 8: 3f800000 00000002");
+        assert_eq!(super::title_line("submit", &c, None, None, None), "    ~submit s1+40 at 0x1103430 bytes 8: unreadable");
+        assert_eq!(super::snap_place(Some(14069), 51234, None), " op 14069 submission 51234");
+        assert_eq!(super::snap_place(None, 0, None), " submission 0");
+        let placed = super::Placed { run: 7, presented: 644, title: Vec::new() };
+        assert_eq!(super::snap_place(Some(3), 9, Some(&placed)), " op 3 submission 9 run 7 presented 644");
+    }
+
+    /// `~submit` lines are for every copied binding but the windows found
+    /// through a word (pools shaders write) and those not copied.
+    #[test]
+    fn submit_lines_leave_out_pools_and_what_was_not_copied() {
+        let c = |label: &str, at: Result<u64, &'static str>, note: &str| super::Copied {
+            label: label.into(),
+            address: 0x1000,
+            len: 64,
+            window: None,
+            at,
+            host: String::new(),
+            note: note.into(),
+            title: None,
+            state: String::new(),
+        };
+        let copied = [
+            c("s1+0", Ok(0), ""),
+            c("s0+672", Ok(256), " from word 0x01000400 at s1+0+0x54"),
+            c("s1+40", Err("no host copy"), ""),
+            c("s1+24", Ok(512), ""),
+        ];
+        assert_eq!(super::submit_reads(&copied), vec![(0, 0x1000, 64), (3, 0x1000, 64)]);
+        // A window found through a word on a view picked from the heap by
+        // a root constant (instance records the CPU writes) gets one.
+        let picked = [c("rc2.1", Ok(0), " from word 0x00004000 at s0+8+0x0"), c("s0+672", Ok(256), " from word 1")];
+        assert_eq!(super::submit_reads(&picked), vec![(0, 0x1000, 64)]);
+    }
+
+    /// The argument records of named indirect draws are kept as joined
+    /// ranges: records 32 bytes apart (bp3: 0xb5d1e8940, 0xb5d1e8960, ...)
+    /// make one range; a dispatch's unordered access view over any byte
+    /// of them is found, one beside them is not.
+    #[test]
+    fn argument_records_join_and_are_found_by_a_covering_view() {
+        let mut fed = Vec::new();
+        assert!(super::add_range(&mut fed, 0xb5d1e8960, 32, 4));
+        assert!(super::add_range(&mut fed, 0xb5d1e8940, 32, 4));
+        assert!(super::add_range(&mut fed, 0xb5d1e89a0, 32, 4));
+        // A gap of 32 bytes (0x...980) stays a gap.
+        assert_eq!(fed, vec![(0xb5d1e8940, 0xb5d1e8980), (0xb5d1e89a0, 0xb5d1e89c0)]);
+        assert!(super::add_range(&mut fed, 0xb5d1e8980, 32, 4));
+        assert_eq!(fed, vec![(0xb5d1e8940, 0xb5d1e89c0)]);
+        // The same record again changes nothing.
+        assert!(super::add_range(&mut fed, 0xb5d1e8960, 12, 4));
+        assert_eq!(fed, vec![(0xb5d1e8940, 0xb5d1e89c0)]);
+        // The cull pass's view: the 32 KiB argument buffer A.
+        assert!(super::overlaps(&fed, 0xb5d1e6000, 0x8000));
+        // Views that end where the records start, or start where they end.
+        assert!(!super::overlaps(&fed, 0xb5d1e6000, 0x2940));
+        assert!(!super::overlaps(&fed, 0xb5d1e89c0, 0x100));
+        assert!(super::overlaps(&fed, 0xb5d1e89bf, 1));
+        // A root view of unknown length counts as its first byte.
+        assert!(super::overlaps(&fed, 0xb5d1e8950, 0));
+        assert!(!super::overlaps(&[], 0, u64::MAX));
+    }
+
+    /// Past its most ranges, a record that joins none is not kept; one that
+    /// joins a range still is; an empty one never.
+    #[test]
+    fn argument_ranges_stop_at_their_most() {
+        let mut fed = Vec::new();
+        assert!(super::add_range(&mut fed, 0x1000, 16, 2));
+        assert!(super::add_range(&mut fed, 0x3000, 16, 2));
+        assert!(!super::add_range(&mut fed, 0x5000, 16, 2));
+        assert!(super::add_range(&mut fed, 0x1010, 16, 2));
+        assert!(!super::add_range(&mut fed, 0x7000, 0, 2));
+        assert!(!super::add_range(&mut fed, u64::MAX - 4, 16, 2));
+        assert_eq!(fed, vec![(0x1000, 0x1020), (0x3000, 0x3010)]);
+        // A range that bridges two joins them.
+        assert!(super::add_range(&mut fed, 0x1020, 0x1fe0, 2));
+        assert_eq!(fed, vec![(0x1000, 0x3010)]);
+    }
+
+    /// Records noted in a frame are found in it and in the next one (whose
+    /// cull passes run before its draws note theirs again), and let go
+    /// after that, or at once when frames were skipped.
+    #[test]
+    fn noted_records_live_two_frames() {
+        let mut fed = super::Fed { frame: 0, now: Vec::new(), before: Vec::new() };
+        assert!(fed.note(10, 0xb5d1e8940, 32));
+        assert!(fed.covers(10, 0xb5d1e6000, 0x8000));
+        assert!(fed.covers(11, 0xb5d1e6000, 0x8000));
+        // Frame 11 notes another record: frame 12 still has it, not 10's.
+        assert!(fed.note(11, 0xb5d1e8a00, 32));
+        assert!(fed.covers(12, 0xb5d1e8a00, 4));
+        assert!(!fed.covers(12, 0xb5d1e8940, 4));
+        assert_eq!(fed.len(), 1);
+        // A gap of frames lets everything go.
+        assert!(!fed.covers(20, 0xb5d1e8a00, 4));
+        assert_eq!(fed.len(), 0);
+        // Asking for the same frame again changes nothing.
+        assert!(fed.note(20, 0x1000, 16));
+        assert!(fed.covers(20, 0x1000, 16) && fed.covers(20, 0x1008, 1));
+    }
+
+    /// Snapshots of feeding dispatches share the frame's room and have a
+    /// share of their own, so the draws they feed (recorded later) still fit.
+    #[test]
+    fn feeding_dispatches_leave_room_for_the_draws() {
+        use super::{AFTER_BUFFERS_FRAME as ALL, AFTER_FEEDERS_FRAME as FEED, Snap, room_for};
+        assert_eq!(room_for(Snap::Feeder, 0, 0, FEED), Ok(()));
+        assert_eq!(room_for(Snap::Feeder, FEED, FEED, 1), Err("feeders"));
+        // A named op is not held to the feeders' share.
+        assert_eq!(room_for(Snap::Named, FEED, FEED, ALL - FEED), Ok(()));
+        assert_eq!(room_for(Snap::Named, FEED, FEED, ALL - FEED + 1), Err("frame"));
+        assert_eq!(room_for(Snap::Feeder, ALL - 8, 0, 16), Err("frame"));
     }
 
     /// Float colour dumps say how their bytes map back to values.

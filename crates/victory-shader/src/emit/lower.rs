@@ -320,6 +320,10 @@ struct Lower<'a> {
     /// Vertex and mesh outputs holding 16-bit values: row, whether two per
     /// dword, and the row packed after it.
     half_outputs: HashMap<u8, (bool, Option<u8>)>,
+    /// The compares of a decoded irradiance cache room that also pass for
+    /// a cell of room 0 (`VICTORY_CACHE_ROOMS`, [`crate::rooms`]), by block
+    /// and instruction.
+    rooms: HashMap<(usize, usize), crate::rooms::Compare>,
     /// How lane masks become data.
     mask_data: MaskData,
     /// The instruction being lowered may read lane masks as data.
@@ -2292,6 +2296,7 @@ impl<'a> Lower<'a> {
             no_barrier,
             fence_only,
             half_outputs: half_outputs(&x.native.io, &x.outputs),
+            rooms: if crate::rooms::on() { crate::rooms::compares(p, Some(x.st)) } else { HashMap::new() },
             mask_data: match x.native.stage {
                 HwStage::Cs => MaskData::Console,
                 HwStage::Ps | HwStage::Vs => MaskData::Host,
@@ -7650,7 +7655,7 @@ impl<'a> Lower<'a> {
             let r = if v.dpp.is_some() {
                 Err("a compare with DPP")
             } else {
-                self.compare(inst, rest)
+                self.compare(inst, rest, (b, i))
             };
             if let Err(why) = r {
                 for &(_, w) in &inst.writes {
@@ -9925,7 +9930,7 @@ impl<'a> Lower<'a> {
         })
     }
 
-    fn compare(&mut self, inst: &Inst, rest: &str) -> Result<(), Why> {
+    fn compare(&mut self, inst: &Inst, rest: &str, site: (usize, usize)) -> Result<(), Why> {
         let (op, ty) = rest.rsplit_once('_').ok_or("a compare")?;
         let c = self.cur;
         let r = match ty {
@@ -10083,7 +10088,23 @@ impl<'a> Lower<'a> {
                     }
                     _ => return Err("an integer compare"),
                 };
-                self.s.m.cmp(c, p, a, b)
+                let r = self.s.m.cmp(c, p, a, b);
+                // A cell of the irradiance cache with no room passes the
+                // room test of every asker (`VICTORY_CACHE_ROOMS`).
+                match self.rooms.get(&site).copied() {
+                    Some(room) if !ty.ends_with("16") => {
+                        let zone = if room.zone == 0 { a } else { b };
+                        let zero = self.s.m.i32(0);
+                        if room.equal {
+                            let none = self.s.m.cmp(c, pred::EQ, zone, zero);
+                            self.s.m.bin(c, Bin::Or, r, none)
+                        } else {
+                            let some = self.s.m.cmp(c, pred::NE, zone, zero);
+                            self.s.m.bin(c, Bin::And, r, some)
+                        }
+                    }
+                    _ => r,
+                }
             }
             _ => return Err(inst.name()),
         };
@@ -13088,6 +13109,48 @@ mod tests {
         let l = lower_with(&words, vec![root(RootType::Table, 0, 0)], used).unwrap();
         let loads = l.ops.iter().filter(|o| *o == "rawBufferLoad.f32").count();
         assert_eq!(loads, 2, "{:?}", l.ops);
+    }
+
+    /// The irradiance cache's room test (`crate::rooms`, the light mixer's
+    /// code) of a cell of room 0 for an asker of room 0x81 (the phone's),
+    /// with the compare `cmp` of the decoded room (v39) and the asker's
+    /// (v8), its result stored to LDS as 0 or 1.0, lowered with the rule on
+    /// or off. The module folds the constants and keeps every constant it
+    /// was given, so two such programs that make the same constants are the
+    /// same module when they store the same value.
+    fn room_test(cmp: u32, rule: bool) -> Vec<u8> {
+        let mut words = vec![
+            0x7E4C_0280, // v_mov_b32 v38, 0 (the cell's word: no room)
+            0x7E4E_0280, // v_mov_b32 v39, 0 (its bit 31, as e >> 29 & 4)
+            0x7E10_02FF,
+            0x81, // v_mov_b32 v8, 0x81
+        ];
+        words.extend(crate::rooms::tests_decode());
+        words.extend([
+            cmp, 0x0002_1127, // v_cmp_<op>_u32 s8, v39, v8
+            0xD501_0001, 0x0021_E480, // v_cndmask_b32 v1, 0, 1.0, s8
+            0xD834_0000, 0x0000_0100, // ds_write_b32 v0, v1
+            S_ENDPGM,
+        ]);
+        crate::rooms::TEST_ON.set(Some(rule));
+        let l = lower_with(&words, vec![], vec![]);
+        crate::rooms::TEST_ON.set(None);
+        l.unwrap().dxil
+    }
+
+    #[test]
+    fn a_cell_with_no_room_passes_every_askers_room_test_with_the_rule() {
+        const EQ: u32 = 0xD4C2_0008;
+        const NE: u32 = 0xD4C5_0008;
+        // 0 <= 0x81 and 0 > 0x81: a compare that passes and one that fails.
+        let (passes, fails) = (room_test(0xD4C3_0008, false), room_test(0xD4C4_0008, false));
+        assert_ne!(passes, fails);
+        // Without the rule the phone's record refuses the cell, as in ph6.
+        assert_eq!(room_test(EQ, false), fails);
+        assert_eq!(room_test(NE, false), passes);
+        // With it, the cell counts as the record's room.
+        assert_eq!(room_test(EQ, true), passes);
+        assert_eq!(room_test(NE, true), fails);
     }
 
     #[test]

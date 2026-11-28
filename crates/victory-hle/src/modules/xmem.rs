@@ -1226,6 +1226,9 @@ pub(crate) fn write_physical(pages: &[usize], offset: usize, data: &[u8]) -> boo
         let k = (PAGE - within).min(data.len() - done);
         let written = file.write_all_at(&data[done..done + k], p * PAGE as u64 + within as u64);
         // Not through the views: the GPU side's guards on them did not see it.
+        if victory_gpu::geometry_check_on() {
+            victory_gpu::files_wrote(&vm::pool_shown(&[p]));
+        }
         vm::pool_written(&[p]);
         if written.is_err() {
             return false;
@@ -1278,7 +1281,11 @@ impl Drop for PageWindow {
         // SAFETY: the view we mapped.
         unsafe { libc::munmap(self.at as *mut c_void, self.mapped) };
         // Written outside the title's views, whose guards did not see it.
-        vm::pool_written(&self.pages.clone().collect::<Vec<_>>());
+        let pages = self.pages.clone().collect::<Vec<_>>();
+        if victory_gpu::geometry_check_on() {
+            victory_gpu::files_wrote(&vm::pool_shown(&pages));
+        }
+        vm::pool_written(&pages);
     }
 }
 

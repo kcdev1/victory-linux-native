@@ -1061,6 +1061,19 @@ pub fn is_guarded(address: usize) -> bool {
     guarded(address / BLOCK)
 }
 
+/// For the GPU side's geometry lag check: the guard bits of the 64 blocks
+/// of bit word `word` (block `word * 64 + i` is bit `i`), 0 where none was
+/// ever guarded. A plain read: no lock, nothing changes.
+pub fn guard_word(word: usize) -> u64 {
+    bits().map_or(0, |b| if word < WORDS { b[word].load(Ordering::Acquire) } else { 0 })
+}
+
+/// For the GPU side's count of picked buffers (`VICTORY_PICK_FRESH`): the
+/// blocks of bit word `word` noted absent ([`absent`]), as [`guard_word`].
+pub fn absent_word(word: usize) -> u64 {
+    loaded(&ABSENT).map_or(0, |b| if word < WORDS { b[word].load(Ordering::Acquire) } else { 0 })
+}
+
 /// For the GPU side's stale copy probe: whether `address`'s block is noted
 /// absent now ([`absent`]).
 pub fn is_absent(address: usize) -> bool {

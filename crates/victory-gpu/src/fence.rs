@@ -144,6 +144,9 @@ pub(crate) fn set(this: This, value: u64) {
     });
 }
 pub(crate) extern "win64" fn signal(this: This, value: u64) -> HRESULT {
+    // Diagnostics: a signal from the processor, at once.
+    #[cfg(feature = "diagnostics")]
+    crate::wait_order::signalled(this as usize, value);
     set(this, value);
     // A queue may have waited for it: what it held runs now.
     crate::queue::release_held(false);

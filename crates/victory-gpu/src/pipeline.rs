@@ -77,6 +77,10 @@ pub(crate) struct Shader {
     /// reads the next frame (`crate::ambient::BOUNCE`); only looked for
     /// with `VICTORY_AMBIENT_GI`.
     pub(crate) keeps_bounce: bool,
+    /// What it is to the cache rooms (`crate::cache_rooms`): the cache's
+    /// spatial filter, the light mixer; looked for only with
+    /// `VICTORY_CACHE_ROOMS` set.
+    pub(crate) cache_role: crate::cache_rooms::Role,
     translated: OnceLock<Option<Translated>>,
 }
 
@@ -184,6 +188,7 @@ fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
                 ends_reflections: crate::ambient::ends_reflections(&container),
                 draws_sky: crate::ambient::draws_sky(&container),
                 keeps_bounce: crate::ambient::keeps_bounce(&container),
+                cache_role: crate::cache_rooms::role(&container),
                 container,
                 translated: OnceLock::new(),
             })
@@ -1222,6 +1227,7 @@ mod tests {
             ends_reflections: None,
             draws_sky: false,
             keeps_bounce: false,
+            cache_role: crate::cache_rooms::Role::None,
             translated: OnceLock::from(Some(t)),
         })
     }

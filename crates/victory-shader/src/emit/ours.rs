@@ -2594,6 +2594,272 @@ pub fn sampler_place_cs(comparison: bool) -> Vec<u8> {
     s.finish()
 }
 
+/// The irradiance cache census's root constants ([`cache_census_cs`]).
+pub const CENSUS_DWORDS: u32 = 4;
+/// Its threads a group (one grid entry each).
+pub const CENSUS_GROUP: u32 = 64;
+/// Its root views of the grid (`t1` or `u1` in [`super::ROOT_CBV_SPACE`],
+/// root parameter 1) and of the counters (`u2`, parameter 2).
+pub const CENSUS_GRID: u8 = 1;
+pub const CENSUS_COUNTS: u8 = 2;
+/// Bit 29 of a grid entry: its probe is inside geometry, and no reader
+/// takes it. A word of -1 (no entry) has it set.
+pub const CENSUS_INSIDE: u32 = 1 << 29;
+/// The bits of a grid entry that give its probe a room: the room (17-28)
+/// and exterior (31).
+pub const CENSUS_ROOMED: u32 = 0x9ffe_0000;
+/// Words of the counters buffer ([`CENSUS_COUNTS`], [`FLOOR_COUNTS`]): the
+/// grid entries whose probe has no room (neither inside geometry nor
+/// exterior: those `crate::rooms` opens), those whose probe has a room or
+/// is exterior (not inside geometry), the light mixer's records read, the
+/// adaptive ones among them, and those of them at the floor.
+pub const ROOM_COUNTS: [&str; 5] = ["no room", "a room", "records", "adaptive", "at the floor"];
+
+/// The census's word for grid entry `e` ([`ROOM_COUNTS`]): 0 for a probe
+/// with no room, 1 for one with a room or exterior; `None` for no entry or
+/// a probe inside geometry (not counted).
+pub fn census_class(e: u32) -> Option<usize> {
+    if e & CENSUS_INSIDE != 0 {
+        None
+    } else if e & CENSUS_ROOMED == 0 {
+        Some(0)
+    } else {
+        Some(1)
+    }
+}
+
+/// The irradiance cache census (`victory-gpu`'s `cache_rooms.rs`), after
+/// each pass of the cache's spatial filter: one thread a grid entry,
+/// counting the entries of each [`census_class`] into the counters' words 0
+/// and 1. It writes nothing of the title's. With `grid_uav` the grid is a
+/// root UAV, else a root SRV (the host's copy may be either).
+///
+/// ```hlsl
+/// cbuffer Pass : register(b0) { uint entries; uint3 pad; };
+/// ByteAddressBuffer grid : register(t1, space1);   // or RW..., u1, with `grid_uav`
+/// RWByteAddressBuffer counts : register(u2, space1);
+/// [numthreads(64, 1, 1)]
+/// void main(uint id : SV_DispatchThreadID) {
+///     uint e = grid.Load(min(id, entries - 1) * 4);
+///     bool counted = id < entries && (e & 0x20000000) == 0;
+///     bool roomed = (e & 0x9ffe0000) != 0;
+///     uint none = WaveActiveSum(counted && !roomed ? 1 : 0);
+///     uint some = WaveActiveSum(counted && roomed ? 1 : 0);
+///     if (WaveIsFirstLane() && none + some != 0) { counts.InterlockedAdd(0, none); counts.InterlockedAdd(4, some); }
+/// }
+/// ```
+pub fn cache_census_cs(grid_uav: bool) -> Vec<u8> {
+    let mut s = Shader::new(false);
+    s.threads = Some([CENSUS_GROUP, 1, 1]);
+    s.user_data = CENSUS_DWORDS;
+    s.flags |= super::shader::flags::WAVE_OPS;
+    let user = s.user_data_handle();
+    let [entries, _, _, _] = constants(&mut s, user, 0);
+    let grid = if grid_uav { s.root_uav_handle(CENSUS_GRID) } else { s.root_srv_handle(CENSUS_GRID) };
+    let counts = s.root_uav_handle(CENSUS_COUNTS);
+    let (i32t, i1) = (s.t.i32, s.t.i1);
+    let ret = res_ret_i32(&mut s);
+    let k = |s: &mut Shader, v: u32| s.m.i32(v);
+    let (iu, one_word, align) = (s.m.undef(i32t), s.m.i8(1), k(&mut s, 4));
+    let (zero, one, two) = (k(&mut s, 0), k(&mut s, 1), k(&mut s, 2));
+    let (sum_op, unsigned) = (s.m.i8(0), s.m.i8(1));
+    let b = s.entry;
+    let (add, exit) = (s.m.new_block(), s.m.new_block());
+    let id = s.op(b, "threadId.i32", Attr::ReadNone, i32t, 93, &[zero]);
+    // The entry (a clamped index: root views have no bounds).
+    let inside = s.m.cmp(b, pred::IULT, id, entries);
+    let last = s.m.bin(b, Bin::Sub, entries, one);
+    let at = s.m.select(b, inside, id, last);
+    let at = s.m.bin(b, Bin::Shl, at, two);
+    let e = s.op(b, "rawBufferLoad.i32", Attr::ReadOnly, ret, 139, &[grid, at, iu, one_word, align]);
+    let e = s.m.extract(b, e, 0);
+    let inside_bit = k(&mut s, CENSUS_INSIDE);
+    let in_geometry = s.m.bin(b, Bin::And, e, inside_bit);
+    let out_of_geometry = s.m.cmp(b, pred::EQ, in_geometry, zero);
+    let counted = s.m.bin(b, Bin::And, inside, out_of_geometry);
+    let roomed_bits = k(&mut s, CENSUS_ROOMED);
+    let room_bits = s.m.bin(b, Bin::And, e, roomed_bits);
+    let roomed = s.m.cmp(b, pred::NE, room_bits, zero);
+    let no_room = s.m.cmp(b, pred::EQ, room_bits, zero);
+    let none = s.m.bin(b, Bin::And, counted, no_room);
+    let some = s.m.bin(b, Bin::And, counted, roomed);
+    let sums: Vec<V> = [none, some]
+        .into_iter()
+        .map(|cond| {
+            let n = s.m.select(b, cond, one, zero);
+            s.op(b, "waveActiveOp.i32", Attr::NoUnwind, i32t, 119, &[n, sum_op, unsigned])
+        })
+        .collect();
+    let lead = s.op(b, "waveIsFirstLane", Attr::NoUnwind, i1, 110, &[]);
+    let total = s.m.bin(b, Bin::Add, sums[0], sums[1]);
+    let any = s.m.cmp(b, pred::NE, total, zero);
+    let lead_any = s.m.bin(b, Bin::And, lead, any);
+    s.m.terminate(b, Term::CondBr(lead_any, add, exit));
+    let add_op = k(&mut s, 0);
+    for (word, sum) in (0u32..).zip(sums) {
+        let byte = k(&mut s, 4 * word);
+        s.op(add, "atomicBinOp.i32", Attr::NoUnwind, i32t, 78, &[counts, add_op, byte, iu, iu, sum]);
+    }
+    s.m.terminate(add, Term::Br(exit));
+    s.m.terminate(exit, Term::Ret);
+    s.finish()
+}
+
+/// The light mixer's floor count's root constants ([`mixer_floor_cs`]).
+pub const FLOOR_DWORDS: u32 = 8;
+/// Its threads a group, one record each (the host dispatches enough groups
+/// for the records its views hold, [`floor_groups`]).
+pub const FLOOR_THREADS: u32 = 64;
+/// The most groups of a floor count (4,096 records; ph6's arrays held 8
+/// and 21).
+pub const FLOOR_GROUPS: u32 = 64;
+/// Its root views: the record count (`t1`/`u1`), the records (`t2`/`u2`),
+/// the outputs (`t3`/`u3`) and the counters (`u4`), parameters 1 to 4.
+pub const FLOOR_COUNT: u8 = 1;
+pub const FLOOR_RECORDS: u8 = 2;
+pub const FLOOR_OUTPUTS: u8 = 3;
+pub const FLOOR_COUNTS: u8 = 4;
+/// A light mixer record's bytes, and where its flags, base intensity and
+/// output's intensity are (ab619d0b7b7684d2: thread i reads record i of
+/// 128 bytes and stores float4 i; flags at dword 16, base at dword 11,
+/// the intensity in the output's w).
+pub const MIXER_RECORD: u32 = 128;
+pub const MIXER_FLAGS: u32 = 64;
+pub const MIXER_BASE: u32 = 44;
+pub const MIXER_OUTPUT: u32 = 16;
+pub const MIXER_INTENSITY: u32 = 12;
+/// The flag of a record on the ambient-adaptive intensity path (0x1cc).
+pub const MIXER_ADAPTIVE: u32 = 0x100;
+/// How far over the floor an intensity still counts as at it (the
+/// product's rounding).
+pub const MIXER_FLOOR_SLACK: f32 = 1.001;
+
+/// The groups of a floor count over `record_bytes` of records and
+/// `output_bytes` of their outputs: one thread for each record both hold,
+/// at least one group, at most [`FLOOR_GROUPS`].
+pub fn floor_groups(record_bytes: u64, output_bytes: u64) -> u32 {
+    let records = (record_bytes / u64::from(MIXER_RECORD)).min(output_bytes / u64::from(MIXER_OUTPUT));
+    records.div_ceil(u64::from(FLOOR_THREADS)).clamp(1, u64::from(FLOOR_GROUPS)) as u32
+}
+
+/// Whether a light mixer record of `flags` and base intensity `base`
+/// whose output's intensity is `w` is an adaptive one at the floor
+/// `floor` (the curve's least factor, its constant buffer's word 2).
+pub fn at_floor(flags: u32, base: f32, w: f32, floor: f32) -> bool {
+    flags & MIXER_ADAPTIVE != 0 && base > 0.0 && w <= base * floor * MIXER_FLOOR_SLACK
+}
+
+/// The light mixer's floor count (`victory-gpu`'s `cache_rooms.rs`), after
+/// a `LightMixOutputCS_Scene_Lights` dispatch: one thread a record of one
+/// of its record arrays ([`floor_groups`] groups), counting the records read, the adaptive
+/// ones and those at the floor ([`at_floor`]) into the counters' words 2,
+/// 3 and 4. Form bits 0-2: the count, records and outputs are root UAVs
+/// (else root SRVs).
+///
+/// ```hlsl
+/// cbuffer Pass : register(b0) { uint count_word, record_bytes, output_bytes, count_bytes; float floor; uint3 pad; };
+/// [numthreads(64, 1, 1)]
+/// void main(uint i : SV_DispatchThreadID) {
+///     uint n = count_word * 4 + 4 <= count_bytes ? count.Load(count_word * 4) : 0;
+///     bool read = i < n && (i + 1) * 128 <= record_bytes && (i + 1) * 16 <= output_bytes;
+///     uint r = read ? i : 0;
+///     uint flags = records.Load(r * 128 + 64);
+///     float base = asfloat(records.Load(r * 128 + 44)), w = asfloat(outputs.Load(r * 16 + 12));
+///     bool adaptive = read && (flags & 0x100) != 0;
+///     bool low = adaptive && base > 0.0 && w <= base * floor * 1.001;
+///     // wave sums of read, adaptive and low, added by the first lane to words 2, 3, 4
+/// }
+/// ```
+pub fn mixer_floor_cs(form: u8) -> Vec<u8> {
+    let mut s = Shader::new(false);
+    s.threads = Some([FLOOR_THREADS, 1, 1]);
+    s.user_data = FLOOR_DWORDS;
+    s.flags |= super::shader::flags::WAVE_OPS;
+    let user = s.user_data_handle();
+    let [count_word, record_bytes, output_bytes, count_bytes] = constants(&mut s, user, 0);
+    let [floor_k, _, _, _] = constants(&mut s, user, 1);
+    let view = |s: &mut Shader, slot: u8, bit: u8| {
+        if form >> bit & 1 != 0 { s.root_uav_handle(slot) } else { s.root_srv_handle(slot) }
+    };
+    let count = view(&mut s, FLOOR_COUNT, 0);
+    let records = view(&mut s, FLOOR_RECORDS, 1);
+    let outputs = view(&mut s, FLOOR_OUTPUTS, 2);
+    let counts = s.root_uav_handle(FLOOR_COUNTS);
+    let (i32t, f32t, i1) = (s.t.i32, s.t.f32, s.t.i1);
+    let ret = res_ret_i32(&mut s);
+    let k = |s: &mut Shader, v: u32| s.m.i32(v);
+    let (iu, one_word, align) = (s.m.undef(i32t), s.m.i8(1), k(&mut s, 4));
+    let (zero, one, four) = (k(&mut s, 0), k(&mut s, 1), k(&mut s, 4));
+    let (sum_op, unsigned) = (s.m.i8(0), s.m.i8(1));
+    let b = s.entry;
+    let load = |s: &mut Shader, h: V, at: V| {
+        let r = s.op(b, "rawBufferLoad.i32", Attr::ReadOnly, ret, 139, &[h, at, iu, one_word, align]);
+        s.m.extract(b, r, 0)
+    };
+    let i = s.op(b, "threadId.i32", Attr::ReadNone, i32t, 93, &[zero]);
+    let at = s.m.bin(b, Bin::Mul, count_word, four);
+    let end = s.m.bin(b, Bin::Add, at, four);
+    let has = s.m.cmp(b, pred::IULE, end, count_bytes);
+    let at = s.m.select(b, has, at, zero);
+    let n = load(&mut s, count, at);
+    let n = s.m.select(b, has, n, zero);
+    let next = s.m.bin(b, Bin::Add, i, one);
+    let size = k(&mut s, MIXER_RECORD);
+    let need = s.m.bin(b, Bin::Mul, next, size);
+    let fits = s.m.cmp(b, pred::IULE, need, record_bytes);
+    let out_size = k(&mut s, MIXER_OUTPUT);
+    let need_out = s.m.bin(b, Bin::Mul, next, out_size);
+    let fits_out = s.m.cmp(b, pred::IULE, need_out, output_bytes);
+    let read = s.m.cmp(b, pred::IULT, i, n);
+    let read = s.m.bin(b, Bin::And, read, fits);
+    let read = s.m.bin(b, Bin::And, read, fits_out);
+    let r = s.m.select(b, read, i, zero);
+    let rec = s.m.bin(b, Bin::Mul, r, size);
+    let flags_at = k(&mut s, MIXER_FLAGS);
+    let flags_at = s.m.bin(b, Bin::Add, rec, flags_at);
+    let flags = load(&mut s, records, flags_at);
+    let base_at = k(&mut s, MIXER_BASE);
+    let base_at = s.m.bin(b, Bin::Add, rec, base_at);
+    let base = load(&mut s, records, base_at);
+    let base = s.m.cast(b, Cast::Bitcast, base, f32t);
+    let out = s.m.bin(b, Bin::Mul, r, out_size);
+    let w_at = k(&mut s, MIXER_INTENSITY);
+    let w_at = s.m.bin(b, Bin::Add, out, w_at);
+    let w = load(&mut s, outputs, w_at);
+    let w = s.m.cast(b, Cast::Bitcast, w, f32t);
+    let adaptive_bit = k(&mut s, MIXER_ADAPTIVE);
+    let adaptive = s.m.bin(b, Bin::And, flags, adaptive_bit);
+    let adaptive = s.m.cmp(b, pred::NE, adaptive, zero);
+    let adaptive = s.m.bin(b, Bin::And, adaptive, read);
+    let none = s.m.f32(0f32.to_bits());
+    let lit = s.m.cmp(b, pred::OGT, base, none);
+    let floor_f = s.m.cast(b, Cast::Bitcast, floor_k, f32t);
+    let slack = s.m.f32(MIXER_FLOOR_SLACK.to_bits());
+    let low = s.m.bin(b, Bin::Mul, base, floor_f);
+    let low = s.m.bin(b, Bin::Mul, low, slack);
+    let under = s.m.cmp(b, pred::OLE, w, low);
+    let at_floor = s.m.bin(b, Bin::And, adaptive, lit);
+    let at_floor = s.m.bin(b, Bin::And, at_floor, under);
+    let sums: Vec<V> = [read, adaptive, at_floor]
+        .into_iter()
+        .map(|cond| {
+            let n = s.m.select(b, cond, one, zero);
+            s.op(b, "waveActiveOp.i32", Attr::NoUnwind, i32t, 119, &[n, sum_op, unsigned])
+        })
+        .collect();
+    let lead = s.op(b, "waveIsFirstLane", Attr::NoUnwind, i1, 110, &[]);
+    let (add, exit) = (s.m.new_block(), s.m.new_block());
+    s.m.terminate(b, Term::CondBr(lead, add, exit));
+    let add_op = k(&mut s, 0);
+    for (word, sum) in (2u32..).zip(sums) {
+        let byte = k(&mut s, 4 * word);
+        s.op(add, "atomicBinOp.i32", Attr::NoUnwind, i32t, 78, &[counts, add_op, byte, iu, iu, sum]);
+    }
+    s.m.terminate(add, Term::Br(exit));
+    s.m.terminate(exit, Term::Ret);
+    s.finish()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3752,6 +4018,65 @@ mod tests {
         assert_eq!(gi_point(15, 7, 240, 16), 239);
     }
 
+    #[test]
+    fn the_census_classes_of_grid_entries() {
+        // ph6's entries at the phone: probe ids 0-65, no room bits.
+        assert_eq!(census_class(0x0000_0041), Some(0));
+        // A room the title set, or exterior: a room.
+        assert_eq!(census_class(0x62 << 17 | 7), Some(1));
+        assert_eq!(census_class(1 << 31 | 5), Some(1));
+        // Bit 30 (kept by the geometry check) is no room.
+        assert_eq!(census_class(1 << 30 | 3), Some(0));
+        // No entry, or inside geometry: not counted.
+        assert_eq!(census_class(u32::MAX), None);
+        assert_eq!(census_class(1 << 29 | 3), None);
+    }
+
+    #[test]
+    fn the_floor_count_covers_every_record() {
+        // ph6's arrays: 1,024 and 2,688 bytes of records, 6,144 of outputs.
+        assert_eq!(floor_groups(1024, 6144), 1);
+        assert_eq!(floor_groups(2688, 6144), 1);
+        // 96 records (3 groups of the mixer's 32): two groups of ours.
+        assert_eq!(floor_groups(96 * 128, 6144), 2);
+        // The fewer of the two arrays, at least one group, at most the cap.
+        assert_eq!(floor_groups(96 * 128, 16 * 16), 1);
+        assert_eq!(floor_groups(0, 0), 1);
+        assert_eq!(floor_groups(u64::MAX, u64::MAX), FLOOR_GROUPS);
+    }
+
+    #[test]
+    fn the_phones_record_at_the_floor_counts() {
+        // ph6: base 2750, flags 0x320, output w 0.55 = 2750 x 0.0002.
+        assert!(at_floor(0x320, 2750.0, 0.55, 0.0002));
+        assert!(!at_floor(0x320, 2750.0, 250.0, 0.0002));
+        // Not adaptive (bit 8 clear: record 0, flags 0x86), or unlit.
+        assert!(!at_floor(0x86, 2750.0, 0.55, 0.0002));
+        assert!(!at_floor(0x320, 0.0, 0.0, 0.0002));
+    }
+
+    /// The census's and the floor count's bindings, as their host root
+    /// signatures declare them.
+    #[test]
+    fn the_cache_passes_bind_their_root_views() {
+        for grid_uav in [false, true] {
+            let cs = cache_census_cs(grid_uav);
+            let psv = parts(&cs).part(FourCC::PSV0).unwrap().data;
+            assert_eq!(psv[4 + 36..4 + 48], [64, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0]);
+            let kinds: Vec<u32> = psv_bindings(&cs).iter().map(|b| b.0).collect();
+            // A constant buffer, the grid (raw SRV 4 or raw UAV 7), the
+            // counters' UAV.
+            assert_eq!(kinds, if grid_uav { vec![2, 7, 7] } else { vec![2, 4, 7] }, "{grid_uav}");
+        }
+        for form in 0..8u8 {
+            let cs = mixer_floor_cs(form);
+            let kinds: Vec<u32> = psv_bindings(&cs).iter().map(|b| b.0).collect();
+            assert_eq!(kinds.len(), 5, "{form}");
+            let uavs = kinds.iter().filter(|&&k| k == 7).count();
+            assert_eq!(uavs, 1 + form.count_ones() as usize, "{form}");
+        }
+    }
+
     /// dxil-spirv (vkd3d-proton's translator) takes each shader and its
     /// SPIR-V validates, when `VICTORY_DXIL_SPIRV` names its command-line
     /// tool; else skipped.
@@ -3772,6 +4097,16 @@ mod tests {
             "--root-descriptor", "uav", "1", "3", "--root-descriptor", "uav", "1", "4",
         ];
         let gi_views = ["--root-descriptor", "uav", "1", "1"];
+        let census_views = ["--root-descriptor", "srv", "1", "1", "--root-descriptor", "uav", "1", "2"];
+        let census_uav_views = ["--root-descriptor", "uav", "1", "1", "--root-descriptor", "uav", "1", "2"];
+        let floor_srv_views = [
+            "--root-descriptor", "srv", "1", "1", "--root-descriptor", "srv", "1", "2",
+            "--root-descriptor", "srv", "1", "3", "--root-descriptor", "uav", "1", "4",
+        ];
+        let floor_uav_views = [
+            "--root-descriptor", "uav", "1", "1", "--root-descriptor", "uav", "1", "2",
+            "--root-descriptor", "uav", "1", "3", "--root-descriptor", "uav", "1", "4",
+        ];
         for (name, code, extra, dwords) in [
             ("plane-vs", plane_corners_vs(), &[][..], "12"),
             ("plane-steps-ps", plane_ps(true), &[][..], "12"),
@@ -3790,6 +4125,10 @@ mod tests {
             ("ambient-gi-apply-cs", ambient_gi_apply_cs(), &gi_views[..], "8"),
             ("sampler-place-cs", sampler_place_cs(false), &[][..], "0"),
             ("sampler-place-cmp-cs", sampler_place_cs(true), &[][..], "0"),
+            ("cache-census-cs", cache_census_cs(false), &census_views[..], "4"),
+            ("cache-census-uav-cs", cache_census_cs(true), &census_uav_views[..], "4"),
+            ("mixer-floor-cs", mixer_floor_cs(0), &floor_srv_views[..], "8"),
+            ("mixer-floor-uav-cs", mixer_floor_cs(7), &floor_uav_views[..], "8"),
         ] {
             let (input, glsl) = (dir.join(format!("{name}.dxil")), dir.join(format!("{name}.glsl")));
             std::fs::write(&input, &code).unwrap();

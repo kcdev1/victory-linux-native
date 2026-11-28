@@ -21,6 +21,7 @@
 extern crate victory_windows as windows;
 
 mod ambient;
+mod cache_rooms;
 mod bound_slots;
 // Card time stamps at our sends (`VICTORY_CARD_STAMPS=1`, diagnostics).
 mod card_stamp;
@@ -32,11 +33,15 @@ mod copystat;
 pub mod descriptor;
 pub mod device;
 mod draw;
+#[cfg(feature = "diagnostics")]
+mod draw_probe;
 pub mod dxgi;
 pub mod fence;
 mod feedback;
 mod filled;
 mod fps_overlay;
+#[cfg(feature = "diagnostics")]
+mod geo_lag;
 pub mod frame;
 mod host;
 pub mod host_rt;
@@ -51,6 +56,8 @@ mod inplace;
 // The rings and submissions are kept in diagnostics builds only.
 #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
 mod launches;
+mod keep;
+mod levels;
 #[cfg(not(windows))]
 pub mod linux;
 pub mod list;
@@ -72,9 +79,11 @@ mod memory;
 // The settings menu (F1): its keys come from victory-hle's `gameinput`.
 pub mod menu;
 mod ped_watch;
+mod pick_fresh;
 mod popout;
 mod shadow;
 pub mod signature;
+mod slot_now;
 #[cfg(feature = "diagnostics")]
 mod slot_trace;
 #[cfg(feature = "diagnostics")]
@@ -83,7 +92,10 @@ mod stall;
 mod standin;
 mod swap;
 mod texture;
+#[cfg(feature = "diagnostics")]
+mod title_race;
 mod vram;
+mod wait_order;
 mod watch;
 
 /// The program's name as the user sees it: the window's title and caption,
@@ -95,5 +107,6 @@ pub use host::on_failure;
 pub use inplace::{title_memory_freeing, title_memory_section, title_memory_view};
 pub use watch::{
     title_memory_reading, title_memory_remapped, title_memory_remapping, title_memory_written, title_writes_begin, title_writes_end,
-    title_writes_tracked, writing as kernel_will_write,
+    title_writes_tracked, kernel_will_write, geometry_check_on, files_wrote, file_read_faulted, file_reads_begin,
+    file_reads_end,
 };

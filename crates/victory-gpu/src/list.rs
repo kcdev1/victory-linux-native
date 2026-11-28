@@ -1914,22 +1914,57 @@ impl ValueWait {
     }
 
     fn holds(&self) -> bool {
+        match self.look() {
+            Ok(value) => self.holds_for(value),
+            Err(_) => true,
+        }
+    }
+
+    /// The value at the address, or why none was read (the wait then counts
+    /// as met, [`Self::holds`]).
+    fn look(&self) -> Result<u64, &'static str> {
         let bytes = if self.wide { 8 } else { 4 };
         if self.address == 0 {
-            return true;
+            return Err("address 0");
         }
         static ASK: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         if *ASK.get_or_init(|| std::env::var_os("VICTORY_WAIT_ASK").is_some_and(|v| v == "1"))
             && !crate::texture::committed(self.address as *const u8, bytes)
         {
-            return true;
+            return Err("memory not committed");
         }
         // The low `bytes` bytes; the rest stays zero.
         let mut raw = [0u8; 8];
         if !crate::host::read_into(self.address as *const u8, &mut raw[..bytes]) {
-            return true;
+            return Err("memory not readable");
         }
-        self.holds_for(u64::from_le_bytes(raw))
+        Ok(u64::from_le_bytes(raw))
+    }
+
+    /// Diagnostics (`crate::wait_order`): why the wait is met without a
+    /// value meeting it, if it is: no value was read, or the comparison
+    /// code is not one known. Looks at memory again.
+    #[cfg(feature = "diagnostics")]
+    pub(crate) fn blind(&self) -> Option<&'static str> {
+        match self.look() {
+            Err(why) => Some(why),
+            Ok(_) if !(1..=8).contains(&self.comparison) => Some("comparison code not known"),
+            Ok(_) => None,
+        }
+    }
+
+    /// Diagnostics (`crate::wait_order`): whether memory meets the wait
+    /// now, as [`Self::met`] would say, without its count or a replay's
+    /// answer.
+    #[cfg(feature = "diagnostics")]
+    pub(crate) fn looks_met(&self) -> bool {
+        self.holds()
+    }
+
+    /// A wait for tests.
+    #[cfg(test)]
+    pub(crate) fn for_test(address: u64, comparison: u32, reference: u64, wide: bool) -> Self {
+        ValueWait { address, comparison, reference, wide }
     }
 
     /// Where the value waited for is: address and bytes.
@@ -1982,6 +2017,14 @@ pub(crate) fn unmet_waits(lists: &[This]) -> Vec<ValueWait> {
         false
     });
     unmet
+}
+
+/// Diagnostics (`crate::wait_order`): the waits the submitted `lists`
+/// recorded, left with them.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn waits_of(lists: &[This]) -> Vec<ValueWait> {
+    let waits = VALUE_WAITS.lock().unwrap_or_else(|e| e.into_inner());
+    waits.iter().filter(|(list, _)| lists.iter().any(|&l| l as usize == *list)).map(|&(_, w)| w).collect()
 }
 
 /// The waits each of the submitted `lists` recorded (taken from them),

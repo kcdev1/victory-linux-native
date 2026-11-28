@@ -592,6 +592,39 @@ impl Layout {
             + u64::from(self.pattern[0][(x % bw) as usize])
     }
 
+    /// The bytes from the start of the texture that mip `first` and the
+    /// smaller ones take: they lie first (the tail block, then the mips
+    /// from the smallest up), so a title that streams in only those puts
+    /// the next texture where the larger ones would be. [`Layout::size`]
+    /// for mip 0, for more than one slice, a thick layout or several
+    /// samples, and wherever the mips from `first` on do not lie in one run
+    /// from the start. A `first` past the last mip counts as the last.
+    pub fn held_bytes(&self, first: u32) -> u64 {
+        let mips = self.mips.len();
+        if first == 0 || mips < 2 || self.slices != 1 || self.thick || self.desc.samples != 1 {
+            return self.size;
+        }
+        let first = (first as usize).min(mips - 1);
+        let tail = (self.first_tail_mip as usize).min(mips);
+        if first >= tail {
+            // All in the tail block, at the start.
+            return self.alignment.min(self.size);
+        }
+        // Mip `first` ends where the larger one before it starts.
+        let end = self.mips[first - 1].offset;
+        let mut above = end;
+        for m in &self.mips[first..tail] {
+            if m.offset >= above {
+                return self.size;
+            }
+            above = m.offset;
+        }
+        if tail < mips && above < self.alignment {
+            return self.size;
+        }
+        end
+    }
+
     /// Depth slices a subresource of mip `mip` covers: the mip's depth for
     /// 3D textures, else 1 (one array slice).
     pub fn subresource_depth(&self, mip: u32) -> u32 {
@@ -599,7 +632,8 @@ impl Layout {
     }
 
     /// Copies one subresource out of tiled memory (the whole texture,
-    /// [`Layout::size`] bytes) into linear rows: mip `mip` of array slice
+    /// [`Layout::size`] bytes, or at least the [`Layout::held_bytes`] of
+    /// `mip`, where the mip lies) into linear rows: mip `mip` of array slice
     /// `slice` (3D: every depth slice of the mip, `slice` 0). Rows are
     /// `row_pitch` bytes apart, depth slices `depth_pitch`.
     pub fn detile(
@@ -667,7 +701,9 @@ impl Layout {
             .and_then(|(depth_offset, row_offset)| depth_offset.checked_add(row_offset))
             .and_then(|offset| offset.checked_add(bytes))
             .ok_or(Error::TooSmall)?;
-        if tiled_len < self.size as usize || linear_len < need || row_pitch < bytes {
+        // The tiled bytes must reach past the mip: the whole texture, or
+        // for a texture of one thin slice the start up to the mip's end.
+        if tiled_len < self.held_bytes(mip) as usize || linear_len < need || row_pitch < bytes {
             return Err(Error::TooSmall);
         }
         let linear = self.desc.swizzle == Swizzle::LINEAR;
@@ -1138,5 +1174,122 @@ mod tests {
             Err(Error::TooSmall)
         );
         assert_eq!(l.offset(0, 64, 0, 0), Err(Error::Invalid));
+    }
+
+    /// The 2D textures of one slice the held bytes are tested on: tiled
+    /// with and without a tail, block-compressed, sizes not powers of two,
+    /// linear.
+    fn held_cases() -> Vec<Desc> {
+        let bc = |w, h, mips, bytes, swizzle| Desc { block: 4, ..desc(w, h, mips, bytes, swizzle) };
+        vec![
+            bc(512, 512, 10, 8, Swizzle::SW_4KB_S),
+            bc(256, 256, 9, 16, Swizzle::SW_4KB_S),
+            bc(1024, 1024, 11, 8, Swizzle::SW_64KB_S),
+            bc(1024, 512, 11, 16, Swizzle::SW_64KB_D),
+            bc(100, 60, 7, 8, Swizzle::SW_4KB_S),
+            desc(250, 175, 8, 8, Swizzle::SW_4KB_S),
+            desc(64, 64, 7, 16, Swizzle::SW_64KB_D),
+            desc(33, 17, 6, 1, Swizzle::SW_4KB_D),
+            desc(83, 31, 6, 1, Swizzle::SW_256B_S),
+            desc(30, 20, 5, 4, Swizzle::LINEAR),
+        ]
+    }
+
+    /// Every element of mip `first` and the smaller ones lies in the held
+    /// bytes from the start, the larger mip begins right at their end (no
+    /// byte of another mip inside, none of these outside), and the span is
+    /// shorter than the texture from mip 1 on.
+    #[test]
+    fn held_bytes_are_the_prefix_the_mips_from_the_first_take() {
+        for d in held_cases() {
+            let l = Layout::new(&d).unwrap();
+            assert_eq!(l.held_bytes(0), l.size, "{d:?}");
+            for first in 1..d.mips {
+                let held = l.held_bytes(first);
+                // Shorter, unless all of it is one tail block.
+                assert!(
+                    held < l.size || (first >= l.first_tail_mip && l.size == l.alignment),
+                    "{d:?} first {first}: {held:#x} of {:#x}",
+                    l.size
+                );
+                for mip in first..d.mips {
+                    let m = l.mips[mip as usize];
+                    for y in 0..m.height {
+                        for x in 0..m.width {
+                            let at = l.offset(mip, x, y, 0).unwrap();
+                            assert!(at + u64::from(d.element_bytes) <= held, "{d:?} first {first} mip {mip} ({x},{y})");
+                        }
+                    }
+                }
+                // The larger mips lie at or past the end.
+                for mip in 0..first.min(l.first_tail_mip) {
+                    let m = l.mips[mip as usize];
+                    for y in 0..m.height {
+                        for x in 0..m.width {
+                            assert!(l.offset(mip, x, y, 0).unwrap() >= held, "{d:?} first {first} mip {mip}");
+                        }
+                    }
+                }
+            }
+            // Past the last mip: as the last.
+            assert_eq!(l.held_bytes(d.mips + 3), l.held_bytes(d.mips - 1));
+        }
+    }
+
+    /// 512x512 BC1 in 4 KiB blocks: 0x2b000 bytes in all, the 4 KiB tail
+    /// block first. A title that holds only the tail puts the next texture
+    /// 0x1000 on (the packed neighbours of the blind re-uploads).
+    #[test]
+    fn held_bytes_of_a_bc1_texture_of_512() {
+        let d = Desc { block: 4, ..desc(512, 512, 10, 8, Swizzle::SW_4KB_S) };
+        let l = Layout::new(&d).unwrap();
+        assert_eq!(l.size, 0x2b000);
+        assert_eq!(l.alignment, 0x1000);
+        assert_eq!(l.held_bytes(l.first_tail_mip), 0x1000);
+        assert_eq!(l.held_bytes(1), l.size - 0x20000);
+        assert!(l.held_bytes(2) < l.held_bytes(1));
+    }
+
+    /// Arrays, volumes and multisampled textures keep their whole size.
+    #[test]
+    fn held_bytes_of_several_slices_are_the_whole() {
+        let array = Desc { depth: 3, ..desc(70, 70, 4, 16, Swizzle::SW_4KB_S) };
+        let volume = Desc { dimension: Dimension::Tex3d, depth: 16, ..desc(64, 32, 7, 4, Swizzle::SW_4KB_S) };
+        let samples = Desc { samples: 4, ..desc(64, 64, 1, 4, Swizzle::SW_64KB_S) };
+        for d in [array, volume, samples] {
+            let l = Layout::new(&d).unwrap();
+            for first in 0..d.mips + 1 {
+                assert_eq!(l.held_bytes(first), l.size, "{d:?} {first}");
+            }
+        }
+    }
+
+    /// A mip detiles the same from the held bytes alone as from the whole
+    /// texture; fewer bytes than it takes are refused.
+    #[test]
+    fn mips_detile_from_the_held_bytes_alone() {
+        for d in held_cases() {
+            let l = Layout::new(&d).unwrap();
+            let whole: Vec<u8> = (0..l.size as usize).map(|i| (i * 31 + i / 251) as u8).collect();
+            for first in 1..d.mips {
+                let held = l.held_bytes(first) as usize;
+                for mip in first..d.mips {
+                    let m = l.mips[mip as usize];
+                    let row = m.width as usize * d.element_bytes as usize;
+                    let len = row * m.height as usize;
+                    let mut a = vec![0; len];
+                    let mut b = vec![1; len];
+                    l.detile(&whole, mip, 0, &mut a, row, len).unwrap();
+                    l.detile(&whole[..held], mip, 0, &mut b, row, len).unwrap();
+                    assert_eq!(a, b, "{d:?} first {first} mip {mip}");
+                }
+                let m = l.mips[first as usize];
+                let row = m.width as usize * d.element_bytes as usize;
+                let len = row * m.height as usize;
+                let mut out = vec![0; len];
+                let short = &whole[..l.held_bytes(first) as usize - 1];
+                assert_eq!(l.detile(short, first, 0, &mut out, row, len), Err(Error::TooSmall), "{d:?} {first}");
+            }
+        }
     }
 }

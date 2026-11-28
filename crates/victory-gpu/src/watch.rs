@@ -449,6 +449,9 @@ pub(crate) fn wrote(at: usize, len: usize) {
     for page in at / PAGE..at.saturating_add(len).div_ceil(PAGE) {
         j.written.insert(page, now);
     }
+    crate::pick_fresh::wrote(at, len);
+    #[cfg(feature = "diagnostics")]
+    crate::geo_lag::wrote(at, len);
 }
 
 /// One kernel asking for `pieces` (page ranges in order); by halves if it
@@ -501,6 +504,9 @@ fn ask_kernel(j: &mut Journal, first: usize, last: usize) -> Option<bool> {
     }
     #[cfg(feature = "diagnostics")]
     let noting = std::time::Instant::now();
+    crate::pick_fresh::found_written(&pages);
+    #[cfg(feature = "diagnostics")]
+    crate::geo_lag::found_written(&pages);
     let now = j.ahead_asked;
     for page in pages {
         j.written.insert(page, now);
@@ -598,6 +604,9 @@ pub(crate) fn writes(start: usize, end: usize, guarded: bool) -> Option<(u64, Ve
         }
         slow(started.elapsed().as_micros() as u64);
     }
+    crate::pick_fresh::found_written(&pages);
+    #[cfg(feature = "diagnostics")]
+    crate::geo_lag::found_written(&pages);
     j.asked += 1;
     let now = j.asked;
     for page in pages {
@@ -878,6 +887,76 @@ pub fn writing(at: usize, len: usize) {
     victory_loader::linux::watch::open(at, len);
     // A placed texture there changes with no descriptor written.
     crate::descriptor::host::remapped(at, len);
+}
+
+/// Before the kernel writes title memory `[at, at + len)` for a file read of
+/// the title's (DirectStorage, ReadFile, fread): [`writing`]. With
+/// `VICTORY_GEO_CHECK` the opening is noted as a file read's
+/// (`crate::geo_lag`).
+pub fn kernel_will_write(at: usize, len: usize) {
+    #[cfg(feature = "diagnostics")]
+    crate::geo_lag::file_write(at, len);
+    writing(at, len);
+}
+
+/// Whether `VICTORY_GEO_CHECK` is on (diagnostics builds; false in others):
+/// the runtime then tells [`files_wrote`] and [`file_read_faulted`].
+pub fn geometry_check_on() -> bool {
+    #[cfg(feature = "diagnostics")]
+    return crate::geo_lag::on();
+    #[cfg(not(feature = "diagnostics"))]
+    false
+}
+
+/// DirectStorage wrote title memory `ranges` (address, bytes) through the
+/// physical pages, past the views' guards (`crate::geo_lag`).
+pub fn files_wrote(ranges: &[(usize, usize)]) {
+    #[cfg(feature = "diagnostics")]
+    crate::geo_lag::files_wrote(ranges);
+    #[cfg(not(feature = "diagnostics"))]
+    let _ = ranges;
+}
+
+/// A DirectStorage request starts filling title memory `ranges` (its
+/// destination address, or the title memory that shows its physical
+/// pages), with `VICTORY_GEO_CHECK` (`crate::geo_lag`): what it writes
+/// until [`file_reads_end`] is a file read's.
+pub fn file_reads_begin(ranges: &[(usize, usize)]) {
+    #[cfg(feature = "diagnostics")]
+    crate::geo_lag::file_reads_begin(ranges);
+    #[cfg(not(feature = "diagnostics"))]
+    let _ = ranges;
+}
+
+/// The request of [`file_reads_begin`] is done.
+pub fn file_reads_end(ranges: &[(usize, usize)]) {
+    #[cfg(feature = "diagnostics")]
+    crate::geo_lag::file_reads_end(ranges);
+    #[cfg(not(feature = "diagnostics"))]
+    let _ = ranges;
+}
+
+/// A file read into title memory `[at, at + len)` failed with `EFAULT`
+/// after `done` bytes (`crate::geo_lag`).
+pub fn file_read_faulted(at: usize, len: usize, done: usize) {
+    #[cfg(feature = "diagnostics")]
+    crate::geo_lag::file_fault(at, len, done);
+    #[cfg(not(feature = "diagnostics"))]
+    let _ = (at, len, done);
+}
+
+/// Whether the 64 KiB block of title memory at `address` is guarded now
+/// (taken by its next write), for `crate::title_race`; `None` where the
+/// guards are not bits one can look at (Windows).
+#[cfg(feature = "diagnostics")]
+pub(crate) fn guarded_now(address: usize) -> Option<bool> {
+    #[cfg(not(windows))]
+    return Some(victory_loader::linux::watch::is_guarded(address));
+    #[cfg(windows)]
+    {
+        let _ = address;
+        None
+    }
 }
 
 /// `VICTORY_TEXTURE_WRITE_WAIT=1` (off unless set): title memory a

@@ -443,6 +443,16 @@ impl File {
             let n = match n {
                 Ok(n) => n,
                 Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                // Diagnostics (`VICTORY_GEO_CHECK`): the kernel could not
+                // write title memory (a block guarded again since it was
+                // opened); what follows is as before.
+                Err(e) if !write && e.raw_os_error() == Some(libc::EFAULT) => {
+                    victory_gpu::file_read_faulted(chunk.as_ptr() as usize, chunk.len(), done);
+                    if done == 0 {
+                        return Err(e);
+                    }
+                    break;
+                }
                 Err(e) if done == 0 => return Err(e),
                 Err(_) => break, // a partial transfer is a success with its count
             };

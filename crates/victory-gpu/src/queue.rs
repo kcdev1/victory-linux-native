@@ -150,13 +150,17 @@ fn submit_cut(this: This, lists: &[This]) {
         // from the title's lists (which it may reset before they have run)
         // and come back, with their tables' slots, when they are settled.
         let (taken, order) = crate::list::detach(&lists[..first]);
-        host.execute_late(taken, order);
+        let _number = host.execute_late(taken, order);
+        #[cfg(feature = "diagnostics")]
+        crate::wait_order::sent(this as usize, _number);
     } else if first > 0 {
         let now: Vec<_> = lists[..first]
             .iter()
             .filter_map(|&l| crate::list::host_list(l))
             .collect();
-        host.execute(&now);
+        let _number = host.execute(&now);
+        #[cfg(feature = "diagnostics")]
+        crate::wait_order::sent(this as usize, _number);
         // They have run: their descriptor tables' slots are free again, as
         // on the path without cuts ([`execute`]). This path replaced that
         // one without the call, so the lists that run at once kept their
@@ -226,11 +230,16 @@ fn submit_split(this: This, lists: &[This]) {
         )
     });
     if cut > 0 {
+        // Diagnostics: their waits are met (`crate::wait_order`).
+        #[cfg(feature = "diagnostics")]
+        passed_at_once(this, by[..cut].iter().flatten());
         let now: Vec<_> = lists[..cut]
             .iter()
             .filter_map(|&l| crate::list::host_list(l))
             .collect();
-        host.execute(&now);
+        let _number = host.execute(&now);
+        #[cfg(feature = "diagnostics")]
+        crate::wait_order::sent(this as usize, _number);
     }
     if cut < lists.len() {
         static SEEN: AtomicU64 = AtomicU64::new(0);
@@ -325,103 +334,7 @@ pub(crate) fn release_held(all: bool) {
             // this loop, would be read after it is freed.
             let held = unsafe { &(*(q as *const Queue)).held };
             let mut held = lock(held);
-            loop {
-                match held.first() {
-                    None => break,
-                    Some(&Held::Wait(fence, value))
-                        if !all && crate::fence::completed(fence as This) < value =>
-                    {
-                        break;
-                    }
-                    Some(Held::Value(wait)) if !all && !value_met(wait) => break,
-                    Some(_) => {}
-                }
-                match held.remove(0) {
-                    Held::Wait(..) => {}
-                    Held::Value(wait) => {
-                        // Passed at a present without being met: what the
-                        // queue stood at.
-                        if all && !value_met(&wait) {
-                            static SEEN: AtomicU64 = AtomicU64::new(0);
-                            if SEEN.fetch_add(1, Ordering::Relaxed) < 16 {
-                                tracing::warn!(
-                                    queue = format_args!("{q:#x}"),
-                                    ?wait,
-                                    "a wait for a memory value was not met at a present: the queue runs on"
-                                );
-                            }
-                        }
-                    }
-                    Held::Run(lists, order) => {
-                        #[cfg(feature = "diagnostics")]
-                        crate::capture::op(q, || {
-                            format!(
-                                "RUN held submission of {} lists (forced {all})",
-                                order.len()
-                            )
-                        });
-                        // Diagnostics: the part behind this one stands at
-                        // waits that are met already, so the two could have
-                        // been one host submission (one wait for the card,
-                        // each range shaders write compared once).
-                        #[cfg(feature = "diagnostics")]
-                        {
-                            let waits = held.iter().take_while(|h| matches!(h, Held::Value(_))).count();
-                            if waits > 0
-                                && matches!(held.get(waits), Some(Held::Run(..)))
-                                && held[..waits].iter().all(|h| matches!(h, Held::Value(w) if w.met()))
-                            {
-                                crate::copystat::add(crate::copystat::C::PartsTogether, 1);
-                            }
-                        }
-                        // What goes to the card from here is queue `q`'s
-                        // (card stamps, off unless asked for).
-                        // SAFETY: a live queue, as `held` above.
-                        let _stamps = crate::card_stamp::title_queue(unsafe { (*(q as *const Queue)).kind });
-                        if crate::host::late()
-                            && let Some(host) = crate::host::host()
-                        {
-                            // Not waited for: the host keeps the lists
-                            // until they are settled.
-                            host.execute_late(lists, order);
-                        } else {
-                            let ran = {
-                                let runs: Vec<&crate::host::HostList> =
-                                    order.iter().map(|&i| lists[i].host()).collect();
-                                match crate::host::host() {
-                                    Some(host) => {
-                                        host.execute(&runs);
-                                        true
-                                    }
-                                    None => false,
-                                }
-                            };
-                            // They have run: their host lists are used again.
-                            if ran {
-                                crate::list::recycle(lists, &order);
-                            }
-                        }
-                        if all {
-                            #[cfg(feature = "diagnostics")]
-                            crate::copystat::add(crate::copystat::C::Forced, 1);
-                            static ONCE: AtomicBool = AtomicBool::new(false);
-                            if !ONCE.swap(true, Ordering::Relaxed) {
-                                tracing::warn!(
-                                    "a queue still held a submission at a present: its fence was not reached"
-                                );
-                            }
-                        }
-                    }
-                    // Behind what was sent to the card and not waited
-                    // for, if anything was.
-                    Held::Signal(fence, value) => {
-                        if !crate::host::late_signal(fence, value) {
-                            crate::fence::set(fence as This, value);
-                        }
-                    }
-                }
-                moved = true;
-            }
+            moved |= release_line(q, &mut held, all, &mut HostSink);
             if held.is_empty() {
                 lock(&WAITING).retain(|&w| w != q);
             }
@@ -429,6 +342,208 @@ pub(crate) fn release_held(all: bool) {
         if !moved {
             break;
         }
+    }
+}
+
+/// Diagnostics (`crate::wait_order`): queue `this` passed `waits`, all met,
+/// without holding them (paths outside [`release_line`]).
+#[cfg(feature = "diagnostics")]
+fn passed_at_once<'a>(this: This, waits: impl Iterator<Item = &'a crate::list::ValueWait>) {
+    use crate::wait_order::{Pass, Waited, passed};
+    for w in waits {
+        passed(this as usize, Waited::Value(*w), w.blind().map_or(Pass::Landed, Pass::Blind));
+    }
+}
+
+/// What [`release_line`] asks of the rest of the layer and hands to it: the
+/// fences and memory values a queue's line stands at, and the host queue
+/// its submissions and signals go to. A trait so the order a line keeps can
+/// be tested without a device.
+trait Sink {
+    /// The value fence `fence` (its address) has reached.
+    fn reached(&mut self, fence: usize) -> u64;
+    /// Whether `wait` may be passed now, and why; `None`: not yet.
+    fn value(&mut self, wait: &crate::list::ValueWait) -> Option<crate::wait_order::Pass>;
+    /// Whether a signal of `fence` to `value` or more has been sent to the
+    /// host queue and not landed yet (diagnostics: only asked of a wait
+    /// passed at a present).
+    fn signal_ahead(&mut self, fence: usize, value: u64) -> bool;
+    /// Queue `queue` passed a wait for `what` (why: `pass`).
+    fn passed(&mut self, queue: usize, what: crate::wait_order::Waited, pass: crate::wait_order::Pass);
+    /// Sends a held submission of queue `queue` to the host queue (`forced`:
+    /// at a present, its waits not met); `rest` is what the queue holds
+    /// behind it.
+    fn run(&mut self, queue: usize, lists: Vec<crate::list::Detached>, order: Vec<usize>, forced: bool, rest: &[Held]);
+    /// Queue `queue`'s signal of `fence` to `value`, behind what it sent.
+    fn signal(&mut self, queue: usize, fence: usize, value: u64);
+}
+
+/// Runs queue `q`'s line `held` as far as its waits are met (`all`: all of
+/// it), in order: whether anything moved.
+fn release_line(q: usize, held: &mut Vec<Held>, all: bool, sink: &mut impl Sink) -> bool {
+    use crate::wait_order::{Pass, Waited};
+    let mut moved = false;
+    loop {
+        let pass = match held.first() {
+            None => break,
+            Some(&Held::Wait(fence, value)) => {
+                if sink.reached(fence) >= value {
+                    Some(Pass::Landed)
+                } else if !all {
+                    break;
+                } else if sink.signal_ahead(fence, value) {
+                    Some(Pass::Ahead)
+                } else {
+                    Some(Pass::Forced)
+                }
+            }
+            Some(Held::Value(wait)) => match sink.value(wait) {
+                Some(pass) => Some(pass),
+                None if !all => break,
+                None => Some(Pass::Forced),
+            },
+            Some(_) => None,
+        };
+        match held.remove(0) {
+            Held::Wait(fence, value) => {
+                if let Some(pass) = pass {
+                    sink.passed(q, Waited::Fence(fence, value), pass);
+                }
+            }
+            Held::Value(wait) => {
+                // Passed at a present without being met: what the queue
+                // stood at.
+                if pass == Some(Pass::Forced) {
+                    static SEEN: AtomicU64 = AtomicU64::new(0);
+                    if SEEN.fetch_add(1, Ordering::Relaxed) < 16 {
+                        tracing::warn!(
+                            queue = format_args!("{q:#x}"),
+                            ?wait,
+                            "a wait for a memory value was not met at a present: the queue runs on"
+                        );
+                    }
+                }
+                if let Some(pass) = pass {
+                    sink.passed(q, Waited::Value(wait), pass);
+                }
+            }
+            Held::Run(lists, order) => sink.run(q, lists, order, all, held),
+            Held::Signal(fence, value) => sink.signal(q, fence, value),
+        }
+        moved = true;
+    }
+    moved
+}
+
+/// The layer's [`Sink`]: title fences and memory, the host queue.
+struct HostSink;
+
+impl Sink for HostSink {
+    fn reached(&mut self, fence: usize) -> u64 {
+        crate::fence::completed(fence as This)
+    }
+
+    fn value(&mut self, wait: &crate::list::ValueWait) -> Option<crate::wait_order::Pass> {
+        use crate::wait_order::Pass;
+        // A queue may pass `wait` if memory holds the value or, with
+        // submissions sent to the card without a wait
+        // (`crate::host::late`), it will once those in the air have run.
+        if wait.met() {
+            #[cfg(feature = "diagnostics")]
+            if let Some(why) = wait.blind() {
+                return Some(Pass::Blind(why));
+            }
+            return Some(Pass::Landed);
+        }
+        (crate::host::late() && crate::host::late_met(wait)).then_some(Pass::Ahead)
+    }
+
+    fn signal_ahead(&mut self, fence: usize, value: u64) -> bool {
+        #[cfg(feature = "diagnostics")]
+        return crate::host::late_signal_ahead(fence, value);
+        #[cfg(not(feature = "diagnostics"))]
+        {
+            let _ = (fence, value);
+            false
+        }
+    }
+
+    fn passed(&mut self, queue: usize, what: crate::wait_order::Waited, pass: crate::wait_order::Pass) {
+        #[cfg(feature = "diagnostics")]
+        crate::wait_order::passed(queue, what, pass);
+        #[cfg(not(feature = "diagnostics"))]
+        let _ = (queue, what, pass);
+    }
+
+    fn run(&mut self, q: usize, lists: Vec<crate::list::Detached>, order: Vec<usize>, all: bool, held: &[Held]) {
+        #[cfg(feature = "diagnostics")]
+        crate::capture::op(q, || {
+            format!(
+                "RUN held submission of {} lists (forced {all})",
+                order.len()
+            )
+        });
+        // Diagnostics: the part behind this one stands at
+        // waits that are met already, so the two could have
+        // been one host submission (one wait for the card,
+        // each range shaders write compared once).
+        #[cfg(feature = "diagnostics")]
+        {
+            let waits = held.iter().take_while(|h| matches!(h, Held::Value(_))).count();
+            if waits > 0
+                && matches!(held.get(waits), Some(Held::Run(..)))
+                && held[..waits].iter().all(|h| matches!(h, Held::Value(w) if w.met()))
+            {
+                crate::copystat::add(crate::copystat::C::PartsTogether, 1);
+            }
+        }
+        #[cfg(not(feature = "diagnostics"))]
+        let _ = held;
+        // What goes to the card from here is queue `q`'s
+        // (card stamps, off unless asked for).
+        // SAFETY: a live queue ([`release_held`] holds its line).
+        let _stamps = crate::card_stamp::title_queue(unsafe { (*(q as *const Queue)).kind });
+        if crate::host::late()
+            && let Some(host) = crate::host::host()
+        {
+            // Not waited for: the host keeps the lists
+            // until they are settled.
+            let _number = host.execute_late(lists, order);
+            #[cfg(feature = "diagnostics")]
+            crate::wait_order::sent(q, _number);
+        } else {
+            let ran = {
+                let runs: Vec<&crate::host::HostList> =
+                    order.iter().map(|&i| lists[i].host()).collect();
+                crate::host::host().map(|host| host.execute(&runs))
+            };
+            // They have run: their host lists are used again.
+            if let Some(_number) = ran {
+                #[cfg(feature = "diagnostics")]
+                crate::wait_order::sent(q, _number);
+                crate::list::recycle(lists, &order);
+            }
+        }
+        if all {
+            #[cfg(feature = "diagnostics")]
+            crate::copystat::add(crate::copystat::C::Forced, 1);
+            static ONCE: AtomicBool = AtomicBool::new(false);
+            if !ONCE.swap(true, Ordering::Relaxed) {
+                tracing::warn!(
+                    "a queue still held a submission at a present: its fence was not reached"
+                );
+            }
+        }
+    }
+
+    // Behind what was sent to the card and not waited
+    // for, if anything was.
+    fn signal(&mut self, _queue: usize, fence: usize, value: u64) {
+        if !crate::host::late_signal(fence, value) {
+            crate::fence::set(fence as This, value);
+        }
+        #[cfg(feature = "diagnostics")]
+        crate::wait_order::signalled(fence, value);
     }
 }
 
@@ -463,13 +578,6 @@ pub(crate) fn holding() -> String {
         })
         .collect::<Vec<_>>()
         .join(", ")
-}
-
-/// Whether a queue may pass `wait`: memory holds the value, or, with
-/// submissions sent to the card without a wait (`crate::host::late`), it
-/// will once those in the air have run.
-fn value_met(wait: &crate::list::ValueWait) -> bool {
-    wait.met() || (crate::host::late() && crate::host::late_met(wait))
 }
 
 fn queue<'a>(this: This) -> &'a Queue {
@@ -848,6 +956,23 @@ pub(crate) extern "win64" fn execute(this: This, count: u32, lists: *const This)
             submit_split(this, lists);
             return;
         }
+        // Diagnostics: the lists' waits for memory values that are met, or,
+        // with `VICTORY_QUEUE_WAIT=0`, not held (`crate::wait_order`); one
+        // held below is counted when it is passed (`release_line`).
+        // shortcut: memory is looked at apart from the look below; a value
+        // that lands between the two is counted neither way.
+        #[cfg(feature = "diagnostics")]
+        if !this.is_null() {
+            let waits_now = crate::list::waits_of(lists);
+            let (met, not): (Vec<_>, Vec<_>) = waits_now.into_iter().partition(|w| w.looks_met());
+            passed_at_once(this, met.iter());
+            if !waits() {
+                use crate::wait_order::{Pass, Waited, passed};
+                for w in not {
+                    passed(this as usize, Waited::Value(w), Pass::NotHeld);
+                }
+            }
+        }
         // A list that waits for a memory value not there yet: the queue
         // holds the submission, as it does behind a fence.
         if waits() && !this.is_null() {
@@ -890,7 +1015,9 @@ pub(crate) extern "win64" fn execute(this: This, count: u32, lists: *const This)
             .iter()
             .filter_map(|&l| crate::list::host_list(l))
             .collect();
-        host.execute(&host_lists);
+        let _number = host.execute(&host_lists);
+        #[cfg(feature = "diagnostics")]
+        crate::wait_order::sent(this as usize, _number);
         crate::list::tables_done(lists);
         // What the lists wrote at the bottom of the pipe may be a fence
         // another queue waits for.
@@ -1130,6 +1257,10 @@ pub(crate) extern "win64" fn signal(this: This, fence: This, value: u64) -> HRES
     // Behind the submissions sent to the card and not waited for: the
     // fence is set when they are settled.
     if crate::host::late_signal(fence as usize, value) {
+        // Diagnostics: behind the host submissions sent so far (the fence's
+        // own signal below counts itself).
+        #[cfg(feature = "diagnostics")]
+        crate::wait_order::signalled(fence as usize, value);
         return S_OK;
     }
     let _ = this;
@@ -1176,6 +1307,13 @@ pub(crate) extern "win64" fn wait(this: This, fence: This, value: u64) -> HRESUL
                     "a queue waits for a fence not reached yet"
                 );
             }
+        }
+        // Diagnostics: a wait not held lets the queue's next submission go
+        // before what it waits for (`crate::wait_order`).
+        #[cfg(feature = "diagnostics")]
+        if !waits() && now < value {
+            use crate::wait_order::{Pass, Waited, passed};
+            passed(this as usize, Waited::Fence(fence as usize, value), Pass::NotHeld);
         }
         if behind && waits() {
             {
@@ -1261,6 +1399,12 @@ fn system_timestamp() -> u64 {
 /// Frames presented so far.
 static FRAMES: AtomicU64 = AtomicU64::new(0);
 
+/// Frames presented so far (`crate::wait_order`'s line).
+#[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
+pub(crate) fn frames() -> u64 {
+    FRAMES.load(Ordering::Relaxed)
+}
+
 /// Frames presented so far (scripted keys wait for them).
 #[cfg(feature = "diagnostics")]
 pub fn presented() -> u64 {
@@ -1344,6 +1488,7 @@ pub(crate) extern "win64" fn present(
             crate::capture::dump_targets(frame);
         }
         crate::capture::dump_after(frame);
+        crate::draw_probe::presented(frame);
         crate::draw::target_slots(frame);
     }
     let (all, refused) = if planes > 0 { plane_layers(planes, plane_parameters) } else { (Vec::new(), 0) };
@@ -1832,5 +1977,216 @@ mod tests {
         hold_on(&file, PauseSite::Submit, true, &stats, Outstanding::default);
         remover.join().unwrap();
         assert_eq!(stats.in_all.load(Ordering::Relaxed), 1);
+    }
+}
+
+/// The order a queue's line keeps ([`release_line`]), with fences, memory
+/// values and the host queue played by [`Fake`].
+#[cfg(test)]
+mod order_tests {
+    use super::*;
+    use crate::wait_order::{Order, Pass};
+    use std::collections::HashMap;
+
+    const F: usize = 0xf0;
+
+    /// Title fences and memory, and the one host queue.
+    #[derive(Default)]
+    struct Fake {
+        /// Fences and the values they have reached (landed).
+        fences: HashMap<usize, u64>,
+        /// Memory values by address: why a wait for it passes.
+        values: HashMap<usize, Pass>,
+        /// With submissions sent ahead: signals behind flights, set when
+        /// they land ([`Fake::land`]).
+        late: bool,
+        in_air: Vec<(usize, u64)>,
+        /// What reached the host queue, in order: the held submissions
+        /// (by the number each carries) and the signals.
+        sent: Vec<String>,
+        number: u64,
+        order: Order,
+    }
+
+    impl Fake {
+        fn land(&mut self) {
+            for (fence, value) in self.in_air.drain(..) {
+                self.fences.insert(fence, value);
+            }
+        }
+    }
+
+    impl Sink for Fake {
+        fn reached(&mut self, fence: usize) -> u64 {
+            self.fences.get(&fence).copied().unwrap_or(0)
+        }
+        fn value(&mut self, wait: &crate::list::ValueWait) -> Option<Pass> {
+            self.values.get(&wait.place().0).copied()
+        }
+        fn signal_ahead(&mut self, fence: usize, value: u64) -> bool {
+            self.in_air.iter().any(|&(f, v)| f == fence && v >= value)
+        }
+        fn passed(&mut self, queue: usize, what: crate::wait_order::Waited, pass: Pass) {
+            self.order.passed(queue, what, pass);
+        }
+        fn run(&mut self, queue: usize, _: Vec<crate::list::Detached>, order: Vec<usize>, _: bool, _: &[Held]) {
+            self.number += 1;
+            self.sent.extend(order.iter().map(|i| format!("run {i}")));
+            self.order.sent(queue, self.number);
+            self.order.checked(queue, self.number);
+        }
+        fn signal(&mut self, _: usize, fence: usize, value: u64) {
+            self.sent.push(format!("signal {value}"));
+            self.order.signalled(self.number, fence, value);
+            if self.late {
+                self.in_air.push((fence, value));
+            } else {
+                self.fences.insert(fence, value);
+            }
+        }
+    }
+
+    fn run(id: usize) -> Held {
+        Held::Run(Vec::new(), vec![id])
+    }
+
+    /// [`release_held`]'s rounds over the queues' lines, in their order.
+    fn release(lines: &mut [(usize, Vec<Held>)], all: bool, sink: &mut Fake) {
+        loop {
+            let mut moved = false;
+            for (q, held) in lines.iter_mut() {
+                moved |= release_line(*q, held, all, sink);
+            }
+            if !moved {
+                break;
+            }
+        }
+    }
+
+    /// Queue 1 waits for F to reach 1, which queue 2 signals behind its
+    /// submission 20: queue 1's submission 10 reaches the host queue after
+    /// it, whichever queue is looked at first, with signals set at once
+    /// or only when the flights land.
+    #[test]
+    fn a_submission_after_a_fence_wait_is_not_sent_before_the_signalling_submission() {
+        for late in [false, true] {
+            for waiter_first in [true, false] {
+                let waiter = (1, vec![Held::Wait(F, 1), run(10)]);
+                let signaller = (2, vec![run(20), Held::Signal(F, 1)]);
+                let mut lines = if waiter_first { vec![waiter, signaller] } else { vec![signaller, waiter] };
+                let mut fake = Fake { late, ..Fake::default() };
+                release(&mut lines, false, &mut fake);
+                if late {
+                    // The signal is in the air: the wait stands until it lands.
+                    assert_eq!(fake.sent, ["run 20", "signal 1"], "late {late} waiter first {waiter_first}");
+                    fake.land();
+                    release(&mut lines, false, &mut fake);
+                }
+                assert_eq!(fake.sent, ["run 20", "signal 1", "run 10"], "late {late} waiter first {waiter_first}");
+                assert_eq!((fake.order.early, fake.order.landed), (0, 1));
+                // The signal that met it went behind submission 1, before
+                // submission 2 carried the waiting work.
+                let o = &fake.order;
+                assert_eq!((o.before, o.unseen, o.not_before), (1, 0, 0), "late {late} waiter first {waiter_first}");
+                assert!(lines.iter().all(|(_, h)| h.is_empty()));
+            }
+        }
+    }
+
+    /// Without waits a line goes out exactly as it was given, queue by
+    /// queue in the order they are looked at, as before the counter.
+    #[test]
+    fn submissions_with_no_wait_keep_their_order() {
+        let mut lines = vec![
+            (1, vec![run(1), run(2), Held::Signal(F, 4), run(3)]),
+            (2, vec![run(4), run(5)]),
+        ];
+        let mut fake = Fake { late: true, ..Fake::default() };
+        release(&mut lines, false, &mut fake);
+        assert_eq!(fake.sent, ["run 1", "run 2", "signal 4", "run 3", "run 4", "run 5"]);
+        assert_eq!(fake.number, 5);
+        let o = &fake.order;
+        assert_eq!((o.early, o.landed, o.ahead, o.forced), (0, 0, 0, 0));
+    }
+
+    /// A wait for a fence the card has reached, or for a memory value that
+    /// is there, holds nothing back and counts as passed in order.
+    #[test]
+    fn a_wait_already_satisfied_changes_nothing() {
+        let wait = crate::list::ValueWait::for_test(0x40, 7, 1, false);
+        let given = |waits: bool| {
+            let mut line = Vec::new();
+            if waits {
+                line.push(Held::Wait(F, 3));
+            }
+            line.push(run(1));
+            if waits {
+                line.push(Held::Value(wait));
+            }
+            line.extend([run(2), Held::Signal(F, 6), run(3)]);
+            vec![(1, line)]
+        };
+        let mut sent = Vec::new();
+        for waits in [false, true] {
+            let mut lines = given(waits);
+            let mut fake = Fake::default();
+            fake.fences.insert(F, 5);
+            fake.values.insert(0x40, Pass::Landed);
+            release(&mut lines, false, &mut fake);
+            assert_eq!(fake.order.early, 0);
+            assert_eq!(fake.order.landed, if waits { 2 } else { 0 });
+            // Fence and memory were set here, by nothing the host queue was
+            // given: met by none kept.
+            assert_eq!(fake.order.unseen, if waits { 2 } else { 0 });
+            sent.push(fake.sent);
+        }
+        assert_eq!(sent[0], sent[1]);
+    }
+
+    /// A memory value a flight on the host queue writes passes the wait at
+    /// once (behind that flight); one nothing writes yet holds the line.
+    #[test]
+    fn value_waits_pass_behind_their_write_and_stand_without_it() {
+        let wait = crate::list::ValueWait::for_test(0x40, 7, 1, false);
+        let mut lines = vec![(1, vec![run(1), Held::Value(wait), run(2)])];
+        let mut fake = Fake::default();
+        release(&mut lines, false, &mut fake);
+        assert_eq!(fake.sent, ["run 1"]);
+        fake.values.insert(0x40, Pass::Ahead);
+        release(&mut lines, false, &mut fake);
+        assert_eq!(fake.sent, ["run 1", "run 2"]);
+        assert_eq!((fake.order.early, fake.order.ahead), (0, 1));
+    }
+
+    /// At a present a wait nothing has met is passed: queue 1's submission
+    /// goes before the one that signals what it waited for, and the counter
+    /// says so, with the gap.
+    #[test]
+    fn a_wait_forced_at_a_present_is_counted_with_its_gap() {
+        let mut lines = vec![
+            (1, vec![Held::Wait(F, 1), run(10)]),
+            (2, vec![Held::Wait(F + 8, 1), run(20), Held::Signal(F, 1)]),
+        ];
+        let mut fake = Fake::default();
+        release(&mut lines, false, &mut fake);
+        assert!(fake.sent.is_empty());
+        release(&mut lines, true, &mut fake);
+        assert_eq!(fake.sent, ["run 10", "run 20", "signal 1"]);
+        let o = &fake.order;
+        // Both submissions went before what they waited for; queue 1's wait
+        // was met one submission later, queue 2's never.
+        assert_eq!((o.early, o.forced, o.gap, o.open()), (2, 2, 1, 1));
+    }
+
+    /// A wait passed at a present whose signal is already on the host queue
+    /// is in order.
+    #[test]
+    fn a_forced_wait_whose_signal_is_in_the_air_is_in_order() {
+        let mut fake = Fake { late: true, ..Fake::default() };
+        let mut lines = vec![(2, vec![run(20), Held::Signal(F, 1)]), (1, vec![Held::Wait(F, 1), run(10)])];
+        release(&mut lines, true, &mut fake);
+        assert_eq!(fake.sent, ["run 20", "signal 1", "run 10"]);
+        assert_eq!((fake.order.early, fake.order.ahead), (0, 1));
+        assert_eq!((fake.order.before, fake.order.unseen), (1, 0));
     }
 }

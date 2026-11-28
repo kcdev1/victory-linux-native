@@ -50,6 +50,11 @@ pub(crate) struct Staging {
     /// The staging buffer's bytes (counted in `STAGED` while it lives).
     bytes: u64,
     memory: *const u8,
+    /// The bytes of title memory read from `memory`: the layout's size, or
+    /// with `VICTORY_TEXTURE_LEVELS` (`crate::levels`) and top mips
+    /// dropped only what the mips the copy has take
+    /// (`Layout::held_bytes`): what lies past them is other textures'.
+    read: usize,
     last: Mutex<Last>,
     /// Whether the staging buffer was detiled since a submitted list last
     /// uploaded it, and whether one has uploaded it at all: a list records
@@ -1467,7 +1472,7 @@ impl Staging {
 
     /// The title memory the texture is read from: address and bytes.
     pub(crate) fn memory(&self) -> (usize, usize) {
-        (self.memory as usize, self.layout.size as usize)
+        (self.memory as usize, self.read)
     }
 
     /// Detiles the texture memory into the staging buffer if it changed
@@ -1479,6 +1484,10 @@ impl Staging {
         let preparing = &crate::host::PREPARING;
         preparing[2].fetch_add(started.elapsed().as_micros() as u64, Relaxed);
         preparing[3].fetch_add(read as u64, Relaxed);
+        if read > 0 && self.read < self.layout.size as usize {
+            crate::levels::HELD_READS[0].fetch_add(1, Relaxed);
+            crate::levels::HELD_READS[1].fetch_add(self.layout.size - self.read as u64, Relaxed);
+        }
         #[cfg(feature = "diagnostics")]
         if crate::stale_probe::textures_active() && crate::stale_probe::texture_first(self as *const Staging as usize) {
             self.stale_probe();
@@ -1536,7 +1545,7 @@ impl Staging {
     }
 
     fn refresh_timed(&self) -> usize {
-        let size = self.layout.size as usize;
+        let size = self.read;
         let start = self.memory as usize;
         let mut last = waited(0, || self.last.lock().unwrap_or_else(|e| e.into_inner()));
         let last = &mut *last;
@@ -1886,7 +1895,7 @@ pub(crate) fn staged(resource: This) -> Option<(u64, bool)> {
         let map = STAGING.lock().unwrap_or_else(|e| e.into_inner());
         map.as_ref()?.get(&(resource as usize))?.clone()
     };
-    let size = s.layout.size as usize;
+    let size = s.read;
     Some((size as u64, committed(s.memory, size)))
 }
 
@@ -2152,6 +2161,9 @@ fn new_staging(resource: This, texture: &ID3D12Resource) -> Option<Arc<Staging>>
         )
     });
     tracing::debug!(?desc, total, "texture contents uploaded from title memory");
+    let dropped = crate::resource::dropped_mips(&desc, d.Width);
+    // Only the mips the copy has (`VICTORY_TEXTURE_LEVELS`).
+    let read = if crate::levels::on() && dropped > 0 { layout.held_bytes(dropped) } else { layout.size } as usize;
     STAGED[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     STAGED[1].fetch_add(total, std::sync::atomic::Ordering::Relaxed);
     let s = Arc::new(Staging {
@@ -2163,9 +2175,10 @@ fn new_staging(resource: This, texture: &ID3D12Resource) -> Option<Arc<Staging>>
         rows,
         layout,
         mips: u32::from(d.MipLevels),
-        dropped: crate::resource::dropped_mips(&desc, d.Width),
+        dropped,
         bytes: total,
         memory,
+        read,
         last: Mutex::default(),
         dirty: std::sync::atomic::AtomicBool::new(true),
         uploaded: std::sync::atomic::AtomicBool::new(false),

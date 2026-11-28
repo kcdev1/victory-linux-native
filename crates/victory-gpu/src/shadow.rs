@@ -1806,6 +1806,27 @@ pub(crate) fn existing(address: u64, len: u64) -> Option<Arc<Shadow>> {
     entry.shadow.clone()
 }
 
+/// As [`find`] looks, but it makes nothing: the copy of the innermost
+/// title buffer holding `[address, address + len)` if that copy is made
+/// ([`existing`]), else, outside buffer objects, a window of memory that
+/// is there already and holds the range whole. For a diagnostic that
+/// must not change what the run holds on the card
+/// (`VICTORY_DUMP_AFTER_BUFFERS`' views picked from the heap).
+#[cfg(feature = "diagnostics")]
+pub(crate) fn made(address: u64, len: u64) -> Option<Arc<Shadow>> {
+    let end = address.checked_add(len.max(1))?;
+    {
+        let map = buffers();
+        if let Some((_, entry)) = map.range(..=(address, usize::MAX)).rev().take(64).find(|(_, e)| e.end >= end) {
+            return entry.shadow.clone();
+        }
+    }
+    let loose = LOOSE.lock().unwrap_or_else(|e| e.into_inner());
+    let there = loose.range(..=(address, u64::MAX)).rev().take(64).map(|(key, _)| *key);
+    let key = holder(there, address, end)?;
+    loose.get(&key).cloned()
+}
+
 /// As [`existing`], only a copy in the card's memory (not a window of
 /// memory in place) that holds `[address, address + len)` whole: where a
 /// title buffer copy into those bytes may be put in order with that
@@ -2858,6 +2879,39 @@ impl Held {
     }
 }
 
+/// What pages of a copy hold ([`Shadow::state_text`]): how many, the
+/// lowest and highest write-watch asking a page was last taken at (whole
+/// or in part), how many only in part, and how many never.
+#[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
+fn held_text(pages: &[Held]) -> String {
+    let taken: Vec<u64> = pages.iter().map(|h| h.whole.max(h.part)).filter(|&t| t != 0).collect();
+    let parts = pages.iter().filter(|h| h.whole == 0 && h.part != 0).count();
+    let never = pages.len() - taken.len();
+    match (taken.iter().min(), taken.iter().max()) {
+        (Some(lo), Some(hi)) => {
+            format!("{} pages taken at askings {lo}..{hi}, {parts} in part, {never} never", pages.len())
+        }
+        _ => format!("{} pages never taken", pages.len()),
+    }
+}
+
+/// The bytes of `[a, b)` that `ranges` cover (ranges may overlap each
+/// other: each byte once).
+#[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
+fn overlap_bytes(ranges: impl Iterator<Item = (usize, usize)>, (a, b): (usize, usize)) -> usize {
+    let mut cut: Vec<(usize, usize)> = ranges.map(|(x, y)| (x.max(a), y.min(b))).filter(|(x, y)| x < y).collect();
+    cut.sort_unstable();
+    let (mut total, mut end) = (0, a);
+    for (x, y) in cut {
+        let x = x.max(end);
+        if y > x {
+            total += y - x;
+            end = y;
+        }
+    }
+    total
+}
+
 /// The runs of `[from, to)` (title addresses) to copy at asking `now`, given
 /// the pages' last writes (`written`, in page order) and what the copy holds
 /// (`held`, from page `base` on), which is marked as taken; `[lo, hi)` is
@@ -2901,7 +2955,28 @@ fn stale_runs(
 
 #[cfg(test)]
 mod held_tests {
-    use super::{Held, PAGE, stale_runs};
+    use super::{Held, PAGE, held_text, overlap_bytes, stale_runs};
+
+    /// `VICTORY_DUMP_AFTER_BUFFERS_TITLE`'s state line: the askings pages
+    /// were taken at (whole or in part), the pages held only in part and
+    /// those never taken.
+    #[test]
+    fn state_lines_name_the_askings_pages_were_taken_at() {
+        let whole = |n| Held { whole: n, ..Held::default() };
+        let part = Held { part: 7, lo: 0, hi: 64, ..Held::default() };
+        assert_eq!(held_text(&[whole(5), part, Held::default(), whole(9)]), "4 pages taken at askings 5..9, 1 in part, 1 never");
+        assert_eq!(held_text(&[Held::default(); 2]), "2 pages never taken");
+        assert_eq!(held_text(&[]), "0 pages never taken");
+    }
+
+    /// Bytes covered by in-flight ranges, each byte once.
+    #[test]
+    fn overlaps_count_each_byte_once() {
+        assert_eq!(overlap_bytes([(0, 100), (50, 150), (200, 300)].into_iter(), (40, 250)), 110 + 50);
+        assert_eq!(overlap_bytes([(10, 20), (12, 15)].into_iter(), (0, 100)), 10);
+        assert_eq!(overlap_bytes([(300, 400)].into_iter(), (0, 100)), 0);
+        assert_eq!(overlap_bytes(std::iter::empty(), (0, 100)), 0);
+    }
 
     #[test]
     fn pages_partly_asked_are_not_copied_again() {
@@ -3323,6 +3398,41 @@ impl Shadow {
         (self.start + self.len).saturating_sub(address)
     }
 
+    /// `VICTORY_DUMP_AFTER_BUFFERS_TITLE` (`crate::capture::after_title`):
+    /// what the copy holds of `[address, address + len)` now (an op that
+    /// reads it being recorded; its refresh runs at the submission): the
+    /// write-watch askings its pages were last taken at ([`held_text`]),
+    /// the bytes of it that shaders of submissions not yet copied back may
+    /// be writing (no refresh copies title memory over them, and title
+    /// memory there is older than the copy), and for a copy in the card's
+    /// memory the bytes changed on the CPU's side not yet sent to the
+    /// card's. Pages taken at different askings hold title bytes of
+    /// different moments: whether that mixes two generations of one
+    /// buffer depends on what the title wrote between.
+    #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
+    pub(crate) fn state_text(&self, address: u64, len: u64) -> String {
+        let (a, b) = self.inside(address as usize, len as usize);
+        if a >= b {
+            return "no bytes in the copy".into();
+        }
+        let start = self.start as usize;
+        let (first, last) = ((start + a) / PAGE - start / PAGE, (start + b - 1) / PAGE - start / PAGE);
+        let held = {
+            let copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
+            held_text(copied.get(first..=last).unwrap_or(&[]))
+        };
+        let in_flight = {
+            let pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+            overlap_bytes(pending.iter().copied(), (start + a, start + b))
+        };
+        let behind = self.card.as_ref().map(|card| {
+            let dirty = card.dirty.lock().unwrap_or_else(|e| e.into_inner());
+            overlap_bytes(dirty.iter().copied(), (a, b))
+        });
+        let behind = behind.map_or_else(String::new, |n| format!(", card side behind {n} bytes"));
+        format!("{held}; shader writes not copied back over {in_flight} bytes{behind}")
+    }
+
     /// Whether the memory behind the copy turned out not to be write-watched:
     /// every refresh then copies its whole range.
     pub(crate) fn unwatched(&self) -> bool {
@@ -3332,6 +3442,27 @@ impl Shadow {
     /// The copy's own number (see the field).
     pub(crate) fn id(&self) -> u64 {
         self.id
+    }
+
+    /// The title buffer's start and bytes (`crate::title_race`'s lines).
+    #[cfg(feature = "diagnostics")]
+    pub(crate) fn title_span(&self) -> (u64, u64) {
+        (self.start, self.len)
+    }
+
+    /// The copy's bytes at offset `at` on (the CPU side's, for a copy in the
+    /// card's memory), as many as `out` holds and the copy has; the rest of
+    /// `out` is left. For the race check (`crate::title_race`), on the
+    /// submitting thread.
+    #[cfg(feature = "diagnostics")]
+    pub(crate) fn cpu_bytes(&self, at: usize, out: &mut [u8]) {
+        if self.place.is_some() || at >= self.len as usize {
+            return;
+        }
+        let n = out.len().min(self.len as usize - at);
+        // SAFETY: inside the copy's mapping (checked above). Another thread
+        // may be writing other bytes of it; each byte read is one it held.
+        unsafe { std::ptr::copy_nonoverlapping(self.data.add(at), out.as_mut_ptr(), n) };
     }
 
     /// Offset of a title address from the buffer's start.
@@ -3610,12 +3741,16 @@ impl Shadow {
                 let (at, n) = (at + first, last + 1 - first);
                 let (host, old) = (&mut host[first..=last], &old[first..=last]);
                 let title = &mut title[..n];
+                #[cfg(feature = "diagnostics")]
+                let mut race = crate::title_race::back_begin(start + at, n);
                 if !crate::host::read_into((start + at) as *const u8, title) {
                     // The copy keeps what shaders wrote; the next refresh
                     // puts title memory's zeros back.
                     crate::watch::unreadable(start + at, n);
                     continue;
                 }
+                #[cfg(feature = "diagnostics")]
+                crate::title_race::back_keep(&mut race, title);
                 // Title memory with the GPU's bytes put in; the copy takes
                 // the title's bytes in turn.
                 // Without a branch, so the loop runs many bytes at a time:
@@ -3631,7 +3766,16 @@ impl Shadow {
                     *h = merged;
                 }
                 if differs != 0 {
+                    #[cfg(feature = "diagnostics")]
+                    let _ours = {
+                        let path = crate::title_race::BackPath::PcSettled;
+                        crate::title_race::back_check(race, title, path, (self.id, self.start, self.len));
+                        crate::title_race::ours()
+                    };
                     crate::host::shaders_wrote(start + at, &title[..n.min(title.len())]);
+                    crate::pick_fresh::back_write(self.id, start + at, n);
+                    #[cfg(feature = "diagnostics")]
+                    crate::geo_lag::back_write(self.id, start + at, n);
                     crate::watch::writing(start + at, n);
                     crate::host::write_mapped((start + at) as *mut u8, title.as_ptr(), n);
                     written += n;
@@ -3713,16 +3857,29 @@ impl Shadow {
         let (now, held) = (&now[first..=last], &mut held[first..=last]);
         title.clear();
         title.resize(n, 0);
+        #[cfg(feature = "diagnostics")]
+        let mut race = crate::title_race::back_begin(start + at, n);
         // Title memory not there: looked at again when the next flight
         // that declared the range lands (the snapshot stays as it is).
         if !crate::host::read_into((start + at) as *const u8, title) {
             crate::watch::unreadable(start + at, n);
             return 0;
         }
+        #[cfg(feature = "diagnostics")]
+        crate::title_race::back_keep(&mut race, title);
         if !merge_piece(now, held, title) {
             return 0;
         }
+        #[cfg(feature = "diagnostics")]
+        let _ours = {
+            let path = crate::title_race::BackPath::PcRelay;
+            crate::title_race::back_check(race, title, path, (self.id, self.start, self.len));
+            crate::title_race::ours()
+        };
         crate::host::shaders_wrote(start + at, &title[..n.min(title.len())]);
+        crate::pick_fresh::back_write(self.id, start + at, n);
+        #[cfg(feature = "diagnostics")]
+        crate::geo_lag::back_write(self.id, start + at, n);
         crate::watch::writing(start + at, n);
         crate::host::write_mapped((start + at) as *mut u8, title.as_ptr(), n);
         n
@@ -4009,11 +4166,21 @@ impl Shadow {
                 // such a merge and compared after it would take the card's
                 // bytes for the title's.
                 let mut before = self.before.lock().unwrap_or_else(|e| e.into_inner());
+                #[cfg(feature = "diagnostics")]
+                let race = crate::title_race::refresh_begin(lo, hi);
                 // A page that is not there is left as it is, and looked at
                 // again next time.
                 if !crate::host::read_into(lo as *const u8, title) {
                     continue;
                 }
+                #[cfg(feature = "diagnostics")]
+                if let Some(race) = race {
+                    let reader = crate::title_race::Reader::Copy(self.id, self.start, self.len);
+                    crate::title_race::refresh_end(race, reader, lo, hi);
+                }
+                crate::pick_fresh::copied(self.id, lo, hi);
+                #[cfg(feature = "diagnostics")]
+                crate::geo_lag::copied(self.id, lo, hi);
                 MERGED[0].fetch_add(1, Ordering::Relaxed);
                 let at = lo - start;
                 if self.card.is_some() {
@@ -4165,9 +4332,19 @@ impl Shadow {
                 // lock while it puts what the card wrote into title memory
                 // and into the CPU side.
                 let side = self.before.lock().unwrap_or_else(|e| e.into_inner());
+                #[cfg(feature = "diagnostics")]
+                let race = crate::title_race::refresh_begin(lo, hi);
                 if !crate::host::read_into(lo as *const u8, title) {
                     return Piece::Unreadable;
                 }
+                #[cfg(feature = "diagnostics")]
+                if let Some(race) = race {
+                    let reader = crate::title_race::Reader::Copy(self.id, self.start, self.len);
+                    crate::title_race::refresh_end(race, reader, lo, hi);
+                }
+                crate::pick_fresh::copied(self.id, lo, hi);
+                #[cfg(feature = "diagnostics")]
+                crate::geo_lag::copied(self.id, lo, hi);
                 let at = lo - start;
                 // SAFETY: inside the mapping of the copy's CPU side, which
                 // only the submitting thread writes, and the relay under
@@ -4465,7 +4642,19 @@ impl Shadow {
         let (from, to) = (from.max(start), to.min(end));
         // SAFETY: inside the mapping (`from` and `to` are within the buffer).
         let at = unsafe { self.data.add(from - start) };
+        // Diagnostics: a guarded block written while it is read here is
+        // torn in the copy (`crate::title_race`).
+        #[cfg(feature = "diagnostics")]
+        let race = crate::title_race::refresh_begin(from, to);
         crate::host::copy_mapped(at, from as *const u8, to - from, false);
+        #[cfg(feature = "diagnostics")]
+        if let Some(race) = race {
+            let reader = crate::title_race::Reader::Copy(self.id, self.start, self.len);
+            crate::title_race::refresh_end(race, reader, from, to);
+        }
+        crate::pick_fresh::copied(self.id, from, to);
+        #[cfg(feature = "diagnostics")]
+        crate::geo_lag::copied(self.id, from, to);
         // After the bytes are in: a snapshot taken meanwhile is not current.
         self.changed(from - start, to - start);
         self.card_changed(from - start, to - start);
@@ -4492,6 +4681,10 @@ impl Shadow {
         if from >= to {
             return;
         }
+        // Diagnostics: the race check's fence reading before the rewrites
+        // of the next send (`crate::title_race::taking`).
+        #[cfg(feature = "diagnostics")]
+        crate::title_race::card_side_changed();
         let mut dirty = card.dirty.lock().unwrap_or_else(|e| e.into_inner());
         match dirty.last_mut() {
             Some(last) if from <= last.1 && to >= last.0 => *last = (last.0.min(from), last.1.max(to)),
@@ -4505,6 +4698,8 @@ impl Shadow {
         let Some(card) = &self.card else {
             return;
         };
+        #[cfg(feature = "diagnostics")]
+        crate::title_race::card_side_changed();
         let mut dirty = card.dirty.lock().unwrap_or_else(|e| e.into_inner());
         for &(r, m) in runs.iter().filter(|r| r.1 > 0) {
             let (from, to) = (at + r, at + r + m);
@@ -4623,7 +4818,11 @@ impl Shadow {
         title.clear();
         title.resize(n, 0);
         let mut written = 0;
+        #[cfg(feature = "diagnostics")]
+        let mut race = crate::title_race::back_begin(start + at, n);
         if crate::host::read_into((start + at) as *const u8, title) {
+            #[cfg(feature = "diagnostics")]
+            crate::title_race::back_keep(&mut race, title);
             // As in `copy_back`: the card's byte where it is not what it
             // was before the submission, else the title's.
             let mut differs = 0u8;
@@ -4635,7 +4834,16 @@ impl Shadow {
                 *o = merged;
             }
             if differs != 0 {
+                #[cfg(feature = "diagnostics")]
+                let _ours = {
+                    let path = crate::title_race::BackPath::CardSettled;
+                    crate::title_race::back_check(race, title, path, (self.id, self.start, self.len));
+                    crate::title_race::ours()
+                };
                 crate::host::shaders_wrote(start + at, &title[..n.min(title.len())]);
+                crate::pick_fresh::back_write(self.id, start + at, n);
+                #[cfg(feature = "diagnostics")]
+                crate::geo_lag::back_write(self.id, start + at, n);
                 crate::watch::writing(start + at, n);
                 crate::host::write_mapped((start + at) as *mut u8, title.as_ptr(), n);
                 written = n;
@@ -4701,7 +4909,13 @@ impl Shadow {
         };
         title.clear();
         title.resize(n, 0);
+        #[cfg(feature = "diagnostics")]
+        let mut race = crate::title_race::back_begin(start + at, n);
         let mapped = crate::host::read_into((start + at) as *const u8, title);
+        #[cfg(feature = "diagnostics")]
+        if mapped {
+            crate::title_race::back_keep(&mut race, title);
+        }
         let mut changed = false;
         for (a, b) in outside(at, at + n, skip) {
             let (a, b) = (a - at, b - at);
@@ -4715,7 +4929,16 @@ impl Shadow {
         if !mapped || !changed {
             return 0;
         }
+        #[cfg(feature = "diagnostics")]
+        let _ours = {
+            let path = crate::title_race::BackPath::CardRelay;
+            crate::title_race::back_check(race, title, path, (self.id, self.start, self.len));
+            crate::title_race::ours()
+        };
         crate::host::shaders_wrote(start + at, &title[..n.min(title.len())]);
+        crate::pick_fresh::back_write(self.id, start + at, n);
+        #[cfg(feature = "diagnostics")]
+        crate::geo_lag::back_write(self.id, start + at, n);
         crate::watch::writing(start + at, n);
         crate::host::write_mapped((start + at) as *mut u8, title.as_ptr(), n);
         #[cfg(feature = "diagnostics")]
@@ -5195,12 +5418,29 @@ static LOOSE: Mutex<BTreeMap<(u64, u64), Arc<Shadow>>> = Mutex::new(BTreeMap::ne
 
 fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Shadow>> {
     let mut map = LOOSE.lock().unwrap_or_else(|e| e.into_inner());
+    let (start, len) = loose_key(&map, address, end, unsized_ask, any, window(), tails());
+    window_in(&mut map, start, len, loose_note(address, end, unsized_ask))
+}
+
+/// The window (start, bytes) [`loose`] names for an ask of `[address,
+/// end)` among the windows `map` holds, on a grid of `grid` bytes, with
+/// tails or not ([`tails`]). Pure over the map's keys, for testing.
+fn loose_key<T>(
+    map: &BTreeMap<(u64, u64), T>,
+    address: u64,
+    end: u64,
+    unsized_ask: bool,
+    any: bool,
+    grid: u64,
+    tails: bool,
+) -> (u64, u64) {
     let (cell, _) = window_of(address, end, WINDOW);
-    let named = window_of(address, end, if unsized_ask { WINDOW } else { window() });
-    let (start, len) = if unsized_ask && tails() {
+    let named = window_of(address, end, if unsized_ask { WINDOW } else { grid });
+    let fine = tails || grid < WINDOW;
+    if unsized_ask && tails {
         let there = map.range((cell, 0)..=(address, u64::MAX)).map(|(key, _)| *key);
         longest_tail(there, address, end).unwrap_or_else(|| tail_of(address, end))
-    } else if any && fine() && !unsized_ask {
+    } else if any && fine && !unsized_ask {
         // The windows that begin in the ask's cell at or below the ask (one
         // that begins in a cell below and reaches this far is passed over:
         // the ask then makes its own).
@@ -5208,17 +5448,58 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
         holder(there, address, end).unwrap_or(named)
     } else {
         named
-    };
-    // Under the lock, with the handing out: see `let_go_idle`.
-    let note = |shadow: &Shadow| {
+    }
+}
+
+/// What a window handed out for an ask of `[address, end)` is marked with,
+/// under [`LOOSE`]'s lock (see `let_go_idle`).
+fn loose_note(address: u64, end: u64, unsized_ask: bool) -> impl Fn(&Shadow) {
+    move |shadow: &Shadow| {
         shadow.used.store(crate::host::moment(), Ordering::Relaxed);
         shadow.asked[0].fetch_min(address, Ordering::Relaxed);
         shadow.asked[1].fetch_max(end, Ordering::Relaxed);
         if unsized_ask {
             shadow.unsized_asks.fetch_add(1, Ordering::Relaxed);
         }
-    };
-    window_in(&mut map, start, len, note)
+    }
+}
+
+/// As [`find`], making nothing (`VICTORY_SLOT_NOW`, `crate::slot_now`): the
+/// copy `find` would give for `[address, address + len)` if it holds a host
+/// buffer already, else `None`. The same copy, not just one that holds the
+/// range ([`made`] takes the longest window, which can be another): a slot
+/// made on it is the one the heap pass brings up to date. A window handed
+/// out is marked asked for as [`loose`] marks it.
+pub(crate) fn find_made(address: u64, len: u64) -> Option<Arc<Shadow>> {
+    let end = address.checked_add(len.max(1))?;
+    {
+        let map = buffers();
+        if let Some((_, entry)) = map.range(..=(address, usize::MAX)).rev().take(64).find(|(_, e)| e.end >= end) {
+            return entry.shadow.clone();
+        }
+    }
+    let unsized_ask = len <= 1;
+    let map = LOOSE.lock().unwrap_or_else(|e| e.into_inner());
+    let key = loose_key(&map, address, end, unsized_ask, false, window(), tails());
+    let shadow = map.get(&key)?;
+    loose_note(address, end, unsized_ask)(shadow);
+    Some(shadow.clone())
+}
+
+/// As [`find_for_view`], making nothing ([`find_made`]).
+pub(crate) fn find_for_view_made(address: u64, len: u64, grain: u64) -> Option<Arc<Shadow>> {
+    let base = find_made(address, len)?;
+    if grain <= 1 || base.offset(address).is_multiple_of(grain) || !element_windows() {
+        return Some(base);
+    }
+    let end = address.checked_add(len.max(1))?;
+    let key = element_window(address, end, grain, window());
+    let map = LOOSE.lock().unwrap_or_else(|e| e.into_inner());
+    let shadow = map.get(&key)?;
+    shadow.used.store(crate::host::moment(), Ordering::Relaxed);
+    shadow.asked[0].fetch_min(address, Ordering::Relaxed);
+    shadow.asked[1].fetch_max(end, Ordering::Relaxed);
+    Some(shadow.clone())
 }
 
 /// The window `[start, start + len)` of [`LOOSE`], made if it is not
@@ -5281,7 +5562,59 @@ fn window_in(
 
 #[cfg(test)]
 mod window_tests {
-    use super::{WINDOW, cover, element_window, grid, holder, longest_tail, tail_of, window_of};
+    use super::{WINDOW, cover, element_window, grid, holder, longest_tail, loose_key, tail_of, window_of};
+
+    /// `VICTORY_SLOT_NOW`: a lookup of memory that has no host copy gives
+    /// none and makes none (no buffer entry, no window put in the map), for
+    /// a whole-buffer ask, an unsized one and an element window's.
+    #[test]
+    fn a_lookup_that_makes_nothing_makes_no_copy() {
+        let at = 0x7e5a_0013_f000u64;
+        let over = |map: &std::collections::BTreeMap<(u64, u64), std::sync::Arc<super::Shadow>>| {
+            map.keys().any(|&(start, len)| start <= at && at < start + len)
+        };
+        assert!(!over(&super::LOOSE.lock().unwrap_or_else(|e| e.into_inner())));
+        assert!(super::find_made(at, 0x2_0000).is_none());
+        assert!(super::find_made(at, 1).is_none());
+        assert!(super::find_for_view_made(at + 8, 0x1000, 48).is_none());
+        assert!(!over(&super::LOOSE.lock().unwrap_or_else(|e| e.into_inner())));
+        assert!(!super::buffers().keys().any(|&(start, _)| start <= at && at < start + 0x2_0000));
+    }
+
+    /// `VICTORY_SLOT_NOW`: the lookup that makes nothing names the window
+    /// `find` names (an ask with a length, `any` false), whatever windows
+    /// are there; the longest window holding the ask (`holder`, what
+    /// `made` takes) is another one where the windows are cut finer, so a
+    /// slot made on it would show a copy the heap pass never refreshes.
+    /// The key is only looked up: the map is not changed.
+    #[test]
+    fn a_lookup_that_makes_nothing_names_the_window_find_would_make() {
+        let cell = 0xd_1200_0000u64;
+        let fine = 256u64 << 10;
+        let mut map: std::collections::BTreeMap<(u64, u64), ()> = std::collections::BTreeMap::new();
+        // An ask across a fine grid line, and a longer window holding it.
+        let (ask, end) = (cell + 0x13_f000, cell + 0x14_1000);
+        map.insert((cell + 0x10_0000, 0x10_0000), ());
+        let named = loose_key(&map, ask, end, false, false, fine, false);
+        assert_eq!(named, window_of(ask, end, fine));
+        assert_eq!(named, (cell + 0x10_0000, 0x8_0000));
+        let longest = holder(map.keys().copied(), ask, end);
+        assert_eq!(longest, Some((cell + 0x10_0000, 0x10_0000)));
+        assert_ne!(Some(named), longest);
+        // On the default grid both are the cell's window.
+        assert_eq!(loose_key(&map, ask, end, false, false, WINDOW, false), (cell, WINDOW));
+        // An unsized ask keeps the 4 MiB grid; with tails, the longest tail
+        // there or its own.
+        assert_eq!(loose_key(&map, ask, ask + 1, true, false, fine, false), (cell, WINDOW));
+        assert_eq!(loose_key(&map, ask, ask + 1, true, false, fine, true), tail_of(ask, ask + 1));
+        assert_eq!(tail_of(ask, ask + 1), (cell + 0x10_0000, WINDOW - 0x10_0000));
+        map.insert((cell, WINDOW), ());
+        assert_eq!(loose_key(&map, ask, ask + 1, true, false, fine, true), (cell, WINDOW));
+        // `any` (draws, `find_any`) takes the longest holder on a fine grid;
+        // the slot's lookup never asks with it.
+        assert_eq!(loose_key(&map, ask, end, false, true, fine, false), (cell, WINDOW));
+        assert_eq!(map.len(), 2);
+    }
 
     /// A view's element window starts a whole number of elements below the
     /// view, in the view's cell, and ends where the cell ends.

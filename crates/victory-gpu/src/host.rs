@@ -303,6 +303,8 @@ fn sweep() {
     crate::shadow::let_go_idle();
     crate::texture::let_go_idle();
     crate::resource::let_go_idle();
+    // Every 5 s: copies let go and made again, and blind changes.
+    crate::keep::tick();
 }
 
 /// Whether a submission of no host lists is skipped: it settles the flights
@@ -319,6 +321,12 @@ fn skip_empty() -> bool {
 /// `Host::execute_own` gives it) is at most this has run.
 pub(crate) fn finished() -> u64 {
     FINISHED.load(Ordering::Acquire)
+}
+
+thread_local! {
+    /// The number of the last host submission this thread started
+    /// ([`Host::execute`]'s; [`started`] may be another thread's).
+    static SUBMITTED_HERE: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
 /// The submissions started so far: inside a list's submission-time steps
@@ -7878,6 +7886,16 @@ pub(crate) fn late_signal(fence: usize, value: u64) -> bool {
     true
 }
 
+/// Diagnostics (`crate::wait_order`): whether a signal of `fence` to
+/// `value` or more is in the line of flights (sent to the host queue,
+/// not set yet).
+/// shortcut: one a landing has taken out of the line and not set yet is
+/// not seen (the wait then counts as passed early).
+#[cfg(feature = "diagnostics")]
+pub(crate) fn late_signal_ahead(fence: usize, value: u64) -> bool {
+    late() && line().line.iter().any(|item| matches!(item, Late::Signal(f, v) if *f == fence && *v >= value))
+}
+
 /// A queue stands at `wait`, which memory does not meet now ([`late`]):
 /// whether it is met once the flights in the air have run. A flight's
 /// bottom-of-pipe write of a value that meets it says yes without a wait
@@ -9706,7 +9724,34 @@ impl Host {
             }
             None => 0,
         };
+        // Diagnostics: the race check's fence reading from before any of
+        // the changes taken now was made (`crate::title_race::taking`).
+        #[cfg(feature = "diagnostics")]
+        // SAFETY: a plain query.
+        let race_early = crate::title_race::sends_on()
+            .then(|| crate::title_race::taking(unsafe { self.fence.GetCompletedValue() }));
         let mut dirty = crate::shadow::card_dirty(sent_as);
+        // Diagnostics: ranges of earlier sends the card may not have run
+        // when the CPU side took new bytes for them since
+        // (`crate::title_race`): run before `early`, not begun at `late`.
+        // The send below goes after the last signal so far.
+        #[cfg(feature = "diagnostics")]
+        if let Some(early) = race_early
+            && !dirty.is_empty()
+        {
+            // SAFETY: a plain query.
+            let late = unsafe { self.fence.GetCompletedValue() };
+            crate::title_race::sent(
+                dirty.iter().filter(|(_, r)| !r.is_empty()).map(|(shadow, ranges)| {
+                    let (start, len) = shadow.title_span();
+                    let reader: Box<dyn Fn(usize, &mut [u8]) + '_> = Box::new(move |at, out| shadow.cpu_bytes(at, out));
+                    (shadow.id(), start, len, ranges.as_slice(), reader)
+                }),
+                SIGNALLED.load(Ordering::Relaxed),
+                early,
+                late,
+            );
+        }
         if declared.is_empty() && dirty.is_empty() && fills.is_empty() && copies.is_empty() {
             return None;
         }
@@ -10743,9 +10788,13 @@ impl Host {
 
     /// Runs closed lists and waits for them, and with [`late`] for
     /// everything sent to the card before them, which is settled first.
-    pub(crate) fn execute(&self, runs: &[&HostList]) {
+    /// The host submission's number (0: it ran no lists, and none may
+    /// have been made).
+    pub(crate) fn execute(&self, runs: &[&HostList]) -> u64 {
         let _split = Split::start();
+        SUBMITTED_HERE.set(0);
         let _ = self.submit(runs, false, submit_holder(false));
+        if runs.is_empty() { 0 } else { SUBMITTED_HERE.get() }
     }
 
     /// A queue's submission with [`late`]: the host lists `lists`, taken
@@ -10753,11 +10802,12 @@ impl Host {
     /// They join the line of flights and are settled, with the others in
     /// the air, at the next point where what they do can be observed
     /// ([`late`] lists those points); their host lists are reset and kept
-    /// for reuse then, as a queue does for the lists it ran.
-    pub(crate) fn execute_late(&self, lists: Vec<crate::list::Detached>, order: Vec<usize>) {
+    /// for reuse then, as a queue does for the lists it ran. The host
+    /// submission's number (0 for none).
+    pub(crate) fn execute_late(&self, lists: Vec<crate::list::Detached>, order: Vec<usize>) -> u64 {
         if order.is_empty() {
             crate::list::recycle(lists, &order);
-            return;
+            return 0;
         }
         let _split = Split::start();
         late_threads();
@@ -10768,8 +10818,9 @@ impl Host {
         let Some((mut submitted, sent)) = sent else {
             // (Not reached: a submission sent ahead always comes back.)
             crate::list::recycle(lists, &order);
-            return;
+            return 0;
         };
+        let number = sent.number;
         let told = !sent.writes.is_empty();
         let most = {
             let mut line = line();
@@ -10808,6 +10859,7 @@ impl Host {
         }
         drop(submitted);
         land();
+        number
     }
 
     /// Sends `list`, a closed list of ours (the present's copy), as a
@@ -11107,6 +11159,13 @@ impl Host {
         let mut submitted = self.lock_submission(holder);
         #[cfg(feature = "diagnostics")]
         let locked = std::time::Instant::now();
+        // Diagnostics: the race check's fence reading from before this
+        // submission refreshes or settles anything (`crate::title_race`).
+        #[cfg(feature = "diagnostics")]
+        if crate::title_race::sends_on() {
+            // SAFETY: a plain query.
+            crate::title_race::preparing(unsafe { self.fence.GetCompletedValue() });
+        }
         drop(noted);
         let was_working = working(true);
         submitting(1, runs.len());
@@ -11177,6 +11236,15 @@ impl Host {
         // lists that may read them run.
         crate::descriptor::make_waiting();
         let this_submission = STARTED.fetch_add(1, Ordering::AcqRel) + 1;
+        // Its number for [`Host::execute`] on this thread.
+        SUBMITTED_HERE.set(this_submission);
+        // Diagnostics: its bottom-of-pipe writes, kept, and the waits they
+        // meet of queues whose work went to the card before them
+        // (`crate::wait_order`).
+        #[cfg(feature = "diagnostics")]
+        for l in runs {
+            crate::wait_order::wrote(this_submission, l.deferred().writes.iter());
+        }
         // The ranges shaders write are counted for it (with the relay).
         crate::shadow::preparing(this_submission);
         // `VICTORY_TEXTURE_STANDIN`: the stand-ins made since the last
@@ -11280,6 +11348,15 @@ impl Host {
             let _timed = PrepTimer::new(PREP_FINAL_FLUSH);
             batch.flush();
         }
+        // `VICTORY_PICK_FRESH` (`crate::pick_fresh`, counting only) and
+        // diagnostics (`VICTORY_GEO_CHECK`): every list of the submission
+        // reads the host copies as they are now (`crate::geo_lag`).
+        crate::pick_fresh::submitted();
+        // `VICTORY_SLOT_NOW` (`crate::slot_now`): slots made at the title's
+        // write that this submission brought up to date no longer wait.
+        crate::slot_now::submitted(this_submission);
+        #[cfg(feature = "diagnostics")]
+        crate::geo_lag::submitted(this_submission);
         crate::watch::ask_once_end();
         // The snapshots of the ranges shaders may write, if they were left
         // for now (`crate::shadow::wide_back`): the refreshes are done, the
@@ -11812,6 +11889,9 @@ impl HostList {
         // The light tally's copy of what the list left (diagnostics).
         #[cfg(feature = "diagnostics")]
         crate::host_rt_light::list_closing(self);
+        // `VICTORY_PROBE_STATS`: the list's statistics results, once.
+        #[cfg(feature = "diagnostics")]
+        crate::draw_probe::list_closing(self);
         self.twins_to_depth();
         self.card_budget_out();
         #[cfg(feature = "diagnostics")]
@@ -13140,7 +13220,7 @@ impl HostList {
                         add(C::Copies, 1);
                         add(C::CopyBytes, len as u64);
                     }
-                    copy_mapped(dst as *mut u8, src as *const u8, len, false);
+                    fill_from_title(dst, src, len);
                     len
                 }
                 Step::CardFill { dst, buffer, offset, shadow, src, len } => {
@@ -14006,7 +14086,7 @@ impl Batch {
     ) {
         let end = src + len;
         let Some(order) = self.order.as_mut() else {
-            copy_mapped(dst as *mut u8, src as *const u8, len, false);
+            fill_from_title(dst, src, len);
             return;
         };
         // After a card copy of the submission that writes it
@@ -14018,7 +14098,7 @@ impl Batch {
         let air = order.in_air();
         let owned = crate::shadow::fill_owned(air, id, src, end);
         let Some(own) = owned else {
-            copy_mapped(dst as *mut u8, src as *const u8, len, false);
+            fill_from_title(dst, src, len);
             return;
         };
         let why = if !own {
@@ -14095,7 +14175,7 @@ impl Batch {
         relay_wait(WHY_READ, |l| crate::shadow::fill_owned(&l.owners, id, src, end).is_none());
         // Title memory changed under the submission's one asking.
         crate::watch::ask_once_end();
-        copy_mapped(dst as *mut u8, src as *const u8, len, false);
+        fill_from_title(dst, src, len);
     }
 
     /// [`Step::CopyFill`] at its step: with [`order_copy_fills`], copied on
@@ -14110,7 +14190,7 @@ impl Batch {
         let count = |at: usize, n: u64| ORDER_COPY_FILLS[at].fetch_add(n, Ordering::Relaxed);
         let Some(order) = self.order.as_mut().filter(|_| order_copy_fills()) else {
             count(CF_PLAIN, 1);
-            copy_mapped(dst as *mut u8, src as *const u8, len, false);
+            fill_from_title(dst, src, len);
             return;
         };
         if order.copy_fill_from_source(buffer, offset, src, len) {
@@ -14149,7 +14229,7 @@ impl Batch {
         } else {
             count(CF_PLAIN, 1);
         }
-        copy_mapped(dst as *mut u8, src as *const u8, len, false);
+        fill_from_title(dst, src, len);
     }
 
     /// [`Step::Copy`] at its step, with [`settle_order`]'s copies bit:
@@ -14503,6 +14583,9 @@ pub(crate) fn copy_mapped(dst: *mut u8, src: *const u8, len: usize, title_dst: b
     if ask_first && !crate::texture::committed(dst, len) {
         return;
     }
+    // A write of ours into title memory, for the race check.
+    #[cfg(feature = "diagnostics")]
+    let _ours = title_dst.then(crate::title_race::ours).flatten();
     if title_dst {
         // The kernel writes the destination: it must not be guarded.
         crate::watch::writing(dst as usize, len);
@@ -14674,6 +14757,26 @@ fn read_pieces(src: *const u8, dst: *mut u8, len: usize, title_dst: bool) {
 pub(crate) fn read_into(src: *const u8, dst: &mut [u8]) -> bool {
     #[cfg(feature = "diagnostics")]
     crate::replay::read(src as u64, dst.len());
+    read(src, dst.as_mut_ptr(), dst.len(), false)
+}
+
+/// A fill of our memory `dst` from title memory `src` ([`copy_mapped`]);
+/// with the race check, a guarded block written while it is read is
+/// counted torn (`crate::title_race`).
+fn fill_from_title(dst: usize, src: usize, len: usize) {
+    #[cfg(feature = "diagnostics")]
+    let race = crate::title_race::refresh_begin(src, src + len);
+    copy_mapped(dst as *mut u8, src as *const u8, len, false);
+    #[cfg(feature = "diagnostics")]
+    if let Some(race) = race {
+        crate::title_race::refresh_end(race, crate::title_race::Reader::Fill, src, src + len);
+    }
+}
+
+/// [`read_into`] that a capture does not record: a look of the race check
+/// (`crate::title_race`), not a read the lists depend on.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn read_quiet(src: *const u8, dst: &mut [u8]) -> bool {
     read(src, dst.as_mut_ptr(), dst.len(), false)
 }
 
@@ -15240,7 +15343,20 @@ impl Meter {
             if let Some(line) = crate::ped_watch::line() {
                 tracing::info!("{line}");
             }
+            if let Some(line) = crate::cache_rooms::line() {
+                tracing::info!("{line}");
+            }
             if let Some(line) = crate::standin::line() {
+                tracing::info!("{line}");
+            }
+            #[cfg(feature = "diagnostics")]
+            let geo = crate::geo_lag::on();
+            #[cfg(not(feature = "diagnostics"))]
+            let geo = false;
+            if let Some(line) = crate::slot_now::line(long_frames, geo) {
+                tracing::info!("{line}");
+            }
+            if let Some(line) = crate::pick_fresh::line(long_frames) {
                 tracing::info!("{line}");
             }
             if let Some(line) = crate::relook::line() {
@@ -15487,6 +15603,7 @@ impl Meter {
             #[cfg(feature = "diagnostics")]
             {
                 crate::copystat::log(std::mem::take(&mut self.copy_stats_frames) as f64);
+                tracing::info!("{}", crate::wait_order::line());
                 for (why, n) in drops.iter().take(40) {
                     tracing::info!(
                         "dropped {:.1}/frame without a host pipeline: {why}",

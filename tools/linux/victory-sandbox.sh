@@ -282,6 +282,15 @@ args+=(
     # A slot the title rewrites to another texture keeps showing its old
     # copy until the new one is uploaded (fewer textures popping out).
     --setenv VICTORY_TEXTURE_SWAP "${VICTORY_TEXTURE_SWAP:-1}"
+    # A buffer view the title hands to shaders by index is shown at once
+    # when its copy is on the card (fewer meshes drawn stretched for a moment).
+    --setenv VICTORY_SLOT_NOW "${VICTORY_SLOT_NOW:-1}"
+    # A streamed texture is read, uploaded and checked from the first level
+    # the title views (far fewer re-uploads, about 2 GB less VRAM).
+    --setenv VICTORY_TEXTURE_LEVELS "${VICTORY_TEXTURE_LEVELS:-1}"
+    # Readers of the lighting probe grid do not reject probes for their room
+    # (the phone screen and other ambient-driven emissives light up).
+    --setenv VICTORY_CACHE_ROOMS "${VICTORY_CACHE_ROOMS:-1}"
     --setenv VICTORY_TEXTURE_WRITE_WAIT "${VICTORY_TEXTURE_WRITE_WAIT:-1}"
     --setenv VICTORY_GAME_DIR /game
     --setenv VICTORY_CACHE_DIR "$HOME/victory-native/cache"

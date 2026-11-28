@@ -1099,6 +1099,8 @@ fn into_destination(
     fill: impl FnOnce(&mut [u8]) -> Result<usize, HRESULT>,
 ) -> Result<(), HRESULT> {
     if request.options & PAGE_DESTINATION == 0 {
+        // Diagnostics (`VICTORY_GEO_CHECK`): a file read's until filled.
+        let _geo = GeoFill::new(|| vec![(request.destination as usize, len)]);
         // Raw reads land through the kernel, which does not fault into the
         // GPU side's guard on title buffers; open them first.
         victory_gpu::kernel_will_write(request.destination as usize, len);
@@ -1122,7 +1124,32 @@ fn into_destination(
         w.pages = Some((list, offset, len));
         w
     });
+    // Diagnostics (`VICTORY_GEO_CHECK`): the title memory showing those
+    // pages is a file read's until filled (written past its guards).
+    #[cfg(target_os = "linux")]
+    let _geo = GeoFill::new(|| super::xmem::shown_ranges(&page_list(list, (offset + len).div_ceil(PAGE)), offset, len));
     into_pages(list, (offset + len).div_ceil(PAGE), offset, len, fill)
+}
+
+/// Title memory a request fills, for the GPU side's geometry lag check
+/// (`VICTORY_GEO_CHECK`; nothing without it): from before its first byte
+/// until dropped after the last.
+struct GeoFill(Vec<(usize, usize)>);
+
+impl GeoFill {
+    fn new(ranges: impl FnOnce() -> Vec<(usize, usize)>) -> Option<GeoFill> {
+        victory_gpu::geometry_check_on().then(|| {
+            let ranges = ranges();
+            victory_gpu::file_reads_begin(&ranges);
+            GeoFill(ranges)
+        })
+    }
+}
+
+impl Drop for GeoFill {
+    fn drop(&mut self) {
+        victory_gpu::file_reads_end(&self.0);
+    }
 }
 
 /// Title memory a request writes, from before its first byte until it is

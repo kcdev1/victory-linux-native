@@ -21,6 +21,7 @@ pub mod io;
 pub mod ir;
 pub mod native;
 pub mod resource;
+pub mod rooms;
 pub mod spill;
 pub mod splice;
 pub mod structure;
