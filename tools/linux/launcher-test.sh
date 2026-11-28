@@ -207,7 +207,7 @@ check "run: nvidia-smi asked once, for the budget only" "$(cat "$w/smi.calls")" 
 check "run: the title is run" "$(tail -4 "$w/bwrap.args" | tr '\n' ' ')" "/opt/victory/victory run /game/game_scarlett_master.exe --execute "
 check "run: the clearenv sandbox" "$(grep -c -x -e --clearenv -e --unshare-all "$w/bwrap.args")" 2
 check "run: no clamp DXBC with CLAMP_COMPILE=0" "$(setenv VICTORY_CLAMP_DXBC)" unset
-check "run: a default switch" "$(setenv VICTORY_CONSOLE)" series-x
+check "run: a default switch" "$(setenv VICTORY_CONSOLE)" series-s
 st=0; launch W_SMI='24576, 1641' || st=$?
 check "run: a 24 GB card" "$st/$(setenv VICTORY_VRAM_CAP_MIB)/$(setenv VICTORY_TEXTURE_MIP_DROP)" "0/19635/unset"
 st=0; launch W_SMI='8192, 7000' || st=$?

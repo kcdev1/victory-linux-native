@@ -15,7 +15,7 @@ settings.
 
 | Line | Values | What it does |
 |---|---|---|
-| CONSOLE PROFILE | SERIES S, SERIES X (default) | Which console the game believes it runs on. Series S is faster and takes about 2 GB less video memory. The first start on a profile spends minutes making pipelines. |
+| CONSOLE PROFILE | SERIES S (default), SERIES X | Which console the game believes it runs on. Series S is faster and takes about 2 GB less video memory. The first start on a profile spends minutes making pipelines. |
 | RENDER SCALE | 0.5 (HALF, default), 0.667 (2/3), TITLE'S OWN | The size the world is drawn at before it is scaled to the window. Larger is sharper, slower and takes more video memory. TITLE'S OWN lets the game choose; on our machine it stays at 2/3. |
 | FRAME-RATE COUNTER | ON (default), OFF | The frames a second and milliseconds a frame at the window's top left. Changes at once. |
 | HARDWARE RAY TRACING | OFF (default), EXPERIMENTAL | Traces the game's light probes on the graphics card. Experimental: the picture is darker and slower today, and the first start translates shaders for a while. |

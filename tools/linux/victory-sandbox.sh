@@ -214,11 +214,11 @@ args+=(
     # The scene at half the 4K render size (1920x1080) instead of the
     # title's 2/3. VICTORY_RENDER_SCALE= (empty) keeps the title's own scale.
     --setenv VICTORY_RENDER_SCALE "${VICTORY_RENDER_SCALE-0.5}"
-    # Run as Series X by default (the fuller picture, for cards with room).
-    # VICTORY_CONSOLE=series-s, or SERIES S in the F1 menu, is about twice
-    # as fast on a 12 GB card and takes about 2 GB less VRAM. Either way
-    # the title's own upscaler is used (FSR does not translate).
-    --setenv VICTORY_CONSOLE "${VICTORY_CONSOLE:-series-x}"
+    # Run as Series S by default: about twice as fast as Series X on a
+    # 12 GB card and about 2 GB less VRAM. VICTORY_CONSOLE=series-x, or
+    # SERIES X in the F1 menu, for the Series X profile. Either way the
+    # title's own upscaler is used (FSR does not translate).
+    --setenv VICTORY_CONSOLE "${VICTORY_CONSOLE:-series-s}"
     --setenv VICTORY_OWN_UPSCALER "${VICTORY_OWN_UPSCALER:-1}"
     # The pipelines past runs recorded are made before the title starts
     # (about 2 min once after a new build, then under a second) instead of

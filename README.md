@@ -28,9 +28,9 @@ with faster hardware can try it and report what they measure.
 
 Measured on one machine: Arch Linux, NVIDIA RTX 3080 12 GB with its power
 limit set to 200 W, AMD Ryzen 9 9950X3D, NVIDIA driver 620.73.04, Wayland.
-All runs used diagnostics builds, the Series S profile unless a row says
-otherwise (`VICTORY_CONSOLE=series-s`; the launcher's default is Series X),
-render scale 0.5, 1920x1080 and a warm shader cache.
+All runs used diagnostics builds, the launcher's default switches (Series S
+profile, render scale 0.5, 1920x1080) unless a row says otherwise, and a
+warm shader cache.
 
 | What | Measured |
 |------|----------|
@@ -39,7 +39,7 @@ render scale 0.5, 1920x1080 and a warm shader cache.
 | Opening cutscene | plays |
 | Prison cell (first gameplay) | 14.7 fps mean (13.2-15.6), 68 ms a frame, the card busy 59 ms of it (one 125 s run) |
 | Diner (cutscene scene) | 8.5 fps, on an older build. Not timed since |
-| Series X profile (the default) | diner 6.9 fps, cell 7.9 fps until it faults (one 160 s run, see below) |
+| Series X profile (`VICTORY_CONSOLE=series-x`) | diner 6.9 fps, cell 7.9 fps until it faults (one 160 s run, see below) |
 | Peak VRAM | 9.3 GB (Series S), 10.6 GB (Series X) |
 
 The timed build is this tree without the F1 settings menu. This exact tree
@@ -69,12 +69,12 @@ gain less than that. No faster card or other CPU has been tried.
   Series S profile.
 - At some camera cuts one face is black for one frame.
 - Two shader programs are refused on GPUs with 32-lane waves.
-- **The Series X profile, the default, stops in the first room on our
-  card.** In two runs of two it ended with a GPU fault (NVIDIA Xid 13, a
-  compute launch with a zero thread dimension) about 200 frames into the
-  prison cell. The cause is being looked for. Until it is fixed, pick
-  SERIES S in the F1 menu or start with `VICTORY_CONSOLE=series-s` if you
-  hit it, and please report whether your card shows it too.
+- **The Series X profile stops in the first room on our card.** In two
+  runs of two it ended with a GPU fault (NVIDIA Xid 13, a compute launch
+  with a zero thread dimension) about 200 frames into the prison cell. The
+  cause is being looked for. The default is Series S for that reason; if
+  you try Series X (the F1 menu, or `VICTORY_CONSOLE=series-x`), please
+  report whether your card shows the fault too.
 - On a 12 GB card the Series X profile runs out of texture room (stand-ins
   and late textures on faces and posters); Series S does not.
 - Only NVIDIA on Wayland has been tried. AMD and Intel GPUs and X11
@@ -212,7 +212,7 @@ The switches a player may change (most are also in the F1 menu):
 
 | Switch | Default | Effect |
 |--------|---------|--------|
-| `VICTORY_CONSOLE` | `series-x` | `series-s`: the Series S profile, about twice as fast on a 12 GB card, about 2 GB less VRAM |
+| `VICTORY_CONSOLE` | `series-s` | `series-x`: the Series X profile, about half the speed on a 12 GB card, about 2 GB more VRAM |
 | `VICTORY_RENDER_SCALE` | `0.5` | the world's size before scaling to the window; empty: the title's own |
 | `VICTORY_DISPLAY_MODE` | `1920x1080` | the one display mode the title sees, e.g. `3840x2160` |
 | `VICTORY_FPS_OVERLAY` | `1` | the frame-rate counter |
