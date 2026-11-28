@@ -2,20 +2,35 @@
 //! from CPU addresses (unified memory), so memory types and bandwidth
 //! classes change nothing here; what constrains addresses (alignment,
 //! 2 MiB pages, address-bit limits) is honoured.
+//!
+//! On Windows physical pages are section views in host placeholders. On
+//! Linux they are the region table's physical pool
+//! (`victory_loader::linux::vm`), which needs no placeholders: a
+//! reservation takes pool pages (`phys_map`, `alias`) and gives them back
+//! with `MEM_DECOMMIT`.
 #![allow(non_snake_case)]
 // Title code calls these through its import table, passing pointers the real
 // API would trust.
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
 use std::alloc::{Layout, alloc, dealloc};
+#[cfg(windows)]
 use std::collections::{BTreeMap, HashMap};
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicUsize, Ordering};
+#[cfg(windows)]
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard};
 
-use windows_sys::Win32::Foundation::{
-    CloseHandle, ERROR_COMMITMENT_LIMIT, HANDLE, INVALID_HANDLE_VALUE,
+#[cfg(target_os = "linux")]
+use victory_loader::linux::vm::{
+    self, MEM_COMMIT, MEM_DECOMMIT, MEM_FREE, MEM_RELEASE, MEM_REPLACE_PLACEHOLDER, MEM_RESERVE,
+    PAGE_NOACCESS, PAGE_READWRITE,
 };
+#[cfg(windows)]
+use windows_sys::Win32::Foundation::{
+    CloseHandle, ERROR_COMMITMENT_LIMIT, INVALID_HANDLE_VALUE,
+};
+#[cfg(windows)]
 use windows_sys::Win32::System::Memory::{
     CreateFileMappingW, MEM_ADDRESS_REQUIREMENTS, MEM_COMMIT, MEM_EXTENDED_PARAMETER,
     MEM_PRESERVE_PLACEHOLDER, MEM_RELEASE, MEM_REPLACE_PLACEHOLDER, MEM_RESERVE,
@@ -23,18 +38,23 @@ use windows_sys::Win32::System::Memory::{
     MemExtendedParameterAddressRequirements, PAGE_NOACCESS, PAGE_READWRITE, SEC_COMMIT,
     SEC_RESERVE, UnmapViewOfFile2, VirtualAlloc, VirtualAlloc2, VirtualFree, VirtualQueryEx,
 };
+#[cfg(windows)]
 use windows_sys::Win32::System::ProcessStatus::{
     K32GetPerformanceInfo, K32GetProcessMemoryInfo, PERFORMANCE_INFORMATION,
     PROCESS_MEMORY_COUNTERS,
 };
+#[cfg(windows)]
 use windows_sys::Win32::System::Threading::GetCurrentProcess;
-use windows_sys::core::BOOL;
 
 use crate::{HleModule, hle_export};
+
+type Bool = i32;
+type Handle = *mut c_void;
 
 const MIB: usize = 1 << 20;
 
 /// Whether we run under Wine (its ntdll exports `wine_get_version`).
+#[cfg(windows)]
 pub(crate) fn on_wine() -> bool {
     static WINE: LazyLock<bool> = LazyLock::new(|| {
         use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress};
@@ -66,14 +86,15 @@ const GRAPHICS: u64 = 3;
 /// XMem flag bit of 32-bit graphics memory.
 const ADDRESS_32BIT: u64 = 4;
 /// The host's write watching (not in windows-sys' memory module).
+#[cfg(windows)]
 const MEM_WRITE_WATCH: u32 = 0x20_0000;
 
 /// The addresses XMem `flags` allow, first and last: the low 4 GiB for
 /// 32-bit memory; else from 4 GiB (kept for 32-bit requests, which the
 /// title's big pools would otherwise crowd out) up to 46 down to 40 bits
 /// from the field at bit 12, or 40 bits without one: the console keeps
-/// title memory there, and its ray-tracing structures must be (Grand Theft
-/// Auto VI's BVH builder refuses one above; the title asks for its GPU heap
+/// title memory there, and its ray-tracing structures must be (
+/// the title's BVH builder refuses one above; the title asks for its GPU heap
 /// with no field). Decision 0001.
 fn address_range(flags: u64) -> (usize, usize) {
     let bits = match (flags & ADDRESS_32BIT, flags >> 12 & 7) {
@@ -84,7 +105,138 @@ fn address_range(flags: u64) -> (usize, usize) {
     (1 << 32, (1 << bits) - 1)
 }
 
-pub extern "system" fn XMemVirtualAlloc(
+pub extern "win64" fn XMemVirtualAlloc(
+    base: *mut c_void,
+    size: usize,
+    kind: u32,
+    flags: u64,
+    protect: u32,
+) -> *mut c_void {
+    let at = virtual_alloc(base, size, kind, flags, protect);
+    if base.is_null() {
+        tracing::debug!(
+            size,
+            kind = format_args!("{kind:#x}"),
+            flags = format_args!("{flags:#x}"),
+            at = format_args!("{at:p}"),
+            "XMemVirtualAlloc"
+        );
+    }
+    at
+}
+
+/// Alignment the console's page size asks of a new reservation.
+fn alignment(kind: u32) -> usize {
+    if kind & (PAGES_2M | PAGES_64K_BIT) == PAGES_2M {
+        2 * MIB
+    } else {
+        0
+    }
+}
+
+/// The host's `PAGE_*` part of console protection; none is no access.
+fn host_protect(protect: u32) -> u32 {
+    match protect & HOST_PROTECTION {
+        0 => PAGE_NOACCESS,
+        p => p,
+    }
+}
+
+/// The region table has no placeholders: a reservation of 64 KiB pages is a
+/// plain one, which `XMemMapPhysicalPages` maps into and decommits.
+#[cfg(target_os = "linux")]
+fn virtual_alloc(
+    base: *mut c_void,
+    size: usize,
+    kind: u32,
+    flags: u64,
+    protect: u32,
+) -> *mut c_void {
+    use victory_loader::linux::teb::set_last_error;
+    // Part of a reservation the title split as a placeholder: still one.
+    if kind & PAGES_64K == PAGES_64K && kind & (MEM_COMMIT | MEM_REPLACE_PLACEHOLDER) == MEM_REPLACE_PLACEHOLDER {
+        return base;
+    }
+    let page = match kind & PAGES_64K {
+        PAGES_64K => vm::GRANULARITY,
+        // Committed 2 MiB pages: huge pages where the host has them.
+        PAGES_2M if kind & MEM_COMMIT != 0 && size.is_multiple_of(2 * MIB) => vm::LARGE_PAGE,
+        _ => vm::PAGE,
+    };
+    let host_kind = kind & !(PAGES_2M | PAGES_64K_BIT) | if page == vm::LARGE_PAGE { PAGES_2M } else { 0 };
+    let protect = host_protect(protect);
+    let result = if base.is_null() {
+        let (lowest, highest) = address_range(flags);
+        let align = alignment(kind).max(vm::GRANULARITY);
+        reserve_between(lowest, highest, size, align, host_kind | MEM_RESERVE, protect, page)
+    } else {
+        vm::alloc(base as usize, size, host_kind, protect, page)
+    };
+    match result {
+        Ok(at) => at as *mut c_void,
+        Err(error) => {
+            tracing::warn!(size, kind = format_args!("{kind:#x}"), error, "XMemVirtualAlloc failed");
+            set_last_error(error);
+            std::ptr::null_mut()
+        }
+    }
+}
+
+/// A new allocation of `size` bytes on a multiple of `align` inside
+/// `[lowest, highest]`: the first free range that fits, searched from where
+/// the last one in this range ended, then from `lowest`.
+#[cfg(target_os = "linux")]
+fn reserve_between(
+    lowest: usize,
+    highest: usize,
+    size: usize,
+    align: usize,
+    kind: u32,
+    protect: u32,
+    page: usize,
+) -> Result<usize, u32> {
+    use std::collections::HashMap;
+    use std::sync::Mutex;
+    static NEXT: Mutex<Option<HashMap<usize, usize>>> = Mutex::new(None);
+    let up = |a: usize| a.div_ceil(align) * align;
+    let size = size
+        .checked_next_multiple_of(page)
+        .filter(|&s| s > 0)
+        .ok_or(vm::ERROR_INVALID_PARAMETER)?;
+    let lowest = up(lowest.max(vm::LOWEST));
+    let highest = highest.min(vm::HIGHEST);
+    let mut next = NEXT.lock().unwrap_or_else(|e| e.into_inner());
+    let next = next.get_or_insert_default().entry(lowest).or_insert(lowest);
+    let start = up(*next).max(lowest);
+    let (mut at, mut wrapped) = (start, false);
+    loop {
+        if (wrapped && at >= start) || at.checked_add(size - 1).is_none_or(|end| end > highest) {
+            if wrapped || start == lowest {
+                return Err(vm::ERROR_NOT_ENOUGH_MEMORY);
+            }
+            (at, wrapped) = (lowest, true);
+            continue;
+        }
+        let info = vm::query(at)?;
+        let free_end = info.base_address + info.region_size;
+        if info.state == MEM_FREE && free_end >= at + size {
+            match vm::alloc(at, size, kind, protect, page) {
+                Ok(base) => {
+                    *next = base + size;
+                    return Ok(base);
+                }
+                // Taken since the query (another thread, the host heap).
+                Err(vm::ERROR_INVALID_ADDRESS) => at = up(at + page),
+                Err(e) => return Err(e),
+            }
+        } else {
+            at = up(free_end);
+        }
+    }
+}
+
+#[cfg(windows)]
+fn virtual_alloc(
     base: *mut c_void,
     size: usize,
     kind: u32,
@@ -95,20 +247,13 @@ pub extern "system" fn XMemVirtualAlloc(
     let mut requirements = MEM_ADDRESS_REQUIREMENTS {
         LowestStartingAddress: lowest as *mut c_void,
         HighestEndingAddress: highest as *mut c_void,
-        Alignment: if kind & (PAGES_2M | PAGES_64K_BIT) == PAGES_2M {
-            2 * MIB
-        } else {
-            0
-        },
+        Alignment: alignment(kind),
     };
-    let mut protect = match protect & HOST_PROTECTION {
-        0 => PAGE_NOACCESS,
-        p => p,
-    };
+    let mut protect = host_protect(protect);
     // A reservation of 64 KiB pages takes physical pages later
     // (`XMemMapPhysicalPages`); on the host only a placeholder can.
     // shortcut: committing part of such a reservation later would fail
-    // (Grand Theft Auto VI's 23 calls never do); replace that part of the
+    // (the title's 23 calls never do); replace that part of the
     // placeholder then.
     let placeholder = kind & PAGES_64K == PAGES_64K && kind & MEM_COMMIT == 0;
     if placeholder {
@@ -138,7 +283,7 @@ pub extern "system" fn XMemVirtualAlloc(
     }
     // SAFETY: the title's own arguments, cleaned of console bits; the
     // parameter points at `requirements`, which outlives the call.
-    let at = unsafe {
+    unsafe {
         VirtualAlloc2(
             GetCurrentProcess(),
             base,
@@ -152,38 +297,65 @@ pub extern "system" fn XMemVirtualAlloc(
             },
             constrained.into(),
         )
-    };
-    if base.is_null() {
-        tracing::debug!(
-            size,
-            kind = format_args!("{kind:#x}"),
-            flags = format_args!("{flags:#x}"),
-            at = format_args!("{at:p}"),
-            "XMemVirtualAlloc"
-        );
     }
-    at
 }
 
 /// `MEMORY_BASIC_INFORMATION` (the console's first 0x30 bytes are the
 /// same), then the XMem flags and tag.
 #[repr(C)]
 pub struct BasicInformation {
-    host: MEMORY_BASIC_INFORMATION,
+    host: HostInformation,
     flags: u64,
     tag_code: u32,
     tag: [u8; 4],
 }
 
+#[cfg(windows)]
+type HostInformation = MEMORY_BASIC_INFORMATION;
+#[cfg(target_os = "linux")]
+type HostInformation = vm::MemoryBasicInformation;
+
 // shortcut: every committed page reports graphics memory and no tag, since
-// all of it is GPU-reachable here (Grand Theft Auto VI's BVH builder, the
+// all of it is GPU-reachable here (the title's BVH builder, the
 // only caller, wants graphics memory); remember the flags of
 // `XMemVirtualAlloc` regions if a title tells CPU-only memory apart.
-pub extern "system" fn XMemVirtualQuery(
-    process: HANDLE,
+#[cfg(target_os = "linux")]
+pub extern "win64" fn XMemVirtualQuery(
+    _process: Handle,
     address: *const c_void,
     out: *mut BasicInformation,
-) -> BOOL {
+) -> Bool {
+    const ERROR_NOACCESS: u32 = 998;
+    let info = match vm::query(address as usize) {
+        Ok(_) if out.is_null() => Err(ERROR_NOACCESS),
+        result => result,
+    };
+    let info = match info {
+        Ok(info) => info,
+        Err(error) => {
+            victory_loader::linux::teb::set_last_error(error);
+            return 0;
+        }
+    };
+    let flags = if info.state == MEM_COMMIT { GRAPHICS } else { 0 };
+    // SAFETY: checked non-null; the title passes room for the structure.
+    unsafe {
+        out.write(BasicInformation {
+            host: info,
+            flags,
+            tag_code: 0,
+            tag: [0; 4],
+        })
+    };
+    1
+}
+
+#[cfg(windows)]
+pub extern "win64" fn XMemVirtualQuery(
+    process: Handle,
+    address: *const c_void,
+    out: *mut BasicInformation,
+) -> Bool {
     let size = size_of::<MEMORY_BASIC_INFORMATION>();
     // SAFETY: the title passes room for the whole structure; the host
     // fails on a null one.
@@ -217,11 +389,11 @@ fn layout(size: usize, attributes: u64) -> Option<Layout> {
     Layout::from_size_align(size.checked_add(align)?, align).ok()
 }
 
-type AllocRoutine = extern "system" fn(usize, u64) -> *mut c_void;
-type FreeRoutine = extern "system" fn(*mut c_void, u64);
+type AllocRoutine = extern "win64" fn(usize, u64) -> *mut c_void;
+type FreeRoutine = extern "win64" fn(*mut c_void, u64);
 
 /// The allocation and free routines the title's exe exports as
-/// `__XMemAllocationHooks__` (Grand Theft Auto VI does): `XMemAlloc` and
+/// `__XMemAllocationHooks__` (the title does): `XMemAlloc` and
 /// `XMemFree` call them, for the title's own calls and its middleware's;
 /// the `…Default` exports do not.
 fn hooks() -> [usize; 2] {
@@ -231,12 +403,7 @@ fn hooks() -> [usize; 2] {
         // Looked up once the title is mapped, which is before it runs.
         None => match crate::runtime::main_image() {
             Some(base) => *AT.get_or_init(|| {
-                use windows_sys::Win32::System::LibraryLoader::GetProcAddress;
-                // SAFETY: a mapped image and a NUL-terminated name.
-                let at = unsafe {
-                    GetProcAddress(base as _, c"__XMemAllocationHooks__".as_ptr().cast())
-                }
-                .map_or(0, |f| f as usize);
+                let at = export(base, "__XMemAllocationHooks__").unwrap_or(0);
                 tracing::info!(found = at != 0, "xmem allocation hooks");
                 at
             }),
@@ -250,9 +417,25 @@ fn hooks() -> [usize; 2] {
     unsafe { (at as *const [usize; 2]).read() }
 }
 
+/// An export of the mapped image at `base`.
+fn export(base: usize, name: &str) -> Option<usize> {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::System::LibraryLoader::GetProcAddress;
+        let name = std::ffi::CString::new(name).ok()?;
+        // SAFETY: a mapped image and a NUL-terminated name.
+        unsafe { GetProcAddress(base as _, name.as_ptr().cast()) }.map(|f| f as usize)
+    }
+    // SAFETY: the title's main image, mapped.
+    #[cfg(target_os = "linux")]
+    unsafe {
+        victory_loader::linux::image::export_at(base, name)
+    }
+}
+
 /// The title's general allocator, for middleware too: its hook if it has
 /// one, else [`XMemAllocDefault`].
-pub extern "system" fn XMemAlloc(size: usize, attributes: u64) -> *mut c_void {
+pub extern "win64" fn XMemAlloc(size: usize, attributes: u64) -> *mut c_void {
     match hooks()[0] {
         0 => XMemAllocDefault(size, attributes),
         hook => {
@@ -264,7 +447,7 @@ pub extern "system" fn XMemAlloc(size: usize, attributes: u64) -> *mut c_void {
 }
 
 /// See [`XMemAlloc`].
-pub extern "system" fn XMemFree(address: *mut c_void, attributes: u64) {
+pub extern "win64" fn XMemFree(address: *mut c_void, attributes: u64) {
     match hooks()[1] {
         0 => XMemFreeDefault(address, attributes),
         hook => {
@@ -276,7 +459,7 @@ pub extern "system" fn XMemFree(address: *mut c_void, attributes: u64) {
 }
 
 /// The system allocator behind [`XMemAlloc`].
-pub extern "system" fn XMemAllocDefault(size: usize, attributes: u64) -> *mut c_void {
+pub extern "win64" fn XMemAllocDefault(size: usize, attributes: u64) -> *mut c_void {
     if attributes & ALLOC_32BIT != 0 {
         return XMemVirtualAlloc(
             std::ptr::null_mut(),
@@ -291,7 +474,7 @@ pub extern "system" fn XMemAllocDefault(size: usize, attributes: u64) -> *mut c_
     };
     // shortcut: the host heap's addresses lie above 2^40, unlike the
     // console's; nothing seen builds ray-tracing structures in this memory
-    // (Grand Theft Auto VI uses its GPU heap). Sub-allocate from a
+    // (the title uses its GPU heap). Sub-allocate from a
     // reservation below 2^40 if one does.
     // SAFETY: the layout has a non-zero size.
     let block = unsafe { alloc(layout) };
@@ -310,7 +493,7 @@ pub extern "system" fn XMemAllocDefault(size: usize, attributes: u64) -> *mut c_
 }
 
 /// Frees what [`XMemAllocDefault`] returned, given the same attributes.
-pub extern "system" fn XMemFreeDefault(address: *mut c_void, attributes: u64) {
+pub extern "win64" fn XMemFreeDefault(address: *mut c_void, attributes: u64) {
     if address.is_null() {
         return;
     }
@@ -318,7 +501,10 @@ pub extern "system" fn XMemFreeDefault(address: *mut c_void, attributes: u64) {
     // whole reservation, or a header-prefixed block.
     unsafe {
         if attributes & ALLOC_32BIT != 0 {
+            #[cfg(windows)]
             VirtualFree(address, 0, MEM_RELEASE);
+            #[cfg(target_os = "linux")]
+            let _ = vm::free(address as usize, 0, MEM_RELEASE);
             return;
         }
         let user = address.cast::<u8>();
@@ -331,24 +517,31 @@ pub extern "system" fn XMemFreeDefault(address: *mut c_void, attributes: u64) {
 }
 
 /// A retail console has no tools memory.
-pub extern "system" fn XMemIsToolsMemAvailable() -> BOOL {
+pub extern "win64" fn XMemIsToolsMemAvailable() -> Bool {
     0
 }
 
 // Physical pages: on the console, 64 KiB frames a title maps into its own
-// reservations, at more than one address if it likes. Here each allocation
-// is a pagefile-backed section, its pages are 64 KiB slices of it, and a
-// mapping is a view of consecutive slices in place of a host placeholder.
+// reservations, at more than one address if it likes. On Windows each
+// allocation is a pagefile-backed section, its pages are 64 KiB slices of
+// it, and a mapping is a view of consecutive slices in place of a host
+// placeholder. On Linux they are pages of the region table's pool.
 
 const PAGE: usize = 64 << 10;
+/// Page numbers are opaque to titles; 0 stays unused.
+const FIRST_PAGE: usize = 0x10_0000;
 
-struct Section(HANDLE);
+#[cfg(windows)]
+struct Section(Handle);
 
 // SAFETY: a section handle may be used from any thread.
+#[cfg(windows)]
 unsafe impl Send for Section {}
 // SAFETY: as above.
+#[cfg(windows)]
 unsafe impl Sync for Section {}
 
+#[cfg(windows)]
 impl Drop for Section {
     fn drop(&mut self) {
         // SAFETY: our handle; views keep the section alive on their own.
@@ -356,6 +549,7 @@ impl Drop for Section {
     }
 }
 
+#[cfg(windows)]
 /// Where a page lives, or what a view starts with: a section and a page
 /// index in it.
 #[derive(Clone)]
@@ -364,6 +558,7 @@ struct Slice {
     index: usize,
 }
 
+#[cfg(windows)]
 #[derive(Default)]
 struct Physical {
     next_page: usize,
@@ -372,24 +567,26 @@ struct Physical {
     views: BTreeMap<usize, (usize, Slice)>,
 }
 
+#[cfg(windows)]
 static PHYSICAL: LazyLock<Mutex<Physical>> = LazyLock::new(|| {
     Mutex::new(Physical {
-        // Page numbers are opaque to titles; 0 stays unused.
-        next_page: 0x10_0000,
+        next_page: FIRST_PAGE,
         ..Default::default()
     })
 });
 
+#[cfg(windows)]
 fn physical() -> MutexGuard<'static, Physical> {
     PHYSICAL.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+#[cfg(windows)]
 /// `count` is in and out (pages wanted, pages given); all or nothing here.
-pub extern "system" fn XMemAllocatePhysicalPages(
+pub extern "win64" fn XMemAllocatePhysicalPages(
     flags: u64,
     count: *mut usize,
     pages: *mut usize,
-) -> BOOL {
+) -> Bool {
     if count.is_null() || pages.is_null() {
         return 0;
     }
@@ -399,7 +596,7 @@ pub extern "system" fn XMemAllocatePhysicalPages(
         return 0;
     };
     // A pagefile-backed section of `size` bytes, its pages committed when
-    // first mapped or written (`commit`): Grand Theft Auto VI asks for 6.1
+    // first mapped or written (`commit`): the title asks for 6.1
     // GiB at once, which a busy host often cannot commit (error 1450).
     // SAFETY: plain section creation.
     let handle = unsafe {
@@ -428,6 +625,9 @@ pub extern "system" fn XMemAllocatePhysicalPages(
         flags = format_args!("{flags:#x}"),
         "XMemAllocatePhysicalPages"
     );
+    // For the GPU side's in-place census: only a committed section can be
+    // opened as a host heap.
+    victory_gpu::title_memory_section(handle as usize, size as u64, on_wine());
     let section = Arc::new(Section(handle));
     let mut physical = physical();
     let first = physical.next_page;
@@ -446,12 +646,13 @@ pub extern "system" fn XMemAllocatePhysicalPages(
 }
 
 /// Page numbers count 4 KiB frames, so a 64 KiB page's is a multiple of
-/// 16: Grand Theft Auto VI keeps them as 21-bit `number >> 4` and rebuilds
+/// 16: the title keeps them as 21-bit `number >> 4` and rebuilds
 /// them with `<< 4` (128 GiB of pages at most).
 const FRAMES: usize = PAGE >> 12;
 
+#[cfg(windows)]
 /// Pages still mapped stay readable through their views until unmapped.
-pub extern "system" fn XMemFreePhysicalPages(n: usize, pages: *const usize) -> BOOL {
+pub extern "win64" fn XMemFreePhysicalPages(n: usize, pages: *const usize) -> Bool {
     if pages.is_null() {
         return 0;
     }
@@ -463,6 +664,7 @@ pub extern "system" fn XMemFreePhysicalPages(n: usize, pages: *const usize) -> B
     1
 }
 
+#[cfg(windows)]
 /// A view of our own on consecutive slices of one section, committed and
 /// writable, unmapped when dropped.
 struct View {
@@ -470,6 +672,7 @@ struct View {
     len: usize,
 }
 
+#[cfg(windows)]
 impl View {
     /// Maps `n` slices from `slice` on.
     fn map(slice: &Slice, n: usize) -> Option<View> {
@@ -500,6 +703,7 @@ impl View {
     }
 }
 
+#[cfg(windows)]
 impl Drop for View {
     fn drop(&mut self) {
         use windows_sys::Win32::System::Memory::UnmapViewOfFile;
@@ -508,6 +712,7 @@ impl Drop for View {
     }
 }
 
+#[cfg(windows)]
 /// The pages behind bytes `[offset, offset + len)` of `pages` (64 KiB
 /// each), as runs of consecutive slices of one section: each run's first
 /// slice and its length in pages. One look at the page table, which the
@@ -533,6 +738,14 @@ fn runs(pages: &[usize], offset: usize, len: usize) -> Option<Vec<(Slice, usize)
     Some(runs)
 }
 
+/// Whether every page under `[offset, offset + len)` is known (a write that
+/// fails with them known is a host failure).
+#[cfg(windows)]
+pub(crate) fn pages_known(pages: &[usize], offset: usize, len: usize) -> bool {
+    runs(pages, offset, len).is_some()
+}
+
+#[cfg(windows)]
 /// Copies `data` into physical pages, from `offset` bytes into the first,
 /// whether or not they are mapped anywhere (DirectStorage destinations).
 /// One view per run of consecutive pages, not one per page: each view
@@ -554,6 +767,7 @@ pub(crate) fn write_physical(pages: &[usize], offset: usize, data: &[u8]) -> boo
     true
 }
 
+#[cfg(windows)]
 /// Bytes `[offset, offset + len)` of physical pages, writable in place
 /// until dropped: DirectStorage decodes into it instead of a buffer it
 /// would then copy.
@@ -563,6 +777,7 @@ pub(crate) struct PageWindow {
     len: usize,
 }
 
+#[cfg(windows)]
 impl PageWindow {
     pub(crate) fn bytes(&mut self) -> &mut [u8] {
         let (within, len) = (self.within, self.len);
@@ -570,6 +785,7 @@ impl PageWindow {
     }
 }
 
+#[cfg(windows)]
 /// A window on bytes `[offset, offset + len)` of `pages` when they are
 /// consecutive pages of one allocation (how titles usually hand them out);
 /// `None` otherwise (pages of several allocations, out of order, or
@@ -587,15 +803,21 @@ pub(crate) fn page_window(pages: &[usize], offset: usize, len: usize) -> Option<
     })
 }
 
+#[cfg(windows)]
 /// Maps `n` pages at `address`, in place of what is mapped there; null
 /// `pages` unmaps. Returns `address`, or null if a page or the host fails.
-pub extern "system" fn XMemMapPhysicalPages(
+pub extern "win64" fn XMemMapPhysicalPages(
     address: *mut c_void,
     n: usize,
     pages: *const usize,
 ) -> *mut c_void {
     let base = address as usize;
     let mut physical = physical();
+    // Until the pages are mapped again: `unmap` takes whole views away and
+    // maps what stays of them again, and a mapped view is a reservation
+    // until it is committed. A read of title memory in place must not fall
+    // into that gap (`victory_gpu::title_memory_remapping`).
+    let _changing = victory_gpu::title_memory_remapping();
     unmap(&mut physical, base, n * PAGE);
     if pages.is_null() {
         return address;
@@ -627,12 +849,12 @@ pub extern "system" fn XMemMapPhysicalPages(
 }
 
 /// One page at each address; null `pages`, or a page number 0, unmaps
-/// (Grand Theft Auto VI passes 0 for addresses to clear).
-pub extern "system" fn XMemMapPhysicalPagesScatter(
+/// (the title passes 0 for addresses to clear).
+pub extern "win64" fn XMemMapPhysicalPagesScatter(
     addresses: *const *mut c_void,
     n: usize,
     pages: *const usize,
-) -> BOOL {
+) -> Bool {
     if addresses.is_null() {
         return 0;
     }
@@ -655,14 +877,17 @@ pub extern "system" fn XMemMapPhysicalPagesScatter(
     1
 }
 
+#[cfg(windows)]
 /// Maps the physical pages shown at `[from, from + len)` at `to` as well,
 /// in place of what `to` shows; `from` 0 unmaps. The GPU's page-mapping
-/// copies (`victory_gpu`, queue `CopyPageMappingsBatchX`): Grand Theft Auto
-/// VI maps pages into a pool view, then has the GPU map them into its tiled
+/// copies (`victory_gpu`, queue `CopyPageMappingsBatchX`):
+/// the title maps pages into a pool view, then has the GPU map them into its tiled
 /// heap. Page by page; false if a source page is not mapped physical memory.
 pub fn map_alias(to: u64, from: u64, len: u64) -> bool {
     let (to, from, len) = (to as usize, from as usize, len as usize);
     let mut physical = physical();
+    // As in `XMemMapPhysicalPages`: no read in place meets the gap.
+    let _changing = victory_gpu::title_memory_remapping();
     unmap(&mut physical, to, len);
     for k in (0..len).step_by(PAGE) {
         if from == 0 {
@@ -688,6 +913,7 @@ pub fn map_alias(to: u64, from: u64, len: u64) -> bool {
     true
 }
 
+#[cfg(windows)]
 /// Maps `slice` and the slices after it over `[base, base + len)`, which
 /// must lie in one placeholder.
 fn map(physical: &mut Physical, base: usize, len: usize, slice: Slice) -> bool {
@@ -728,10 +954,13 @@ fn map(physical: &mut Physical, base: usize, len: usize, slice: Slice) -> bool {
     }
     // New contents, read-write: the GPU side's copies no longer guard it.
     victory_gpu::title_memory_remapped(base, len);
+    // What the range shows now, for the GPU side's in-place census.
+    victory_gpu::title_memory_view(base, len, slice.section.0 as usize, (slice.index * PAGE) as u64);
     physical.views.insert(base, (len, slice));
     true
 }
 
+#[cfg(windows)]
 /// Commits the section pages a view shows (once per page, whichever view).
 fn commit(base: usize, len: usize) -> bool {
     if on_wine() {
@@ -756,6 +985,7 @@ fn commit(base: usize, len: usize) -> bool {
     false
 }
 
+#[cfg(windows)]
 fn commit_limit_message(
     len: usize,
     error: &std::io::Error,
@@ -780,6 +1010,7 @@ fn commit_limit_message(
     message
 }
 
+#[cfg(windows)]
 /// Returns `[base, base + len)` to placeholders; views reaching past it
 /// are mapped again outside it.
 fn unmap(physical: &mut Physical, base: usize, len: usize) {
@@ -827,6 +1058,267 @@ fn unmap(physical: &mut Physical, base: usize, len: usize) {
     }
 }
 
+/// The pool page behind a title page number, if it is one we hand out.
+#[cfg(target_os = "linux")]
+fn pool_page(number: usize) -> Option<u64> {
+    let n = number.checked_sub(FIRST_PAGE)?;
+    n.is_multiple_of(FRAMES).then_some((n / FRAMES) as u64)
+}
+
+/// The pool pages behind `n` title page numbers; `None` if one is not ours.
+#[cfg(target_os = "linux")]
+fn pool_pages(pages: &[usize]) -> Option<Vec<u64>> {
+    pages.iter().map(|&p| pool_page(p)).collect()
+}
+
+/// The title memory that shows bytes `[offset, offset + len)` of physical
+/// pages `pages` now (block-sized ranges; none for an unknown page): where
+/// a DirectStorage write into them shows (`victory_gpu::title_writes_begin`).
+#[cfg(target_os = "linux")]
+pub(crate) fn shown_ranges(pages: &[usize], offset: usize, len: usize) -> Vec<(usize, usize)> {
+    offset
+        .checked_add(len)
+        .and_then(|end| pages.get(offset / PAGE..end.div_ceil(PAGE)))
+        .and_then(pool_pages)
+        .map_or_else(Vec::new, |pool| victory_loader::linux::vm::pool_shown(&pool))
+}
+
+/// `count` is in and out (pages wanted, pages given); all or nothing here.
+/// The pool grows by what is asked (Grand Theft Auto VI asks for 6.1 GiB at
+/// once); its pages cost memory only once touched.
+#[cfg(target_os = "linux")]
+pub extern "win64" fn XMemAllocatePhysicalPages(
+    flags: u64,
+    count: *mut usize,
+    pages: *mut usize,
+) -> Bool {
+    if count.is_null() || pages.is_null() {
+        return 0;
+    }
+    // SAFETY: checked non-null.
+    let n = unsafe { *count };
+    let mut pool = vec![0u64; n];
+    if n == 0 || n > (1 << 21) || vm::phys_alloc(&mut pool).is_err() {
+        tracing::warn!(n, "XMemAllocatePhysicalPages failed");
+        // SAFETY: checked non-null.
+        unsafe { count.write(0) };
+        return 0;
+    }
+    tracing::debug!(
+        n,
+        flags = format_args!("{flags:#x}"),
+        "XMemAllocatePhysicalPages"
+    );
+    for (i, page) in pool.into_iter().enumerate() {
+        // SAFETY: the title passes room for `n` page numbers.
+        unsafe { pages.add(i).write(FIRST_PAGE + page as usize * FRAMES) };
+    }
+    1
+}
+
+/// The pages' memory goes back to the host at once; views still showing
+/// them read zero.
+#[cfg(target_os = "linux")]
+pub extern "win64" fn XMemFreePhysicalPages(n: usize, pages: *const usize) -> Bool {
+    if pages.is_null() {
+        return 0;
+    }
+    // SAFETY: the title passes `n` page numbers.
+    let pages = unsafe { std::slice::from_raw_parts(pages, n) };
+    let pool: Vec<u64> = pages.iter().filter_map(|&p| pool_page(p)).collect();
+    vm::phys_free(&pool);
+    1
+}
+
+/// Maps `n` pages at `address`, in place of what is mapped there; null
+/// `pages` unmaps. Returns `address`, or null if a page or the host fails.
+#[cfg(target_os = "linux")]
+pub extern "win64" fn XMemMapPhysicalPages(
+    address: *mut c_void,
+    n: usize,
+    pages: *const usize,
+) -> *mut c_void {
+    let (base, Some(len)) = (address as usize, n.checked_mul(PAGE)) else {
+        return std::ptr::null_mut();
+    };
+    if n == 0 {
+        return address;
+    }
+    // No read of title memory in place meets the change
+    // (`victory_gpu::title_memory_remapping`).
+    let _changing = victory_gpu::title_memory_remapping();
+    let result = if pages.is_null() {
+        vm::free(base, len, MEM_DECOMMIT)
+    } else {
+        // SAFETY: the title passes `n` page numbers.
+        let pages = unsafe { std::slice::from_raw_parts(pages, n) };
+        match pool_pages(pages) {
+            Some(pool) => vm::phys_map(base, &pool, PAGE_READWRITE),
+            None => Err(vm::ERROR_INVALID_PARAMETER),
+        }
+    };
+    // The region table keeps its own guards; the GPU side's placed
+    // textures there change with no descriptor written.
+    victory_gpu::title_memory_remapped(base, len);
+    match result {
+        Ok(()) => address,
+        Err(error) => {
+            tracing::warn!(
+                address = format_args!("{base:#x}"),
+                n,
+                error,
+                "XMemMapPhysicalPages failed"
+            );
+            std::ptr::null_mut()
+        }
+    }
+}
+
+/// Maps the physical pages shown at `[from, from + len)` at `to` as well,
+/// in place of what `to` shows; `from` 0 unmaps. The GPU's page-mapping
+/// copies (`victory_gpu`, queue `CopyPageMappingsBatchX`). False if a
+/// source page is not mapped physical memory.
+#[cfg(target_os = "linux")]
+pub fn map_alias(to: u64, from: u64, len: u64) -> bool {
+    let (to, from, len) = (to as usize, from as usize, len as usize);
+    // As in `XMemMapPhysicalPages`.
+    let _changing = victory_gpu::title_memory_remapping();
+    let done = if from == 0 {
+        vm::free(to, len, MEM_DECOMMIT).is_ok()
+    } else {
+        vm::alias(to, from, len).is_ok()
+    };
+    victory_gpu::title_memory_remapped(to, len);
+    done
+}
+
+// DirectStorage's, which is not on Linux yet.
+#[cfg_attr(not(test), allow(dead_code))]
+/// The pool's `memfd` as a file, never closed by us.
+#[cfg(target_os = "linux")]
+fn pool_file() -> Option<std::mem::ManuallyDrop<std::fs::File>> {
+    use std::os::fd::FromRawFd;
+    // SAFETY: the pool's descriptor lives as long as the process; the
+    // `ManuallyDrop` never closes it.
+    vm::phys_fd().map(|fd| std::mem::ManuallyDrop::new(unsafe { std::fs::File::from_raw_fd(fd) }))
+}
+
+// DirectStorage's, which is not on Linux yet.
+#[cfg_attr(not(test), allow(dead_code))]
+/// Copies `data` into physical pages, from `offset` bytes into the first,
+/// whether or not they are mapped anywhere (DirectStorage destinations).
+/// False if a page is unknown or the host fails.
+#[cfg(target_os = "linux")]
+pub(crate) fn write_physical(pages: &[usize], offset: usize, data: &[u8]) -> bool {
+    use std::os::unix::fs::FileExt;
+    let (Some(file), Some(end)) = (pool_file(), offset.checked_add(data.len())) else {
+        return false;
+    };
+    let Some(pool) = pages.get(offset / PAGE..end.div_ceil(PAGE)).and_then(pool_pages) else {
+        return false;
+    };
+    let size = file.metadata().map_or(0, |m| m.len());
+    if pool.iter().any(|&p| (p + 1) * PAGE as u64 > size) {
+        return false;
+    }
+    let (mut within, mut done) = (offset % PAGE, 0);
+    for p in pool {
+        let k = (PAGE - within).min(data.len() - done);
+        let written = file.write_all_at(&data[done..done + k], p * PAGE as u64 + within as u64);
+        // Not through the views: the GPU side's guards on them did not see it.
+        vm::pool_written(&[p]);
+        if written.is_err() {
+            return false;
+        }
+        (within, done) = (0, done + k);
+    }
+    true
+}
+
+/// Whether every page under `[offset, offset + len)` is known (a write that
+/// fails with them known is a host failure).
+#[cfg(target_os = "linux")]
+pub(crate) fn pages_known(pages: &[usize], offset: usize, len: usize) -> bool {
+    offset
+        .checked_add(len)
+        .and_then(|end| pages.get(offset / PAGE..end.div_ceil(PAGE)))
+        .and_then(pool_pages)
+        .is_some()
+}
+
+// DirectStorage's, which is not on Linux yet.
+#[cfg_attr(not(test), allow(dead_code))]
+/// Bytes `[offset, offset + len)` of physical pages, writable in place
+/// until dropped: DirectStorage decodes into it instead of a buffer it
+/// would then copy.
+#[cfg(target_os = "linux")]
+pub(crate) struct PageWindow {
+    at: usize,
+    /// The pool pages shown.
+    pages: std::ops::Range<u64>,
+    mapped: usize,
+    within: usize,
+    len: usize,
+}
+
+#[cfg(target_os = "linux")]
+#[cfg_attr(not(test), allow(dead_code))]
+impl PageWindow {
+    pub(crate) fn bytes(&mut self) -> &mut [u8] {
+        // SAFETY: our own read-write view of `mapped` bytes, alive while
+        // `self` is (other views of the pages only alias them, as the
+        // console's do).
+        unsafe { std::slice::from_raw_parts_mut((self.at + self.within) as *mut u8, self.len) }
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for PageWindow {
+    fn drop(&mut self) {
+        // SAFETY: the view we mapped.
+        unsafe { libc::munmap(self.at as *mut c_void, self.mapped) };
+        // Written outside the title's views, whose guards did not see it.
+        vm::pool_written(&self.pages.clone().collect::<Vec<_>>());
+    }
+}
+
+// DirectStorage's, which is not on Linux yet.
+#[cfg_attr(not(test), allow(dead_code))]
+/// A window on bytes `[offset, offset + len)` of `pages` when they are
+/// consecutive pages of the pool; `None` otherwise (out of order, unknown,
+/// or a host failure), which `write_physical` then handles or reports.
+#[cfg(target_os = "linux")]
+pub(crate) fn page_window(pages: &[usize], offset: usize, len: usize) -> Option<PageWindow> {
+    use std::os::fd::AsRawFd;
+    let file = pool_file()?;
+    let pool = pages.get(offset / PAGE..offset.checked_add(len)?.div_ceil(PAGE)).and_then(pool_pages)?;
+    let first = *pool.first()?;
+    if pool.iter().zip(first..).any(|(&p, want)| p != want)
+        || (first + pool.len() as u64) * PAGE as u64 > file.metadata().ok()?.len()
+    {
+        return None;
+    }
+    let mapped = pool.len() * PAGE;
+    // SAFETY: a fresh shared view of pool pages that exist; we own it.
+    let at = unsafe {
+        libc::mmap(
+            std::ptr::null_mut(),
+            mapped,
+            libc::PROT_READ | libc::PROT_WRITE,
+            libc::MAP_SHARED,
+            file.as_raw_fd(),
+            (first * PAGE as u64) as libc::off_t,
+        )
+    };
+    (at != libc::MAP_FAILED).then(|| PageWindow {
+        at: at as usize,
+        pages: first..first + pool.len() as u64,
+        mapped,
+        within: offset % PAGE,
+        len,
+    })
+}
+
 /// The oldest layout we know; newer titles pass other flag values (Minecraft
 /// 0x20000001) and read the same leading fields.
 #[repr(C)]
@@ -851,31 +1343,64 @@ pub struct WorkingSet {
 // shortcut: all fields are filled whatever the flags ask for, and use is
 // not split by bandwidth class (GPU-optimal use reads 0); track
 // allocations per class if a title budgets from that field.
-pub extern "system" fn XMemGetWorkingSetStatistics(_which: u32, out: *mut WorkingSet) -> BOOL {
+pub extern "win64" fn XMemGetWorkingSetStatistics(_which: u32, out: *mut WorkingSet) -> Bool {
     if out.is_null() {
         return 0;
     }
+    let (gpu_optimal, standard) = victory_gpu::console::current().title_memory();
+    let stats = WorkingSet {
+        title_limit: gpu_optimal + standard - TRANSFERRED.load(Ordering::Relaxed),
+        title_used: process_used(),
+        gpu_optimal_limit: gpu_optimal,
+        ..Default::default()
+    };
+    // What the title is told, logged at the first asking and at every
+    // 1,024th: "used" is all the process has committed, the layer's own
+    // memory and the card's included (27 GB in run 60's gameplay against a
+    // limit of 13.5 GB). A title that budgets its streaming from these two
+    // figures believes it is far over its limit.
+    // shortcut: the figure is not yet the title's own memory alone (its
+    // heaps and the pages it mapped); count those if this line shows the
+    // title asking.
+    static ASKED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let asked = ASKED.fetch_add(1, Ordering::Relaxed);
+    if asked.is_multiple_of(1024) {
+        tracing::info!(
+            asked = asked + 1,
+            which = _which,
+            limit_mb = stats.title_limit >> 20,
+            used_mb = stats.title_used >> 20,
+            "the title asks how much memory it uses"
+        );
+    }
+    // SAFETY: checked non-null; the title passes room for the structure.
+    unsafe { out.write(stats) };
+    1
+}
+
+/// Our process's private commit.
+#[cfg(windows)]
+fn process_used() -> usize {
     let mut counters = PROCESS_MEMORY_COUNTERS {
         cb: size_of::<PROCESS_MEMORY_COUNTERS>() as u32,
         ..Default::default()
     };
     // SAFETY: our own process and a sized structure.
     unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut counters, counters.cb) };
-    let (gpu_optimal, standard) = victory_gpu::console::current().title_memory();
-    let stats = WorkingSet {
-        title_limit: gpu_optimal + standard - TRANSFERRED.load(Ordering::Relaxed),
-        title_used: counters.PagefileUsage,
-        gpu_optimal_limit: gpu_optimal,
-        ..Default::default()
-    };
-    // SAFETY: checked non-null; the title passes room for the structure.
-    unsafe { out.write(stats) };
-    1
+    counters.PagefileUsage
+}
+
+/// Our process's resident memory (`/proc/self/statm`).
+#[cfg(target_os = "linux")]
+fn process_used() -> usize {
+    let statm = std::fs::read_to_string("/proc/self/statm").unwrap_or_default();
+    let pages: usize = statm.split(' ').nth(1).and_then(|n| n.parse().ok()).unwrap_or(0);
+    pages * vm::PAGE
 }
 
 /// Hands title memory (standard, in 2 MiB pages) to the system. The other
 /// transfers involve tools memory, which a retail console has none of.
-pub extern "system" fn XMemTransferMemory(kind: u32, size: usize) -> BOOL {
+pub extern "win64" fn XMemTransferMemory(kind: u32, size: usize) -> Bool {
     const TITLE_TO_SYSTEM: u32 = 0;
     tracing::info!(kind, size, "XMemTransferMemory");
     if size == 0 {
@@ -923,10 +1448,26 @@ mod tests {
     fn query(address: *const c_void) -> BasicInformation {
         // SAFETY: plain data; zero is a valid value.
         let mut info: BasicInformation = unsafe { std::mem::zeroed() };
-        // SAFETY: a pseudo handle needs no closing.
-        let process = unsafe { GetCurrentProcess() };
+        // The current-process pseudo handle.
+        let process = -1isize as Handle;
         assert_eq!(XMemVirtualQuery(process, address, &mut info), 1);
         info
+    }
+
+    /// The host's state and protection of a queried page.
+    fn state(info: &BasicInformation) -> (u32, u32) {
+        #[cfg(windows)]
+        return (info.host.State, info.host.Protect);
+        #[cfg(target_os = "linux")]
+        (info.host.state, info.host.protect)
+    }
+
+    fn release(p: *mut c_void) {
+        #[cfg(windows)]
+        // SAFETY: our own reservation.
+        assert_ne!(unsafe { VirtualFree(p, 0, MEM_RELEASE) }, 0);
+        #[cfg(target_os = "linux")]
+        vm::free(p as usize, 0, MEM_RELEASE).unwrap();
     }
 
     #[test]
@@ -959,39 +1500,35 @@ mod tests {
         assert_eq!(p as usize % (2 * MIB), 0);
         assert!((p as usize) < 1 << 40);
         let info = query(p);
-        assert_eq!(info.host.State, MEM_COMMIT);
-        assert_eq!(info.host.Protect, PAGE_READWRITE);
+        assert_eq!(state(&info), (MEM_COMMIT, PAGE_READWRITE));
         assert_eq!(info.flags & GRAPHICS, GRAPHICS);
         // Write-watched, for the GPU side's copies.
-        let (mut found, mut count, mut granularity) = ([0usize; 4], 4, 0);
-        // SAFETY: room for `count` addresses.
-        let watched = unsafe {
-            windows_sys::Win32::System::Memory::GetWriteWatch(
-                0,
-                p,
-                4 * MIB,
-                found.as_mut_ptr().cast(),
-                &mut count,
-                &mut granularity,
-            )
-        };
-        assert_eq!(watched, 0);
-        // SAFETY: our own reservation.
-        assert_ne!(unsafe { VirtualFree(p, 0, MEM_RELEASE) }, 0);
+        #[cfg(windows)]
+        {
+            let (mut found, mut count, mut granularity) = ([0usize; 4], 4, 0);
+            // SAFETY: room for `count` addresses.
+            let watched = unsafe {
+                windows_sys::Win32::System::Memory::GetWriteWatch(
+                    0,
+                    p,
+                    4 * MIB,
+                    found.as_mut_ptr().cast(),
+                    &mut count,
+                    &mut granularity,
+                )
+            };
+            assert_eq!(watched, 0);
+        }
+        release(p);
         assert_eq!(query(p).flags, 0);
         // No address field: above the 32-bit range and below 2^40, where
-        // the console keeps it.
-        let p = XMemVirtualAlloc(
-            std::ptr::null_mut(),
-            16 << 30,
-            MEM_RESERVE,
-            GRAPHICS,
-            PAGE_NOACCESS,
-        );
+        // the console keeps it. (Smaller on Linux, where the tests run
+        // under an address-space limit.)
+        let big = if cfg!(windows) { 16 << 30 } else { 4 << 30 };
+        let p = XMemVirtualAlloc(std::ptr::null_mut(), big, MEM_RESERVE, GRAPHICS, PAGE_NOACCESS);
         assert!(!p.is_null() && (p as usize) >= 1 << 32, "{p:p}");
-        assert!((p as usize) + (16 << 30) <= 1 << 40, "{p:p}");
-        // SAFETY: our own reservation.
-        assert_ne!(unsafe { VirtualFree(p, 0, MEM_RELEASE) }, 0);
+        assert!((p as usize) + big <= 1 << 40, "{p:p}");
+        release(p);
     }
 
     #[test]
@@ -1015,6 +1552,7 @@ mod tests {
         assert_eq!(std::mem::offset_of!(WorkingSet, gpu_optimal_limit), 0x28);
     }
 
+    #[cfg(windows)]
     #[test]
     fn commit_limit_report_includes_request_and_system_commit() {
         let error = std::io::Error::from_raw_os_error(ERROR_COMMITMENT_LIMIT as i32);
@@ -1081,9 +1619,9 @@ mod tests {
             XMemMapPhysicalPages(at(a, 1), 1, std::ptr::null()),
             at(a, 1)
         );
-        assert_eq!(query(at(a, 1)).host.State, MEM_RESERVE);
-        assert_eq!(query(a).host.State, MEM_COMMIT);
-        assert_eq!(query(at(a, 2)).host.State, MEM_COMMIT);
+        assert_eq!(state(&query(at(a, 1))).0, MEM_RESERVE);
+        assert_eq!(state(&query(a)).0, MEM_COMMIT);
+        assert_eq!(state(&query(at(a, 2))).0, MEM_COMMIT);
         // SAFETY: still mapped.
         assert_eq!(unsafe { at(a, 2).cast::<u8>().read() }, 7);
 
@@ -1100,18 +1638,70 @@ mod tests {
             XMemMapPhysicalPagesScatter(addresses.as_ptr(), 1, [0usize].as_ptr()),
             1
         );
-        assert_eq!(query(at(a, 1)).host.State, MEM_RESERVE);
+        assert_eq!(state(&query(at(a, 1))).0, MEM_RESERVE);
         // The GPU's page-mapping copy: what `a + 2 pages` shows, at `b`.
         assert!(map_alias(b as u64, at(a, 2) as u64, PAGE as u64));
         // SAFETY: mapped read-write.
         assert_eq!(unsafe { b.cast::<u8>().read() }, 7);
         assert!(map_alias(b as u64, 0, PAGE as u64));
-        assert_eq!(query(b).host.State, MEM_RESERVE);
+        assert_eq!(state(&query(b)).0, MEM_RESERVE);
         assert!(!map_alias(b as u64, at(a, 1) as u64, PAGE as u64));
         assert_eq!(XMemFreePhysicalPages(3, pages.as_ptr()), 1);
         assert_eq!(XMemIsToolsMemAvailable(), 0);
     }
 
+    /// A thread that reads a mapped page in place, as the GPU side reads a
+    /// texture, never meets the moment in which the runtime has taken the
+    /// page's view away to map it again: mapping the same pages at the same
+    /// address unmaps the view and maps a new one, and without the lock the
+    /// reader faults on a page "reserved, never committed" (the crashes of
+    /// runs 71 and 74).
+    #[test]
+    fn a_read_in_place_never_meets_the_gap_of_a_remapping() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let mut pages = [0usize; 3];
+        let mut n = 3;
+        assert_eq!(XMemAllocatePhysicalPages(0, &mut n, pages.as_mut_ptr()), 1);
+        let a = XMemVirtualAlloc(
+            std::ptr::null_mut(),
+            3 * PAGE,
+            MEM_RESERVE | PAGES_64K,
+            0,
+            PAGE_READWRITE,
+        );
+        assert!(!a.is_null());
+        assert_eq!(XMemMapPhysicalPages(a, 3, pages.as_ptr()), a);
+        // SAFETY: mapped read-write.
+        unsafe { a.cast::<u8>().write(1) };
+        let first = a as usize;
+        let stop = std::sync::Arc::new(AtomicBool::new(false));
+        let reader = {
+            let stop = stop.clone();
+            std::thread::spawn(move || {
+                let mut reads = 0u64;
+                while !stop.load(Ordering::Relaxed) {
+                    let _reading = victory_gpu::title_memory_reading();
+                    // SAFETY: the page is mapped whenever no change of
+                    // mapping is under way, and none is while `_reading`
+                    // is held.
+                    assert_eq!(unsafe { (first as *const u8).read_volatile() }, 1);
+                    reads += 1;
+                }
+                reads
+            })
+        };
+        for _ in 0..2000 {
+            // The same pages at the same address: the view goes and comes
+            // back, with the same bytes.
+            assert_eq!(XMemMapPhysicalPages(a, 3, pages.as_ptr()), a);
+        }
+        stop.store(true, Ordering::Relaxed);
+        assert!(reader.join().expect("the reader never faulted") > 0);
+        assert_eq!(XMemMapPhysicalPages(a, 3, std::ptr::null()), a);
+        assert_eq!(XMemFreePhysicalPages(3, pages.as_ptr()), 1);
+    }
+
+    #[cfg(windows)]
     #[test]
     fn mapping_no_pages_changes_nothing() {
         let pages = allocate(2);
@@ -1166,10 +1756,10 @@ mod tests {
 
     /// The bytes of one page, through a view of our own.
     fn page_bytes(page: usize) -> Vec<u8> {
-        let slice = physical().pages.get(&page).cloned().expect("known page");
-        View::map(&slice, 1).expect("mapped").bytes().to_vec()
+        page_window(&[page], 0, PAGE).expect("known page").bytes().to_vec()
     }
 
+    #[cfg(windows)]
     #[test]
     fn runs_group_consecutive_pages_of_one_allocation() {
         let (a, b) = (allocate(3), allocate(1));

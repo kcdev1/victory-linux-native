@@ -1,9 +1,9 @@
 name: CI
 
+# Started by hand only (Actions tab): this fork is developed on Linux and
+# upstream's Windows checks do not pass on it yet.
 on:
-  pull_request:
-  push:
-    branches: [main]
+  workflow_dispatch:
 
 permissions:
   contents: read

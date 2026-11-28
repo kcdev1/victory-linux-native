@@ -202,6 +202,34 @@ impl LoadedImage {
         &self.info
     }
 
+    /// Overwrites `bytes.len()` bytes of the loaded image at `rva` (a
+    /// title patch), keeping the protection.
+    pub fn write_bytes(&self, rva: usize, bytes: &[u8]) -> Result<()> {
+        if !rva
+            .checked_add(bytes.len())
+            .is_some_and(|end| end <= self.info.size_of_image as usize)
+        {
+            bail!("patch at {rva:#x} outside the image");
+        }
+        let at = (self.base() + rva) as *mut u8;
+        let mut old = 0;
+        // SAFETY: inside the image, checked above.
+        let size = bytes.len();
+        let ok = unsafe { VirtualProtect(at as *const c_void, size, PAGE_READWRITE, &mut old) };
+        if ok == 0 {
+            bail!(
+                "VirtualProtect(patch at {rva:#x}) failed: {}",
+                std::io::Error::last_os_error()
+            );
+        }
+        // SAFETY: inside the image, now writable.
+        unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), at, bytes.len()) };
+        let mut ignored = 0;
+        // SAFETY: restoring the protection we just changed.
+        unsafe { VirtualProtect(at as *const c_void, bytes.len(), old, &mut ignored) };
+        Ok(())
+    }
+
     /// Address of an export of the image, if it has one by that name.
     pub fn export(&self, name: &str) -> Option<usize> {
         let name = CString::new(name).ok()?;
@@ -320,7 +348,7 @@ impl LoadedImage {
     unsafe fn tls_callbacks(&self, reason: u32, reserved: *mut c_void) {
         let Some(tls) = &self.info.tls else { return };
         for &rva in &tls.callback_rvas {
-            type TlsCallback = unsafe extern "system" fn(*mut c_void, u32, *mut c_void);
+            type TlsCallback = unsafe extern "win64" fn(*mut c_void, u32, *mut c_void);
             // SAFETY: the RVA came from the image's own TLS directory.
             let callback: TlsCallback = unsafe { std::mem::transmute(self.base() + rva as usize) };
             // SAFETY: the caller guarantees imports are bound.
@@ -373,7 +401,7 @@ impl LoadedImage {
         if !dll_main || !self.info.is_dll() || self.info.entry_rva == 0 {
             return None;
         }
-        type DllMain = unsafe extern "system" fn(*mut c_void, u32, *mut c_void) -> i32;
+        type DllMain = unsafe extern "win64" fn(*mut c_void, u32, *mut c_void) -> i32;
         // SAFETY: the entry RVA came from the original image header.
         let main: DllMain =
             unsafe { std::mem::transmute(self.base() + self.info.entry_rva as usize) };
@@ -409,7 +437,7 @@ impl LoadedImage {
                 // SAFETY: forwarded from the caller of `spawn_main`.
                 unsafe { self.run_tls_callbacks(DLL_PROCESS_ATTACH) };
                 crate::threads::attached(self.base());
-                type Entry = unsafe extern "system" fn(*mut c_void) -> u32;
+                type Entry = unsafe extern "win64" fn(*mut c_void) -> u32;
                 // SAFETY: the entry RVA came from the original image header.
                 let entry: Entry =
                     unsafe { std::mem::transmute(self.base() + self.info.entry_rva as usize) };

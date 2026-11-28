@@ -5,6 +5,7 @@
 
 mod census;
 mod inspect;
+mod prebuild;
 mod run;
 mod shader;
 mod translate;
@@ -72,7 +73,8 @@ enum Command {
     Translate {
         paths: Vec<PathBuf>,
         /// Check emitted DXIL with dxil.dll's validator (`VICTORY_DXIL`,
-        /// else the newest Windows SDK's).
+        /// else the newest Windows SDK's; on Linux, DXC's libdxil.so at
+        /// `VICTORY_DXIL`).
         #[arg(long)]
         validate: bool,
         /// Also create a host D3D12 pipeline for each emitted shader.
@@ -84,6 +86,61 @@ enum Command {
         /// Worker threads (default: every logical core).
         #[arg(long)]
         jobs: Option<usize>,
+        /// Translate every container into this shader cache folder (the
+        /// runtime's `<cache>/shaders`) as the runtime would, so a run
+        /// finds the translations made; the other checks are not run. The
+        /// device limits come from the key file the runtime writes there
+        /// (`device-key.txt`), or from --host-max-wave and
+        /// --view-heap-limit. The switches that enter the key are read
+        /// from the environment, as at runtime. No device is opened.
+        #[arg(long, value_name = "DIR")]
+        fill_cache: Option<PathBuf>,
+        /// With --fill-cache: the host's widest wave (32 on NVIDIA).
+        #[arg(long, requires = "fill_cache")]
+        host_max_wave: Option<u32>,
+        /// With --fill-cache: the host view heap's null slot (999999 on
+        /// NVIDIA, whose heaps hold 1,000,000 views).
+        #[arg(long, requires = "fill_cache")]
+        view_heap_limit: Option<u32>,
+        /// With --fill-cache: fill for this environment's switches even
+        /// where they differ from those the key file records.
+        #[arg(long, requires = "fill_cache")]
+        current_switches: bool,
+        /// With --fill-cache and VICTORY_SHADER_CACHE_KEY=output: replace
+        /// entries another build made that translate to other bytes here
+        /// (else the fill keeps them and fails: such a change needs a new
+        /// TRANSLATOR_VERSION).
+        #[arg(long, requires = "fill_cache")]
+        accept_changed_output: bool,
+    },
+    /// The pipeline prebuild from the recipes past runs recorded
+    /// (`VICTORY_PREBUILD_RECORD`); for now only its offline check.
+    Prebuild {
+        /// Check without the GPU whether each recipe gives its host
+        /// pipeline: its containers there, their translations in the
+        /// shader cache as this build keys them (run the build that will
+        /// run the title), its state decoded, its key computed again (and
+        /// found in the early list), its root signature rebuilt (by
+        /// vkd3d-proton's library at `VICTORY_VKD3D` on Linux). Nothing is
+        /// translated or written.
+        #[arg(long)]
+        check: bool,
+        /// Recipe files (default: every `recipes-*.bin` in the cache's
+        /// `pipelines` folder).
+        recipes: Vec<PathBuf>,
+        /// The cache folder, holding `shaders` and `pipelines` (default:
+        /// the configured cache, as `run` uses).
+        #[arg(long)]
+        cache: Option<PathBuf>,
+        /// Look translations up as the runtime that wrote the shader
+        /// cache's key file keys them (its translator build or version),
+        /// not as this build: a check from another build than the one that
+        /// ran (this build's key layout is assumed).
+        #[arg(long)]
+        as_key_file: bool,
+        /// Name every recipe that is not described.
+        #[arg(long)]
+        list: bool,
     },
     /// Prepare, map and bind a title executable; with --execute, run it.
     Run {
@@ -97,13 +154,66 @@ enum Command {
         /// Actually start the title. Without it, stop after binding.
         #[arg(long)]
         execute: bool,
-        /// The console model the title sees (device type, memory).
-        #[arg(long, value_enum, default_value_t = Console::SeriesX)]
-        console: Console,
+        /// The console model the title sees (device type, memory budgets,
+        /// display modes); else `VICTORY_CONSOLE`, else Series X.
+        #[arg(long, value_enum)]
+        console: Option<Console>,
         /// Arguments for the title, after `--` (it reads the whole command
         /// line; a title that relaunches itself passes some).
         #[arg(last = true)]
         title_args: Vec<String>,
+    },
+    /// Rebuild frames a diagnostics run captured (`VICTORY_REPLAY_CAPTURE`)
+    /// on the host GPU, without the title, and save what they present as
+    /// PNG (docs/replay.md). Diagnostics builds, Linux.
+    Replay {
+        capture: PathBuf,
+        /// Where PNGs go (default: beside the capture).
+        #[arg(long)]
+        out: Option<PathBuf>,
+        /// The captured frames to replay, `a-b` or comma-separated
+        /// (default: every captured one); frames before them are replayed
+        /// too but not timed or saved.
+        #[arg(long)]
+        frames: Option<String>,
+        /// Also save the render targets those frames write.
+        #[arg(long)]
+        targets: bool,
+        /// Name the command a host list faults or hangs at: each list run
+        /// alone and timed, commands noted, breadcrumbs (slow).
+        #[arg(long)]
+        debug: bool,
+        /// Replay the frames this many times and print each frame's CPU
+        /// and GPU time (the frame report's split) per pass.
+        #[arg(long, default_value_t = 1)]
+        repeat: u32,
+        /// The pass whose frames are saved (default 1); a later one has
+        /// the history of the passes before it.
+        #[arg(long, default_value_t = 1)]
+        save_pass: u32,
+        /// Keep VICTORY_RELAY and VICTORY_LATE_WAIT as the environment has
+        /// them (the launcher turns the relay on); without it the replay
+        /// submits synchronously, the same way every time.
+        #[arg(long)]
+        late: bool,
+        /// Leave out the capture's snapshots of the textures the GPU wrote
+        /// before the frames (targets, depth, caches): the frames start
+        /// from cleared ones, as with older captures.
+        #[arg(long)]
+        no_snapshot: bool,
+        /// Replay nothing: print records `a-b` of the capture, the objects
+        /// and memory they name, and what of their submissions names freed
+        /// objects or memory no object holds (no GPU needed).
+        #[arg(long)]
+        inspect: Option<String>,
+        /// With `--inspect`: also every record that writes or waits for a
+        /// value at these addresses (hex, comma-separated).
+        #[arg(long)]
+        writes: Option<String>,
+        /// The shader cache folder (default: the configured cache's, as
+        /// `run` uses).
+        #[arg(long)]
+        cache: Option<PathBuf>,
     },
     /// Show the resolved configuration and check it.
     Config,
@@ -152,7 +262,43 @@ fn main() -> Result<()> {
             pipelines,
             list,
             jobs,
-        } => translate::run(paths, validate, pipelines, list, jobs),
+            fill_cache,
+            host_max_wave,
+            view_heap_limit,
+            current_switches,
+            accept_changed_output,
+        } => {
+            if let Some(dir) = fill_cache {
+                anyhow::ensure!(!validate && !pipelines && !list, "--fill-cache runs alone");
+                return translate::fill_cache(
+                    paths,
+                    &dir,
+                    (host_max_wave, view_heap_limit),
+                    current_switches,
+                    accept_changed_output,
+                    jobs,
+                );
+            }
+            // `VICTORY_VIEW_LIMIT=<null slot>`: translate as on a host whose view heap is capped
+            if let Some(n) = std::env::var("VICTORY_VIEW_LIMIT").ok().and_then(|v| v.parse().ok()) {
+                victory_shader::emit::set_view_heap_limit(n);
+            }
+            // `VICTORY_HOST_WAVE=32`: translate as for a GPU whose waves are at most 32 lanes
+            if let Some(n) = std::env::var("VICTORY_HOST_WAVE").ok().and_then(|v| v.parse().ok()) {
+                victory_shader::emit::set_host_max_wave(n);
+            }
+            translate::run(paths, validate, pipelines, list, jobs)
+        }
+        Command::Prebuild {
+            check,
+            recipes,
+            cache,
+            as_key_file,
+            list,
+        } => {
+            anyhow::ensure!(check, "prebuild has only --check for now");
+            prebuild::check(recipes, cache, as_key_file, list)
+        }
         Command::Run {
             exe,
             unimplemented,
@@ -161,8 +307,95 @@ fn main() -> Result<()> {
             console,
             title_args: _,
         } => run::run(&exe, unimplemented, strict, execute, console),
+        Command::Replay {
+            capture,
+            out,
+            frames,
+            targets,
+            debug,
+            repeat,
+            save_pass,
+            late,
+            no_snapshot,
+            inspect,
+            writes,
+            cache,
+        } => match inspect {
+            Some(records) => inspect_capture(&capture, &records, writes.as_deref()),
+            None => replay(&capture, out, frames, targets, debug, (repeat, save_pass, late, no_snapshot), cache),
+        },
         Command::Config => show_config(),
     }
+}
+
+#[cfg(all(feature = "diagnostics", target_os = "linux"))]
+fn replay(
+    capture: &std::path::Path,
+    out: Option<PathBuf>,
+    frames: Option<String>,
+    targets: bool,
+    debug: bool,
+    (repeat, save_pass, late, no_snapshot): (u32, u32, bool, bool),
+    cache: Option<PathBuf>,
+) -> Result<()> {
+    let cache = match cache {
+        Some(dir) => dir,
+        None => victory_core::Config::load()?.cache_subdir("shaders")?,
+    };
+    victory_hle::modules::d3d12x::use_shader_cache(cache);
+    let options = victory_gpu::replay::Options {
+        out,
+        frames,
+        targets,
+        debug,
+        repeat: repeat.max(1),
+        save_pass,
+        late,
+        no_snapshot,
+    };
+    // The process ends here, as the title's does: the pipeline workers
+    // stopped, the card waited for, no exit handlers run (they faulted in
+    // the host's shader compiler under a worker still compiling).
+    let code = match victory_gpu::replay::run(capture, &options) {
+        Ok(()) => 0,
+        Err(e) => {
+            eprintln!("Error: {e}");
+            1
+        }
+    };
+    victory_gpu::replay::end(code)
+}
+
+#[cfg(all(feature = "diagnostics", target_os = "linux"))]
+fn inspect_capture(capture: &std::path::Path, records: &str, writes: Option<&str>) -> Result<()> {
+    let writes: Vec<u64> = writes
+        .unwrap_or_default()
+        .split(',')
+        .filter(|w| !w.trim().is_empty())
+        .map(|w| u64::from_str_radix(w.trim().trim_start_matches("0x"), 16))
+        .collect::<Result<_, _>>()
+        .map_err(|e| anyhow::anyhow!("--writes: {e}"))?;
+    let report = victory_gpu::replay::inspect(capture, records, &writes).map_err(anyhow::Error::msg)?;
+    print!("{report}");
+    Ok(())
+}
+
+#[cfg(not(all(feature = "diagnostics", target_os = "linux")))]
+fn inspect_capture(_: &std::path::Path, _: &str, _: Option<&str>) -> Result<()> {
+    anyhow::bail!("replay needs a Linux build with diagnostics (--features diagnostics)")
+}
+
+#[cfg(not(all(feature = "diagnostics", target_os = "linux")))]
+fn replay(
+    _: &std::path::Path,
+    _: Option<PathBuf>,
+    _: Option<String>,
+    _: bool,
+    _: bool,
+    _: (u32, u32, bool, bool),
+    _: Option<PathBuf>,
+) -> Result<()> {
+    anyhow::bail!("replay needs a Linux build with diagnostics (--features diagnostics)")
 }
 
 fn show_config() -> Result<()> {

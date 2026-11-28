@@ -19,6 +19,9 @@ mod opcodes;
 mod sp3;
 
 pub use fields::{Cache, Dpp, Fields, NULL, Operand, Sdwa, Valu};
+pub use fields::sample_d_g16_on;
+#[cfg(test)]
+pub(crate) use fields::TEST_SAMPLE_D_G16;
 
 use std::collections::BTreeMap;
 
@@ -56,14 +59,54 @@ pub struct Instruction {
     pub opcode: u16,
     /// Every dword of the instruction, including literals and extra dwords.
     pub words: Vec<u32>,
+    /// [`name`] of `encoding` and `opcode`, resolved once at decode time.
+    /// The translator asks about every instruction eight times; the table is
+    /// a binary search.
+    name: Option<&'static str>,
 }
 
 impl Instruction {
     /// AMD's name for the opcode, if it is in our table.
     pub fn name(&self) -> Option<&'static str> {
-        name(self.encoding, self.opcode)
+        self.name
+    }
+
+    /// An instruction made from its parts (an edit of the program), its
+    /// name resolved as at decode time.
+    pub fn new(offset: usize, encoding: Encoding, opcode: u16, words: Vec<u32>) -> Self {
+        Self {
+            offset,
+            encoding,
+            opcode,
+            words,
+            name: name(encoding, opcode),
+        }
+    }
+
+    /// The stand-in for region `id` of a program that the host runs
+    /// another way ([`HOSTED`], `crate::ir::Hosted`). Its word is a
+    /// `v_nop`'s, so that it decodes to a vector instruction without
+    /// operands; the opcode carries the region (`0xff00 | id`).
+    pub fn hosted(offset: usize, id: u8) -> Self {
+        Self {
+            offset,
+            encoding: Encoding::Vop1,
+            opcode: 0xff00 | u16::from(id),
+            words: vec![0x7e00_0000],
+            name: Some(HOSTED),
+        }
+    }
+
+    /// The region a [`Self::hosted`] stand-in is for.
+    pub fn hosted_region(&self) -> Option<u8> {
+        (self.name == Some(HOSTED) && self.opcode >> 8 == 0xff).then_some(self.opcode as u8)
     }
 }
+
+/// The name of the stand-in for a region of a program the host runs
+/// another way than instruction by instruction ([`Instruction::hosted`]):
+/// no machine instruction has it.
+pub const HOSTED: &str = "v_host_region";
 
 /// Decodes every instruction reachable from offset 0, sorted by offset.
 pub fn decode(code: &[u8]) -> Result<Vec<Instruction>, ShaderError> {
@@ -282,11 +325,13 @@ fn instruction(code: &[u8], offset: usize) -> Result<Instruction, ShaderError> {
             _ => return Err(isa(offset, "unknown encoding")),
         }
     };
+    let opcode = opcode as u16;
     Ok(Instruction {
         offset,
         encoding,
-        opcode: opcode as u16,
+        opcode,
         words: (0..len).map(word).collect::<Result<_, _>>()?,
+        name: name(encoding, opcode),
     })
 }
 
@@ -406,6 +451,38 @@ mod tests {
                 (44, 1, "s_endpgm"),
             ]
         );
+    }
+
+    /// belobug 72655937: the address dwords of 2D samples with explicit
+    /// derivatives. `VICTORY_SAMPLE_D_G16=1`: 16-bit derivatives (two per
+    /// dword, each direction its own) in the `_g16` opcodes only, a16
+    /// packing the coordinates and the level (the counts with a16 are those
+    /// of LLVM's gfx10_asm_mimg.s); without it, as before, a16 packs the
+    /// derivatives too and `_g16` does not.
+    #[test]
+    fn image_address_dwords_by_form() {
+        for (op, a16, on, off) in [
+            (0x22u32, false, 6, 6), // image_sample_d
+            (0x22, true, 5, 3),     // image_sample_d, a16
+            (0x23, true, 6, 4),     // image_sample_d_cl, a16
+            (0xA2, false, 4, 6),    // image_sample_d_g16
+            (0xA2, true, 3, 3),     // image_sample_d_g16, a16
+            (0xBB, false, 7, 9),    // image_sample_c_d_cl_o_g16
+            (0x33, true, 7, 5),     // image_sample_d_cl_o, a16
+        ] {
+            let w0 = 0xF000_0000 | (op & 0x7F) << 18 | op >> 7 | 1 << 3 | 1 << 8;
+            for (switch, n) in [(true, on), (false, off)] {
+                TEST_SAMPLE_D_G16.set(Some(switch));
+                // (fields are read when asked for)
+                let d = decode(&bytes(&[w0, u32::from(a16) << 30, S_ENDPGM])).unwrap();
+                let fields = d[0].fields(false);
+                TEST_SAMPLE_D_G16.set(None);
+                let Fields::Image { addr, .. } = fields else {
+                    panic!("{:?}", d[0].name())
+                };
+                assert_eq!(addr, [Operand::Vector { reg: 0, dwords: n }], "{:?} {switch}", d[0].name());
+            }
+        }
     }
 
     #[test]

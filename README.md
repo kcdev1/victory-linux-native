@@ -1,80 +1,172 @@
-# VIctory
+# VIctory, native Linux fork
 
-Runs Grand Theft Auto VI (Xbox Series X|S) natively on Windows, from files
-the user supplies.
+This is a fork of [VIctory](https://github.com/Marvisak/VIctory) that runs
+the Xbox Series build of the title natively on Linux, from files you
+supply. It is maintained by kcdev1.
 
-The title's x86-64 code runs unchanged inside our process; VIctory supplies
-the platform underneath it and converts the title's data, ahead of time where
-it can and on first use where it must (shaders). See
-[docs/architecture.md](docs/architecture.md).
+How it works: the title's x86-64 code runs unchanged inside VIctory's own
+process. VIctory loads the executable with its own PE loader and supplies
+the platform underneath it. Console Direct3D 12 is mapped to host
+Direct3D 12, which is [vkd3d-proton](https://github.com/HansKristian-Work/vkd3d-proton)
+built as native Linux libraries. Console shaders are translated to DXIL
+on first use and cached. The launcher runs all of it inside a
+[bubblewrap](https://github.com/containers/bubblewrap) sandbox with no
+network. Running the title needs no Wine and no Proton (building
+vkd3d-proton needs Wine's `widl` tool). See
+[docs/architecture.md](docs/architecture.md) and
+[docs/linux.md](docs/linux.md).
 
-## Status (2026-11-23)
+**This repository contains no game files, code or assets.** You need your
+own copy of the game. This project is not affiliated with or endorsed by
+the game's developer or publisher, or by Microsoft. It is not an official
+release of upstream VIctory.
 
-**Not playable yet.** The title boots, runs its menus at its own 30 fps and
-loads the world, where rendering fails.
+It is not playable at full speed yet. It is published so that people
+with faster hardware can try it and report what they measure.
 
-| Stage | State |
-|-------|-------|
-| Boot, first-boot screens (accessibility, language, settings, legal) | works, 30 fps |
-| Intro video with sound | works |
-| Start screen, profile and saves | works |
-| Loading into the world (about 50 s) | works |
-| The world (first mission's intro) | reached and runs with indirect draws; its title card renders, the scene after it is still dark; 0.5-1.8 s per frame |
+## Status (2026-11-28)
 
-Tested on one machine: Windows 11, AMD RX 6700 XT.
+Measured on one machine: Arch Linux, NVIDIA RTX 3080 12 GB with its power
+limit set to 200 W, AMD Ryzen 9 9950X3D, NVIDIA driver 620.73.04, Wayland.
+All runs used diagnostics builds, the Series S profile unless a row says
+otherwise (`VICTORY_CONSOLE=series-s`; the launcher's default is Series X),
+render scale 0.5, 1920x1080 and a warm shader cache.
 
-> **Warning.** Entering the world on a real GPU can currently hang it, and
-> Windows then resets the display driver (every monitor goes black for a
-> moment). To look further, use a diagnostics build with
-> `VICTORY_D3D12_WARP=1`, which renders on the software adapter.
+| What | Measured |
+|------|----------|
+| Boot, menus, intro video | work |
+| Loading into the world | world drawn 38-39 s after the start (older builds) |
+| Opening cutscene | plays |
+| Prison cell (first gameplay) | 14.7 fps mean (13.2-15.6), 68 ms a frame, the card busy 59 ms of it (one 125 s run) |
+| Diner (cutscene scene) | 8.5 fps, on an older build. Not timed since |
+| Series X profile (the default) | diner 6.9 fps, cell 7.9 fps until it faults (one 160 s run, see below) |
+| Peak VRAM | 9.3 GB (Series S), 10.6 GB (Series X) |
 
-What each part does today and what it still needs:
+The timed build is this tree without the F1 settings menu. This exact tree
+has not been timed.
 
-| Subsystem | Today | Needs |
-|-----------|-------|-------|
-| Loader | Runs the title's executable and its DLLs in our process; crash reports name the faulting code and are kept in `crashes.log` | – |
-| Runtime services | One signed-in offline user, licences, packages, saves that survive a kill at any step, text entry dialog | Speech is silent; the dialog and relaunch are untested live |
-| Network | Offline by design: the title cannot reach the network | – |
-| Files and streaming | Archives and streamed data read, zlib and BCPack decoded in parallel | Loading is limited by writes into title memory |
-| Input | XInput pads, keyboard, keyboard stand-in pad | Trigger rumble |
-| Audio | Menu, video and loading sound; XMA voices and Opus streams decode | Reverb is silent; Opus results unverified against the title |
-| GPU: menus | Draws, compute and presentation on host D3D12; only changed title memory is copied | Frame pacing drifts on one screen in release builds |
-| GPU: world | Mesh pipelines, shader-written buffers, descriptor lifetimes, indirect execution (arguments clamped), pipelines made by worker threads and kept on disk | Most of the scene is still missing (untranslated shaders drop draws); frames take seconds; real queries, depth bounds, HDR and scaling are missing |
-| Shaders | Console GPU code recompiled to DXIL at first use, cached on disk. Menus: all. World: mesh 8,191 of 8,506, vertex/pixel 10,617 of 12,346, compute 1,643 of 2,539 | 64-bit image atomics, merged geometry stages, the ray-tracing builder's shaders; some compute programs need a GPU with 64-lane waves |
-| Textures | Console tiled layouts and detiling for the modes the title uses | Render-target metadata planes |
-| Series S mode | Runs through the menus to the loading screen | The world, as above |
+In the cell the card is the limit, but only just. In one earlier run with
+card timing on (`VICTORY_CARD_STAMPS=1`), the card worked 57.5-57.8 ms a
+frame: 44.4-44.9 ms on the title's lists for its main queue (VIctory's
+checks and argument clamps run inside them), 6.6 ms on its compute queue
+and 6.2-6.3 ms on VIctory's own sync lists. Raising the power limit from
+150 to 200 W changed the card time by 1-3.5 ms.
 
-## Getting started
+The thread that submits the title's work spends about 55 ms a frame on it
+(55.0 ms in the 125 s run in the table). Unless that work gets shorter, the frame stays
+at about 55 ms or more, about 18 fps at best, however fast the card. It is
+not known how much of the 55 ms waits on the card, so a faster card may
+gain less than that. No faster card or other CPU has been tried.
 
-Requirements: Windows 10/11 x64, a CPU with AVX2, a Direct3D 12 GPU with
-shader model 6.6 (and mesh shaders for the world), Rust (pinned in
-`rust-toolchain.toml`).
+## What is broken
 
-The title also needs several GiB of available Windows commit at startup.
-Check **Committed** under **Task Manager → Performance → Memory**. If
-`crashes.log` reports Windows error 1455, close other applications or increase
-the Windows paging file size, then retry.
+- Speed: about 15 fps in the first room on the card above.
+- Ray tracing does not run. The light the console traces is replaced by
+  estimates: bounce light from the last frame, and reflections held to the
+  ambient light. The menu's EXPERIMENTAL hardware ray tracing makes the
+  picture darker and slower (11.3-11.9 fps in the cell).
+- Some emissive surfaces stay dark, for example the phone's screen on the
+  Series S profile.
+- At some camera cuts one face is black for one frame.
+- Two shader programs are refused on GPUs with 32-lane waves.
+- **The Series X profile, the default, stops in the first room on our
+  card.** In two runs of two it ended with a GPU fault (NVIDIA Xid 13, a
+  compute launch with a zero thread dimension) about 200 frames into the
+  prison cell. The cause is being looked for. Until it is fixed, pick
+  SERIES S in the F1 menu or start with `VICTORY_CONSOLE=series-s` if you
+  hit it, and please report whether your card shows it too.
+- On a 12 GB card the Series X profile runs out of texture room (stand-ins
+  and late textures on faces and posters); Series S does not.
+- Only NVIDIA on Wayland has been tried. AMD and Intel GPUs and X11
+  never were.
+- Only an AMD CPU (Ryzen 9 9950X3D) has been tried. The title uses CPU
+  instructions the console has and Intel CPUs lack (`clzero`, for one).
+  Nothing in this repository emulates them. So on an Intel
+  CPU the title probably crashes at the start. That is read from the code,
+  not tried.
+- Release-build timings and RAM use on Linux have not been measured.
+- The first start of a new build is slow: see [First run](#first-run).
+- There is no frame generation.
+- The Windows build of this fork has not been tested here.
 
-```powershell
-cargo xtask install-hooks                # asset-policy check on every commit
-copy victory.example.toml victory.toml   # then set your paths (outside the repo)
-cargo test --workspace                   # needs no game data
-cargo run -p victory -- config           # check your paths
+## Requirements
+
+- Linux on x86-64, a CPU with AVX2. Only an AMD CPU has been tried; an
+  Intel CPU probably fails (see above).
+- A Wayland session. The launcher does not use X11.
+- bubblewrap with unprivileged user namespaces (Arch allows them; other
+  distributions may not).
+- A Vulkan driver that vkd3d-proton accepts. Tested: NVIDIA 620.73.04,
+  with the `nvidia-uvm` module loaded. 12 GB of VRAM tested; less is
+  untested.
+- SDL3 (`libSDL3.so.0`), libpulse and a PipeWire or PulseAudio socket
+  (or `--no-audio`).
+- To build: rustup (the toolchain is pinned in `rust-toolchain.toml`), gcc,
+  git, and for vkd3d-proton meson, ninja, glslang and `widl` (Wine's IDL
+  compiler; vkd3d-proton's build stops without it).
+- Optional: mingw-w64, with Wine, to compile the clamp (below);
+  `nvidia-smi` (installed with NVIDIA's driver) for the texture budget;
+  python3 for `tools/linux/launcher-test.sh`.
+- Disk: the build output (about 1 GB), the shader cache (about 1 GB for
+  each build, more as it grows) and NVIDIA's shader cache (allowed up to
+  32 GB).
+
+On Arch: `bubblewrap sdl3 vulkan-icd-loader libpulse rustup gcc git meson
+ninja glslang wine` (`widl` comes with `wine` or `wine-staging`), plus
+`mingw-w64-gcc` for the clamp. Package names on other distributions have
+not been checked.
+
+## Build
+
+Downloads happen only in the commands you run yourself. The builds run
+inside `tools/linux/build-sandboxed.sh`: no network, an empty home.
+
+```sh
+git clone https://github.com/kcdev1/victory-linux-native.git victory && cd victory
+rustup toolchain install 1.98.1
+CARGO_HOME=~/sandbox/build/cargo-home cargo fetch --locked
+tools/linux/build-sandboxed.sh . cargo build --release --locked -p victory
 ```
 
-Run the title:
+vkd3d-proton, as native Linux libraries, at the revision every measured
+run used:
 
-```powershell
-cargo build --release -p victory
-target\release\victory.exe run <game dir>\<the title's exe> --execute
+```sh
+git clone https://github.com/HansKristian-Work/vkd3d-proton ~/src/vkd3d-proton
+git -C ~/src/vkd3d-proton checkout 2576c0b4adfae4a76d4c89d8cf5ec4f5ca795cff
+git -C ~/src/vkd3d-proton submodule update --init --recursive
+tools/linux/build-vkd3d-proton.sh ~/src/vkd3d-proton   # installs to ~/.local/vkd3d-proton
 ```
 
-The window caption shows the framerate. Saves, settings and `crashes.log`
-are kept under the data folder (default `%LOCALAPPDATA%\victory\data`), derived
-data under the cache folder.
+The indirect argument clamp: without a clamp every indirect draw is
+dropped. With Wine and mingw-w64 installed, the launcher compiles it once
+with Wine's D3DCompile, inside its own sandbox, and every measured run used
+that. Without them the runtime emits the clamp itself. That path builds
+and passes its tests, but no run of the title on it has been measured.
 
-Input: XInput pads. With none connected the keyboard is a pad while the
-title's window has focus:
+## First run
+
+```sh
+export GAME_DIR=/path/to/your/game     # holds game_scarlett_master.exe and shaders.rpf
+tools/linux/warm.sh release            # optional, NVIDIA: fills the shader cache offline
+tools/linux/victory-sandbox.sh
+```
+
+The first runs of a new build are slow and their timings mean nothing:
+
+- Shaders the cache does not hold are translated while the title runs
+  (30-110 s). `tools/linux/warm.sh` does this before the run, on the CPU,
+  for the launcher's switches.
+- The very first start has no recorded pipelines: they are made during
+  play and draws are dropped meanwhile. The next start makes them before
+  the title starts: about 2 minutes once, then under a second.
+- The texture feedback shaders compile once, about 130 s.
+
+Run it twice and report the second run. More in
+[docs/linux-native.md](docs/linux-native.md), with troubleshooting.
+
+Input: a gamepad connected before the start (there is no hotplug), or the
+keyboard as a pad while the window has focus:
 
 | Keys | Pad |
 |------|-----|
@@ -85,6 +177,111 @@ title's window has focus:
 | F / H | stick clicks |
 | Esc, Tab | Menu, View |
 
+The window's caption and the counter at its top left show the frame rate
+(`VICTORY_FPS_OVERLAY=0` hides the counter).
+
+## The F1 settings menu
+
+F1 in the window opens VIctory's settings over the picture: console
+profile, render scale, the frame-rate counter, experimental ray tracing,
+intro videos, and five picture fixes. While it is open the title gets no
+keys. Changes apply at the next start; RESTART NOW ends the run and the
+launcher starts the title again. The menu's file is untrusted data to the
+launcher: it takes only listed names and values from it. See
+[tools/menu-README.md](tools/menu-README.md).
+
+## The launcher
+
+`tools/linux/victory-sandbox.sh [--no-audio] [--no-pad] [--no-settings] [--shell] [-- <victory args>]`
+(`-h` prints its help).
+
+| Variable | Default | What it is |
+|----------|---------|------------|
+| `GAME_DIR` | required | your copy of the game, read-only at `/game` |
+| `GAME_EXE` | `game_scarlett_master.exe` | the executable in it |
+| `SANDBOX` | `~/sandbox/untrusted` | the sandbox's home, cache, saves and logs; written by untrusted code |
+| `VICTORY_BIN` | `target/release/victory` | the runtime |
+| `VKD3D_LIB` | `~/.local/vkd3d-proton/lib` | native vkd3d-proton |
+| `CLAMP_COMPILE` | `auto` | `1`: compile the clamp with Wine or stop; `0`: use the emitted clamp |
+| `VICTORY_VRAM_CAP_MIB` | from the card | the texture budget (below); `0` is none |
+| `VRAM_RESERVE_MIB` | `3300` | left free by the computed budget |
+| `VK_DRIVER_FILES` | NVIDIA's if present | the Vulkan driver's manifest, under `/usr` or `/etc` |
+| `GPU_TEMP_STOP_C`, `GPU_TEMP_PAUSE_C`, `GPU_TEMP_RESUME_C`, `VRAM_LIMIT_MIB` | unset | the optional watchdog (below) |
+
+The switches a player may change (most are also in the F1 menu):
+
+| Switch | Default | Effect |
+|--------|---------|--------|
+| `VICTORY_CONSOLE` | `series-x` | `series-s`: the Series S profile, about twice as fast on a 12 GB card, about 2 GB less VRAM |
+| `VICTORY_RENDER_SCALE` | `0.5` | the world's size before scaling to the window; empty: the title's own |
+| `VICTORY_DISPLAY_MODE` | `1920x1080` | the one display mode the title sees, e.g. `3840x2160` |
+| `VICTORY_FPS_OVERLAY` | `1` | the frame-rate counter |
+| `VICTORY_HOST_RT` | off | `probes`: experimental hardware ray tracing |
+| `VICTORY_SKIP_BINK` | `0` | `1`: movies that play once end after their first frame |
+| `VICTORY_AMBIENT_GI` | `1` | bounce light from the last frame |
+| `VICTORY_AMBIENT_REFLECT` | `0.5` | reflections held to the ambient light (eyes do not glow) |
+| `VICTORY_TEXTURE_STANDIN` | `1` | a texture not ready yet is drawn blurry, not black |
+| `VICTORY_UAV_DEPTH_GUARD` | `1` | glass and decals write only where they are seen |
+| `VICTORY_SLOT_FOLLOW` | `1` | a buffer binding is remade when its memory moved to another copy |
+| `VICTORY_GPU_FILLED` | `1` | textures the card filled are kept (no mosaic faces) |
+| `VICTORY_PREBUILD` | `wait` | recorded pipelines made before the title starts; `start`, `0` |
+
+The launcher sets about 30 more `VICTORY_*` switches for speed and
+correctness. Each is commented in the launcher and described where the
+runtime reads it. Your own `VICTORY_*`, `VKD3D_*` and `DXVK_*` variables
+pass into the sandbox and win over the defaults.
+
+## Safety
+
+The texture budget (`VICTORY_VRAM_CAP_MIB`) tells VIctory how much video
+memory its texture copies may take: without one it allocates until the card
+is full. The launcher sets it to the card's free memory at the start, less
+`VRAM_RESERVE_MIB` (3300 MiB), so it grows with the card; set
+`VICTORY_VRAM_CAP_MIB` yourself to change it, or to `0` for none.
+It reads the card through `nvidia-smi`, else through the amdgpu driver's
+sysfs files (untested). When neither answers and you did not set the
+variable, the launcher does not start the title. With several cards it
+may read the wrong one (the first NVIDIA card, or the amdgpu device with
+the most VRAM): then set `VICTORY_VRAM_CAP_MIB` yourself.
+
+The watchdog is off unless you set one of its variables, and it needs
+`nvidia-smi`. `VRAM_LIMIT_MIB` stops the title when the card's memory in
+use (all programs) goes over it. `GPU_TEMP_STOP_C` stops it at that
+temperature. `GPU_TEMP_PAUSE_C` with `GPU_TEMP_RESUME_C` pauses it until the
+card has cooled; the menu's restart then also waits for that temperature.
+On the 12 GB card used for testing, the machine went down twice when the
+card's memory was full and once with the GPU at 88.7 C. If your card runs
+hot or your memory is tight, set them, for example
+`GPU_TEMP_STOP_C=85 GPU_TEMP_PAUSE_C=80 GPU_TEMP_RESUME_C=68 VRAM_LIMIT_MIB=<your card's MiB less 1300>`.
+
+The sandbox has no network. Of your files it sees only the game folder
+and the VIctory and vkd3d-proton builds (read-only), and `$SANDBOX`. It gets
+only the GPU and gamepad devices and the Wayland and audio sockets. The
+audio socket also lets the title record from your microphone; `--no-audio`
+leaves it out. Do not run or open anything from `$SANDBOX` outside it.
+
+## Reporting a result
+
+Run the scene twice and report the second run. Please send:
+
+- your GPU, VRAM, driver version, CPU, distribution and kernel;
+- the console profile and render scale, and whether you changed other
+  switches;
+- whether other GPU programs (a browser, say) were open;
+- the lines `tools/linux/report-lines.sh <log>` prints. The launcher prints
+  the log's path. The script strips colours and replaces your home path,
+  user name and host name; read what it prints before you post. It keeps
+  the `VRAM:` line, the shader cache and pipeline prebuild lines, the
+  5-second fps reports and the `frame stats:` lines;
+- a screenshot of the frame-rate counter in a named scene (the prison cell,
+  the diner);
+- on a crash: `tools/linux/report-lines.sh --all
+  $SANDBOX/home/victory-native/data/<title id>/crashes.log`, and on NVIDIA
+  the output of `journalctl -k -b -o cat | grep -i xid` (`-b -1` if the
+  machine restarted since; `-o cat` leaves out your host name).
+
+Open an issue on this repository with them.
+
 ## Commands
 
 ```
@@ -92,11 +289,16 @@ victory inspect <exe|dll> [--imports] [--exports]
 victory census [paths...] [--missing] [--strict]
 victory lib-exports <import.lib> [--list]
 victory shader-info [paths...] [--verbose] [--disasm]
-victory translate [paths...] [--validate] [--pipelines] [--list] [--jobs N]
+victory translate [paths...] [--validate] [--pipelines] [--list] [--jobs N] [--fill-cache DIR]
+victory prebuild --check [recipes...]
 victory run <exe> [--execute] [--unimplemented trap|zero] [--strict]
             [--console series-x|series-s] [-- <title arguments>]
+victory replay <capture> [--out DIR] [--frames a-b]   (diagnostics builds; docs/replay.md)
 victory config
 ```
+
+Run the title through the launcher, not with `victory run` on the host:
+the launcher is what gives it the sandbox, the paths and the switches.
 
 Logging: `VICTORY_LOG=victory_loader=trace,info` (a release build logs
 info and above).
@@ -105,8 +307,9 @@ info and above).
 
 A release build has no debugging aids. Build them in with
 
-```powershell
-cargo build --profile diag -p victory --features diagnostics   # target\diag\victory.exe
+```sh
+tools/linux/build-sandboxed.sh . cargo build --profile diag --locked -p victory --features diagnostics
+VICTORY_BIN=target/diag/victory tools/linux/victory-sandbox.sh
 ```
 
 | Variable | Effect |
@@ -114,23 +317,92 @@ cargo build --profile diag -p victory --features diagnostics   # target\diag\vic
 | `VICTORY_LOG=<target>=debug,...` | debug and trace output |
 | `VICTORY_STACKS=20,60` | every thread's stack at those seconds |
 | `VICTORY_WATCH=<rva>,...` | logs a title u32 when it changes |
-| `VICTORY_KEYS=30:Enter,35:X` | presses keys at those seconds, focus or not |
+| `VICTORY_KEYS=30:Enter,35:X` | presses keys at those seconds, focus or not; also at frames, on file opens, repeated until something happens (`modules/keyscript.rs` has the syntax). Each press is logged with its frame |
+| `VICTORY_FRAME_SPEED=4@1100` | the frame clock ticks 4 times as often as the title asks (at most 16), for the first 1100 frames |
 | `VICTORY_CRASH_SAVE=<rva>:<len>,...` | saves title memory to the cache folder on a crash |
-| `VICTORY_CAPTURE=<dir>` | saves presented frames (powers of two, or `VICTORY_CAPTURE_FRAMES=<list>`) |
+| `VICTORY_CAPTURE=<dir>` | saves presented frames (powers of two, or `VICTORY_CAPTURE_FRAMES=<list>`); inside the sandbox the folder must be under its home |
 | `VICTORY_DUMP_TARGETS=1` | with the two above, saves every render target of those frames |
-| `VICTORY_D3D12_DEBUG=1` | host debug layer |
-| `VICTORY_D3D12_GBV=1` | with the above, GPU-based validation (bad descriptor use reported, not faulted; slow) |
-| `VICTORY_D3D12_DRED=1` | on a GPU failure, the allocation hit and the commands in flight |
-| `VICTORY_SKIP_PIPELINES=<hash>,...` | omit draws and dispatches, including indirect ones, whose pipeline contains a listed 16-digit shader hash |
-| `VICTORY_GPU_TIMING=1` | with the above, each list of a submission run and timed on its own; slow lists logged with their slowest commands |
-| `VICTORY_D3D12_WARP=1` | host device on the software adapter (slow; cannot reset the driver) |
-| `VICTORY_SHADER_LOOP_LIMIT=<n>` | translated shader loops stop after `n` iterations per lane instead of 2^20 (own shader cache entries); if a lower `n` makes world frames much faster, loops hitting the limit are what makes them slow |
-| `VICTORY_AUDIO_CAPTURE=<file.wav>` | records what the title plays (our process only) |
-| `VICTORY_XMA_DUMP=<dir>` | saves the first 32 XMA voices' context and input |
+| `VICTORY_CAPTURE_SHADER=<hash>` | captures the frame a pipeline with that shader is first bound in, and the next |
+| `VICTORY_CARD_STAMPS=1` | times the title's work and VIctory's own on the card, per queue |
+| `VICTORY_PIPELINE_WAIT_MS=24` | the per-frame wait for background pipeline creation (default 500 ms) |
+| `VICTORY_SKIP_PIPELINES=<hash>,...` | omits draws and dispatches whose pipeline holds a listed 16-digit shader hash |
+| `VICTORY_SHADER_SAVE=<dir>` | saves each shader container the title passes, for `victory shader-info --disasm` |
+| `VICTORY_SHADER_LOOP_LIMIT=<n>` | translated shader loops stop after `n` iterations per lane instead of 2^20 |
+| `VICTORY_AUDIO_CAPTURE=<file.wav>` | records what the title plays |
 
-Every build appends crashes and host GPU failures to `crashes.log` in the
-title's data folder.
+Captures and dumps are made from the game's data: keep them out of this
+repository ([docs/asset-policy.md](docs/asset-policy.md)). The host debug
+layer and WARP (`VICTORY_D3D12_DEBUG`, `VICTORY_D3D12_WARP`) do nothing on
+Linux.
 
-## License
+Tests need no game data and no GPU (device tests skip):
 
-GPL-3.0-or-later. See [LICENSE](LICENSE).
+```sh
+tools/linux/build-sandboxed.sh . cargo test --release --locked -p victory-gpu -p victory-shader
+tools/linux/build-sandboxed.sh . bash tools/linux/launcher-test.sh
+```
+
+## Credits
+
+- [VIctory](https://github.com/Marvisak/VIctory) by Marvisak and its
+  contributors is the base of everything here: the loader, the runtime
+  services, the Direct3D 12 back end and the shader translator. About 30
+  of its later pull requests were ported by hand.
+- The native Linux runtime is upstream pull request
+  [#526](https://github.com/Marvisak/VIctory/pull/526), by spider.
+- [fxceless/victory-fork](https://github.com/fxceless/victory-fork) is the
+  renderer work this fork started from (merged twice).
+- Forks whose ideas were re-implemented here, each credited where it is
+  used in the code:
+  [Belobug/VIctory-Belobug-AMD](https://github.com/Belobug/VIctory-Belobug-AMD),
+  [Op-lite/victory-scarlett](https://github.com/Op-lite/victory-scarlett),
+  [clankenjoyer/neptune-fps](https://github.com/clankenjoyer/neptune-fps),
+  [trustno1-coder/VIctory-NVIDIA](https://github.com/trustno1-coder/VIctory-NVIDIA)
+  (with [vitutu1/victory-perf](https://github.com/vitutu1/victory-perf) and
+  [ZigZagBoi1/ScarlettPort](https://github.com/ZigZagBoi1/ScarlettPort), which it credits),
+  [Kemerd/VIctory-NVIDIA-RT](https://github.com/Kemerd/VIctory-NVIDIA-RT),
+  [avatarmanz/VIctory-7900XTX](https://github.com/avatarmanz/VIctory-7900XTX),
+  [daniyalisamuslim-cyber/cgbj-VI](https://github.com/daniyalisamuslim-cyber/cgbj-VI),
+  [DexNom/VIctory](https://github.com/DexNom/VIctory),
+  [shadowdog00/vi-pc-combo](https://github.com/shadowdog00/vi-pc-combo),
+  [PastiiJay/klbf-lab](https://github.com/PastiiJay/klbf-lab),
+  [proneonn/Vertex](https://github.com/proneonn/Vertex).
+- Also read: [Yaekai/victory-scarlett-3070](https://github.com/Yaekai/victory-scarlett-3070),
+  [dfmbrollins/victory-linux-nvidia](https://github.com/dfmbrollins/victory-linux-nvidia),
+  [lobomfz/VIctory-xmem](https://github.com/lobomfz/VIctory-xmem),
+  [rorodev6/victory](https://github.com/rorodev6/victory) (reading it led
+  to a fix in this fork's own indirect budget code),
+  [SnickeredMG/specific-assets-vctry](https://github.com/SnickeredMG/specific-assets-vctry).
+- Tools: [vkd3d-proton](https://github.com/HansKristian-Work/vkd3d-proton)
+  (with dxil-spirv), [bubblewrap](https://github.com/containers/bubblewrap),
+  [SDL3](https://github.com/libsdl-org/SDL), and
+  [Wine](https://www.winehq.org/)'s D3DCompile for the clamp and its `widl`
+  for the vkd3d-proton build.
+- Most of this fork's changes were written with
+  [Claude Code](https://claude.com/claude-code).
+
+## Licence
+
+GPL-3.0-or-later, as upstream. See [LICENSE](LICENSE).
+
+These files came from upstream and hold or follow others' work, with the
+notice in each file:
+
+- `crates/victory-shader/src/gfx10/opcodes.rs`: generated from Mesa's ACO
+  opcode table (Valve, MIT).
+- `crates/victory-formats/src/texture.rs`: follows AMD's address library,
+  addrlib (MIT).
+- `crates/victory-formats/src/xma.rs` and `xma/tables.rs`: follow FFmpeg's
+  WMA Pro decoder and its tables (LGPL-2.1-or-later).
+- `crates/victory-formats/src/bcpack-tables.bin`: the BCPack format's
+  constant tables, kept by upstream's decision
+  ([docs/asset-policy.md](docs/asset-policy.md)).
+
+Left out on purpose: two Windows-only files that the renderer work this
+fork started from carries (`console_insn.rs`, `console_insn_decode.rs`),
+ported from
+[XCL](https://github.com/ivall/xcl), whose licence is GPL-2.0-only and
+cannot be combined with GPL-3.0 code. They are not in this repository. They
+emulated, in the Windows build, console CPU instructions that Intel CPUs
+lack; this fork's Linux runtime never had that emulation (see
+[What is broken](#what-is-broken)).

@@ -9,9 +9,14 @@
 //! | anything else | | an unimplemented-import stub from the loader |
 //!
 //! Resolution order for every import: an implementation in [`modules`],
-//! then the host if [`HostPolicy`] allows that DLL, then `Missing`.
+//! then the host if [`HostPolicy`] allows that DLL, then `Missing`. The
+//! one exception comes first: with `VICTORY_BVH_HOOK` set, the imports of
+//! the title's own `XboxBvhBuilder.dll` resolve to the wrappers of
+//! [`modules::bvh_hook`].
 
 mod host;
+#[cfg(target_os = "linux")]
+mod linux;
 pub mod modules;
 mod registry;
 pub mod runtime;
@@ -46,7 +51,14 @@ impl HleResolver {
 impl ImportResolver for HleResolver {
     fn resolve(&self, dll: &str, symbol: &ImportSymbol) -> Resolution {
         // Ordinal imports look up `#n`.
-        if let Some(address) = registry::lookup(dll, &symbol.to_string()) {
+        let name = symbol.to_string();
+        if let Some(address) = modules::bvh_hook::lookup(dll, &name) {
+            return Resolution::Found {
+                address,
+                provenance: Provenance::Hle,
+            };
+        }
+        if let Some(address) = registry::lookup(dll, &name) {
             return Resolution::Found {
                 address,
                 provenance: Provenance::Hle,

@@ -1,7 +1,7 @@
 //! The console's DirectStorage (`XCRDAPI.dll`): a factory that opens files
 //! and creates request queues and status arrays the title polls. Its
 //! interfaces have grown since 2020 (new interface ids, new slots); the
-//! slots here are the ones Grand Theft Auto VI calls, read from its call
+//! slots here are the ones the title calls, read from its call
 //! sites. Slots nobody has needed yet log their offset.
 //!
 //! Submitted requests of every queue run on one pool of workers, as the
@@ -20,8 +20,10 @@
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::ffi::{CStr, c_char, c_void};
+#[cfg(target_os = "linux")]
+use std::os::unix::fs::FileExt;
+#[cfg(windows)]
 use std::os::windows::fs::FileExt;
-use std::os::windows::io::FromRawHandle;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Condvar, Mutex, MutexGuard, OnceLock};
 
@@ -29,9 +31,11 @@ use victory_formats::bcpack::{self, Tables};
 
 use super::xasync::{E_INVALIDARG, E_NOTIMPL, E_PENDING};
 use super::xgameruntime::{Guid, HRESULT, Methods, Object, S_OK, add_ref, missing, put};
-use crate::{HleModule, hle_export};
+#[cfg(target_os = "linux")]
+use crate::host::host;
+use crate::{HleModule, hle_export, registry};
 
-/// The factory interface Grand Theft Auto VI asks for.
+/// The factory interface the title asks for.
 const FACTORY: Guid = Guid::new(
     0x6295_9d11,
     0xd45f,
@@ -49,7 +53,7 @@ type Out = *mut *mut c_void;
 
 static FACTORY_OBJECT: Object = Object::new("dstorage factory", &FACTORY_VTABLE);
 
-pub extern "system" fn DStorageGetFactory(iid: *const Guid, out: Out) -> HRESULT {
+pub extern "win64" fn DStorageGetFactory(iid: *const Guid, out: Out) -> HRESULT {
     // SAFETY: the title passes a GUID (null tolerated).
     match unsafe { iid.as_ref() } {
         Some(&iid) if iid == FACTORY => {
@@ -82,12 +86,12 @@ impl<T> Instance<T> {
     }
 }
 
-extern "system" fn add_ref_instance<T>(this: *const Instance<T>) -> u32 {
+extern "win64" fn add_ref_instance<T>(this: *const Instance<T>) -> u32 {
     // SAFETY: an instance we created and the title still holds.
     unsafe { &*this }.refs.fetch_add(1, Ordering::Relaxed) + 1
 }
 
-extern "system" fn release<T>(this: *mut Instance<T>) -> u32 {
+extern "win64" fn release<T>(this: *mut Instance<T>) -> u32 {
     // SAFETY: as above.
     let left = unsafe { &*this }.refs.fetch_sub(1, Ordering::AcqRel) - 1;
     if left == 0 {
@@ -102,11 +106,50 @@ fn iid_text(iid: *const Guid) -> String {
     unsafe { iid.as_ref() }.map_or_else(|| "null".into(), Guid::to_string)
 }
 
+/// `HRESULT_FROM_WIN32` of a Windows error code.
+fn hresult(code: u32) -> HRESULT {
+    (0x8007_0000 | (code & 0xffff)) as i32
+}
+
 /// `HRESULT_FROM_WIN32` of a host error.
 fn from_win32(error: &std::io::Error) -> HRESULT {
-    error
-        .raw_os_error()
-        .map_or(E_INVALIDARG, |e| (0x8007_0000 | (e as u32 & 0xffff)) as i32)
+    #[cfg(target_os = "linux")]
+    let code = Some(crate::linux::kernel32_file::win32_error(error));
+    #[cfg(windows)]
+    let code = error.raw_os_error().map(|e| e as u32);
+    code.map_or(E_INVALIDARG, hresult)
+}
+
+/// The title's last error (`GetLastError`).
+fn last_error() -> u32 {
+    #[cfg(target_os = "linux")]
+    return victory_loader::linux::teb::last_error();
+    #[cfg(windows)]
+    // SAFETY: no preconditions.
+    unsafe {
+        windows_sys::Win32::Foundation::GetLastError()
+    }
+}
+
+/// The file behind a handle from `CreateFileW`, which the file now owns.
+#[cfg(windows)]
+fn into_file(handle: *mut c_void) -> std::fs::File {
+    use std::os::windows::io::FromRawHandle;
+    // SAFETY: a handle we just opened and nobody else owns.
+    unsafe { std::fs::File::from_raw_handle(handle) }
+}
+
+/// See the Windows twin: on Linux the handle is our handle table's, so the
+/// file gets a duplicate of its descriptor and the handle is closed.
+#[cfg(target_os = "linux")]
+fn into_file(handle: *mut c_void) -> std::fs::File {
+    use std::os::fd::BorrowedFd;
+    let file = crate::linux::kernel32_file::file(handle).expect("CreateFileW gives a file handle");
+    // SAFETY: the descriptor stays open while `file` holds it.
+    let fd = unsafe { BorrowedFd::borrow_raw(file.fd()) }.try_clone_to_owned();
+    drop(file);
+    host!("kernel32.dll", "CloseHandle": extern "win64" fn(*mut c_void) -> i32)(handle);
+    std::fs::File::from(fd.expect("a free descriptor"))
 }
 
 // The factory.
@@ -114,15 +157,26 @@ fn from_win32(error: &std::io::Error) -> HRESULT {
 type Factory = *const Object;
 
 /// Opens `path` for reading; the file object owns the handle.
-extern "system" fn open_file(_: Factory, path: *const u16, iid: *const Guid, out: Out) -> HRESULT {
+extern "win64" fn open_file(_: Factory, path: *const u16, iid: *const Guid, out: Out) -> HRESULT {
     const GENERIC_READ: u32 = 0x8000_0000;
     const FILE_SHARE_READ: u32 = 1;
     const OPEN_EXISTING: u32 = 3;
     if path.is_null() {
         return E_INVALIDARG;
     }
-    // Goes through `files`, so paths on our virtual drives work too.
-    let handle = super::files::CreateFileW(
+    // What the title's own import is bound to (`files` where it binds it),
+    // so paths on our virtual drives work too.
+    type CreateFileW =
+        extern "win64" fn(*const u16, u32, u32, *const c_void, u32, u32, *mut c_void) -> *mut c_void;
+    static CREATE: OnceLock<usize> = OnceLock::new();
+    let create = *CREATE.get_or_init(|| {
+        registry::lookup("kernel32.dll", "CreateFileW")
+            .or_else(|| crate::host::function("kernel32.dll", "CreateFileW"))
+            .expect("CreateFileW")
+    });
+    // SAFETY: the address of a CreateFileW.
+    let create = unsafe { std::mem::transmute::<usize, CreateFileW>(create) };
+    let handle = create(
         path,
         GENERIC_READ,
         FILE_SHARE_READ,
@@ -137,19 +191,22 @@ extern "system" fn open_file(_: Factory, path: *const u16, iid: *const Guid, out
         String::from_utf16_lossy(std::slice::from_raw_parts(path, len))
     };
     if handle as isize == -1 {
-        let error = std::io::Error::last_os_error();
-        tracing::warn!(path = name, %error, "dstorage: opening a file failed");
-        return from_win32(&error);
+        let error = last_error();
+        tracing::warn!(path = name, error, "dstorage: opening a file failed");
+        return hresult(error);
     }
+    let kept = name.clone();
     tracing::info!(path = name, iid = iid_text(iid), "dstorage: file opened");
-    // SAFETY: a handle we just opened and nobody else owns.
-    let file = unsafe { std::fs::File::from_raw_handle(handle) };
+    #[cfg(feature = "diagnostics")]
+    super::keyscript::opened_with(|| Some(name));
+    let file = into_file(handle);
     let file = Instance::create(Object::new("dstorage file", &FILE_VTABLE), File { file });
+    WALLS_FILES.lock().unwrap_or_else(|e| e.into_inner()).push((file as usize, kept));
     put(out, file)
 }
 
 /// `(capacity, name, iid, out)`.
-extern "system" fn create_status_array(
+extern "win64" fn create_status_array(
     _: Factory,
     capacity: u32,
     name: *const c_char,
@@ -171,7 +228,7 @@ extern "system" fn create_status_array(
 }
 
 /// The queue's description: as in 2020 (source type, capacity, priority,
-/// name), plus a field Grand Theft Auto VI sets to 1.
+/// name), plus a field the title sets to 1.
 #[repr(C)]
 struct QueueDesc {
     source_type: u64,
@@ -181,7 +238,7 @@ struct QueueDesc {
     unknown: u64,
 }
 
-extern "system" fn create_queue(
+extern "win64" fn create_queue(
     _: Factory,
     desc: *const QueueDesc,
     iid: *const Guid,
@@ -216,8 +273,8 @@ extern "system" fn create_queue(
     )
 }
 
-/// Grand Theft Auto VI asks for 32 MiB and stops if this fails.
-extern "system" fn set_staging_buffer_size(_: Factory, size: u32) -> HRESULT {
+/// The title asks for 32 MiB and stops if this fails.
+extern "win64" fn set_staging_buffer_size(_: Factory, size: u32) -> HRESULT {
     tracing::info!(size, "dstorage: staging buffer size");
     if let Some(scheduler) = scheduler() {
         scheduler.lock().staging = u64::from(size);
@@ -281,7 +338,7 @@ type Array = *mut Instance<StatusArray>;
 
 /// The result of the requests before entry `index`: pending, the first
 /// failure, or success.
-extern "system" fn status_result(this: Array, index: u32) -> HRESULT {
+extern "win64" fn status_result(this: Array, index: u32) -> HRESULT {
     // SAFETY: an array we created and the title still holds.
     let entries = &unsafe { &*this }.state.entries;
     entries
@@ -289,9 +346,9 @@ extern "system" fn status_result(this: Array, index: u32) -> HRESULT {
         .map_or(E_INVALIDARG, |e| e.load(Ordering::Acquire))
 }
 
-/// Grand Theft Auto VI polls this (entry 0, a `Sleep(1)` loop) and never
+/// The title polls this (entry 0, a `Sleep(1)` loop) and never
 /// reads the result itself.
-extern "system" fn is_complete(this: Array, index: u32) -> bool {
+extern "win64" fn is_complete(this: Array, index: u32) -> bool {
     status_result(this, index) != E_PENDING
 }
 
@@ -440,6 +497,52 @@ impl Scheduler {
     }
 }
 
+/// The walls trace (`VICTORY_WALLS_TRACE`): 0 or unset: off; 1: a line for
+/// every read request that fails, with its file; 2: for every request (the
+/// list of a launch's reads, by file and offset, is what a launch with the
+/// first room's walls and one without are compared by).
+fn walls_trace() -> u8 {
+    static ON: OnceLock<u8> = OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("VICTORY_WALLS_TRACE").ok().and_then(|v| v.trim().parse::<u8>().ok()).unwrap_or(0)
+    })
+}
+
+/// The files opened, by the address of our file object, with their paths
+/// (for the walls trace: a request names its file by that address).
+static WALLS_FILES: Mutex<Vec<(usize, String)>> = Mutex::new(Vec::new());
+
+/// The walls trace's line for a request that is done.
+fn walls_request(request: &Request, result: &Result<(), HRESULT>, started: std::time::Instant) {
+    let level = walls_trace();
+    if level == 0 || (level == 1 && result.is_ok()) {
+        return;
+    }
+    let file = if request.options & MEMORY_SOURCE != 0 {
+        "memory".to_string()
+    } else {
+        let files = WALLS_FILES.lock().unwrap_or_else(|e| e.into_inner());
+        let source = request.source as usize;
+        files.iter().find(|f| f.0 == source).map_or_else(|| "?".to_string(), |f| f.1.clone())
+    };
+    let hr = match result {
+        Ok(()) => 0,
+        Err(hr) => *hr as u32,
+    };
+    tracing::info!(
+        file,
+        offset = request.offset,
+        source_size = request.source_size,
+        destination_size = request.destination_size,
+        to_pages = request.options & PAGE_DESTINATION != 0,
+        options = format_args!("{:#x}", request.options),
+        ms = started.elapsed().as_millis() as u64,
+        ok = result.is_ok(),
+        hr = format_args!("{hr:#010x}"),
+        "walls trace: a read request is done"
+    );
+}
+
 /// A worker: runs the next read of the most deserving queue.
 fn work(scheduler: &'static Scheduler) {
     let mut lanes = scheduler.lock();
@@ -451,6 +554,7 @@ fn work(scheduler: &'static Scheduler) {
         drop(lanes);
         let started = std::time::Instant::now();
         let result = execute(&job.request);
+        walls_request(&job.request, &result, started);
         lanes = scheduler.lock();
         lanes.finish(&job, result);
         lanes.count(&job, started);
@@ -667,7 +771,7 @@ struct Request {
     source_size: u32,
     /// Compressed size between two decompression stages; unused here.
     intermediate_size: u32,
-    /// Matched by cancellation; Grand Theft Auto VI leaves it 0.
+    /// Matched by cancellation; the title leaves it 0.
     tag: u64,
     name: *const c_char,
 }
@@ -680,7 +784,7 @@ const BCPACK: u64 = 0xf << 1;
 const PAGE_DESTINATION: u64 = 1 << 21;
 const MEMORY_SOURCE: u64 = 1 << 22;
 // Bits 5-20 select a further transform, bit 23 a source in physical pages;
-// Grand Theft Auto VI's packages need neither, so requests with them fail.
+// The title's packages need neither, so requests with them fail.
 
 const PAGE: usize = 64 * 1024;
 
@@ -709,7 +813,7 @@ impl Status {
     }
 }
 
-extern "system" fn enqueue_request(this: QueueRef, request: *const Request) {
+extern "win64" fn enqueue_request(this: QueueRef, request: *const Request) {
     // SAFETY: the title passes its request (null tolerated).
     let Some(&request) = (unsafe { request.as_ref() }) else {
         return;
@@ -717,7 +821,7 @@ extern "system" fn enqueue_request(this: QueueRef, request: *const Request) {
     queue(this, Command::Read(request));
 }
 
-extern "system" fn enqueue_status(this: QueueRef, array: Array, index: u32) {
+extern "win64" fn enqueue_status(this: QueueRef, array: Array, index: u32) {
     // SAFETY: the title passes an array we created (null tolerated).
     let Some(entries) = (unsafe { array.as_ref() }).map(|a| &a.state.entries) else {
         return;
@@ -763,7 +867,7 @@ fn queue(this: QueueRef, command: Command) {
     }
 }
 
-extern "system" fn submit(this: QueueRef) {
+extern "win64" fn submit(this: QueueRef) {
     // SAFETY: as above.
     let id = unsafe { &*this }.state.id;
     let Some(scheduler) = scheduler() else {
@@ -778,8 +882,8 @@ extern "system" fn submit(this: QueueRef) {
 
 /// Ends the queue whatever its reference count: what was not started never
 /// completes, and this returns once the reads already running have
-/// finished. Grand Theft Auto VI calls this, not `Release`.
-extern "system" fn close(this: QueueRef) {
+/// finished. The title calls this, not `Release`.
+extern "win64" fn close(this: QueueRef) {
     // SAFETY: as above.
     close_lane(unsafe { &*this }.state.id);
 }
@@ -928,14 +1032,60 @@ fn read_into(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
         if done == out.len() {
             break Ok(());
         }
-        match file.seek_read(&mut out[done..], request.offset + done as u64) {
+        #[cfg(windows)]
+        let read = file.seek_read(&mut out[done..], request.offset + done as u64);
+        #[cfg(target_os = "linux")]
+        let read = file.read_at(&mut out[done..], request.offset + done as u64);
+        match read {
             Ok(0) => break Err(END_OF_FILE),
             Ok(n) => done += n,
+            // The kernel refused to write the destination: title memory the
+            // GPU side watches, protected again by another thread after
+            // `kernel_will_write` opened it (a read by the kernel takes no
+            // fault for the watch to open). It answered EFAULT, the title
+            // got 0x8007001f and stopped at a breakpoint at world start
+            // (exe+0x22106e0, runs goff2 and small2). Read into a buffer
+            // instead and copy: the copy faults as the watch expects.
+            #[cfg(target_os = "linux")]
+            Err(error) if error.raw_os_error() == Some(libc::EFAULT) => {
+                let n = BOUNCED.fetch_add(1, Ordering::Relaxed) + 1;
+                if n == 1 || n.is_multiple_of(100) {
+                    tracing::warn!(
+                        so_far = n,
+                        offset = request.offset + done as u64,
+                        bytes = out.len() - done,
+                        "dstorage: the kernel could not write the destination; read through a buffer"
+                    );
+                }
+                break bounce(file, request.offset + done as u64, &mut out[done..]);
+            }
             Err(error) => break Err(from_win32(&error)),
         }
     };
     READING.fetch_add(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
     result
+}
+
+/// Reads [`read_into`] took through a buffer ([`bounce`]).
+#[cfg(target_os = "linux")]
+static BOUNCED: AtomicU64 = AtomicU64::new(0);
+
+/// Fills `out` from `file` at `offset` through a buffer of our own, then
+/// copies it: a write by this thread, which the watch on title memory
+/// opens as it opens the title's own.
+#[cfg(target_os = "linux")]
+fn bounce(file: &std::fs::File, offset: u64, out: &mut [u8]) -> Result<(), HRESULT> {
+    let mut buffer = vec![0u8; out.len()];
+    let mut done = 0;
+    while done < buffer.len() {
+        match file.read_at(&mut buffer[done..], offset + done as u64) {
+            Ok(0) => return Err(END_OF_FILE),
+            Ok(n) => done += n,
+            Err(error) => return Err(from_win32(&error)),
+        }
+    }
+    out.copy_from_slice(&buffer);
+    Ok(())
 }
 
 /// Runs `fill` on the destination's first `len` bytes; `fill` returns how
@@ -952,36 +1102,150 @@ fn into_destination(
         // Raw reads land through the kernel, which does not fault into the
         // GPU side's guard on title buffers; open them first.
         victory_gpu::kernel_will_write(request.destination as usize, len);
+        // Under way until filled: no texture there is uploaded half written
+        // (`VICTORY_TEXTURE_WRITE_WAIT`).
+        let _writing = Writing::new(vec![(request.destination as usize, len)]);
         // SAFETY: the title's destination holds `destination_size` bytes, at
         // least `len`, and nothing else writes it until completion.
         let out = unsafe { std::slice::from_raw_parts_mut(request.destination.cast::<u8>(), len) };
         return fill(out).map(drop);
     }
     let offset = (request.page_offset & 0xffff) as usize;
-    // SAFETY: the title passes a page number per 64 KiB of destination,
-    // which holds at least `len` bytes from `offset`.
-    let pages = unsafe {
-        std::slice::from_raw_parts(
-            request.destination.cast::<usize>(),
-            (offset + len).div_ceil(PAGE),
-        )
-    };
+    // The title passes a page number per 64 KiB of destination, which
+    // holds at least `len` bytes from `offset`.
+    let list = request.destination.cast::<usize>().cast_const();
+    // The title memory that shows those pages, under way until written, as
+    // above: a placed texture streamed in shows each block as it is decoded.
+    #[cfg(target_os = "linux")]
+    let _writing = victory_gpu::title_writes_tracked().then(|| {
+        let mut w = Writing::new(super::xmem::shown_ranges(&page_list(list, (offset + len).div_ceil(PAGE)), offset, len));
+        w.pages = Some((list, offset, len));
+        w
+    });
+    into_pages(list, (offset + len).div_ceil(PAGE), offset, len, fill)
+}
+
+/// Title memory a request writes, from before its first byte until it is
+/// dropped after the last (`victory_gpu::title_writes_begin` and `_end`;
+/// nothing unless `VICTORY_TEXTURE_WRITE_WAIT=1`). For physical pages
+/// (`pages`: the title's page list, offset and bytes), the title memory
+/// showing them is looked up again at the end: the title may map them
+/// after the request began, and its textures there are new all the same.
+struct Writing {
+    ranges: Vec<(usize, usize)>,
+    pages: Option<(*const usize, usize, usize)>,
+}
+
+impl Writing {
+    fn new(ranges: Vec<(usize, usize)>) -> Writing {
+        if victory_gpu::title_writes_tracked() {
+            victory_gpu::title_writes_begin(&ranges);
+            Writing { ranges, pages: None }
+        } else {
+            Writing { ranges: Vec::new(), pages: None }
+        }
+    }
+}
+
+impl Drop for Writing {
+    fn drop(&mut self) {
+        if !victory_gpu::title_writes_tracked() {
+            return;
+        }
+        #[cfg(target_os = "linux")]
+        if let Some((list, offset, len)) = self.pages {
+            let now = super::xmem::shown_ranges(&page_list(list, (offset + len).div_ceil(PAGE)), offset, len);
+            let more: Vec<(usize, usize)> = now.into_iter().filter(|r| !self.ranges.contains(r)).collect();
+            victory_gpu::title_memory_written(&more);
+        }
+        victory_gpu::title_writes_end(&self.ranges);
+    }
+}
+
+/// The title's page list of `count` numbers at `list`, as it is now: read
+/// volatile, since the title may still be filling it (upstream #1726).
+fn page_list(list: *const usize, count: usize) -> Vec<usize> {
+    // SAFETY: the title's list holds `count` page numbers.
+    (0..count).map(|k| unsafe { list.add(k).read_volatile() }).collect()
+}
+
+/// Page lists that named page 0 when their request started and were
+/// written once filled (upstream #1726).
+static LATE_LISTS: AtomicU32 = AtomicU32::new(0);
+
+fn into_pages(
+    list: *const usize,
+    count: usize,
+    offset: usize,
+    len: usize,
+    fill: impl FnOnce(&mut [u8]) -> Result<usize, HRESULT>,
+) -> Result<(), HRESULT> {
+    let mut pages = page_list(list, count);
     // Consecutive pages of one allocation (the usual case): written in
     // place through one view.
-    if let Some(mut window) = super::xmem::page_window(pages, offset, len) {
+    if let Some(mut window) = super::xmem::page_window(&pages, offset, len) {
         return fill(window.bytes()).map(drop);
     }
     let mut data = vec![0; len];
     let n = fill(&mut data)?;
-    if super::xmem::write_physical(pages, offset, &data[..n]) {
+    // A page the title has just made, or a view the host refuses for a moment (commit
+    // or address space short while a load maps many at once), can come right a little
+    // later: tried again before the request fails (`VICTORY_DSTORAGE_RETRIES`, default 12,
+    // about 1.5 s in all).
+    static RETRIES: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    let retries = *RETRIES.get_or_init(|| {
+        std::env::var("VICTORY_DSTORAGE_RETRIES").ok().and_then(|v| v.parse().ok()).unwrap_or(12)
+    });
+    // Page number 0 is no page: a list naming it is one the title had not
+    // filled yet. The title writes a request's page list after enqueueing
+    // it, and a queue half full is submitted on its own, so a read can
+    // start first (upstream #1726). Each retry reads the list again.
+    let unfilled = pages.contains(&0);
+    let mut written = super::xmem::write_physical(&pages, offset, &data[..n]);
+    let mut tries = 0;
+    while !written && tries < retries {
+        std::thread::sleep(std::time::Duration::from_millis((2u64 << tries.min(6)).min(128)));
+        tries += 1;
+        pages = page_list(list, count);
+        written = super::xmem::write_physical(&pages, offset, &data[..n]);
+    }
+    if written {
+        if unfilled {
+            let late = LATE_LISTS.fetch_add(1, Ordering::Relaxed) + 1;
+            if late.is_power_of_two() {
+                tracing::info!(late, tries, "dstorage: a page list filled after its request started: written late");
+            }
+        } else if tries > 0 {
+            tracing::info!(offset, len, tries, "dstorage: a destination's physical pages written after a retry");
+        }
         Ok(())
     } else {
+        let known = super::xmem::pages_known(&pages, offset, len);
+        let zero = pages.iter().filter(|&&p| p == 0).count();
+        tracing::warn!(
+            known,
+            unfilled,
+            zero,
+            first = pages.first().copied().unwrap_or(0),
+            last_error = std::io::Error::last_os_error().raw_os_error(),
+            "dstorage: retries used up"
+        );
+        // Said aloud: the title never reads a request's result
+        // (it only polls for completion), so a destination left unwritten
+        // is a model or texture that silently holds whatever its pages
+        // held before.
+        tracing::warn!(
+            offset,
+            len,
+            pages = pages.len(),
+            "dstorage: a destination's physical pages could not be written (unknown page or a host failure); its request fails"
+        );
         Err(E_INVALIDARG)
     }
 }
 
-/// Slots by the 2020 order, which the argument shapes at Grand Theft Auto
-/// VI's call sites match (0x18, 0x20, 0x30 and 0x40 are called).
+/// Slots by the 2020 order, which the argument shapes at
+/// the title's call sites match (0x18, 0x20, 0x30 and 0x40 are called).
 static QUEUE_VTABLE: Methods<12> = Methods([
     missing::<0> as *const (),
     add_ref_instance::<Queue> as *const (),
@@ -1007,7 +1271,6 @@ pub(crate) fn module() -> HleModule {
 
 #[cfg(test)]
 mod tests {
-    use std::os::windows::ffi::OsStrExt;
     use std::time::{Duration, Instant};
 
     use super::*;
@@ -1025,8 +1288,8 @@ mod tests {
     }
 
     fn open(path: &std::path::Path) -> *mut c_void {
-        let wide: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
-        let open: extern "system" fn(*mut c_void, *const u16, *const Guid, Out) -> HRESULT =
+        let wide: Vec<u16> = path.to_str().unwrap().encode_utf16().chain([0]).collect();
+        let open: extern "win64" fn(*mut c_void, *const u16, *const Guid, Out) -> HRESULT =
             call(factory(), 0x20);
         let mut file = std::ptr::null_mut();
         assert_eq!(
@@ -1037,7 +1300,7 @@ mod tests {
     }
 
     fn status_array(capacity: u32) -> *mut c_void {
-        let create: extern "system" fn(
+        let create: extern "win64" fn(
             *mut c_void,
             u32,
             *const c_char,
@@ -1054,7 +1317,7 @@ mod tests {
     }
 
     fn new_queue(source_type: u64) -> *mut c_void {
-        let create: extern "system" fn(*mut c_void, *const QueueDesc, *const Guid, Out) -> HRESULT =
+        let create: extern "win64" fn(*mut c_void, *const QueueDesc, *const Guid, Out) -> HRESULT =
             call(factory(), 0x50);
         let desc = QueueDesc {
             source_type,
@@ -1091,28 +1354,28 @@ mod tests {
     }
 
     fn enqueue(queue: *mut c_void, request: &Request) {
-        let f: extern "system" fn(*mut c_void, *const Request) = call(queue, 0x18);
+        let f: extern "win64" fn(*mut c_void, *const Request) = call(queue, 0x18);
         f(queue, request);
     }
 
     fn enqueue_status(queue: *mut c_void, array: *mut c_void, index: u32) {
-        let f: extern "system" fn(*mut c_void, *mut c_void, u32) = call(queue, 0x20);
+        let f: extern "win64" fn(*mut c_void, *mut c_void, u32) = call(queue, 0x20);
         f(queue, array, index);
     }
 
     fn void(object: *mut c_void, slot: usize) {
-        let f: extern "system" fn(*mut c_void) = call(object, slot);
+        let f: extern "win64" fn(*mut c_void) = call(object, slot);
         f(object);
     }
 
     fn result(array: *mut c_void, index: u32) -> HRESULT {
-        let f: extern "system" fn(*mut c_void, u32) -> HRESULT = call(array, 0x20);
+        let f: extern "win64" fn(*mut c_void, u32) -> HRESULT = call(array, 0x20);
         f(array, index)
     }
 
     /// Polls as the title does, then returns the entry's result.
     fn wait(array: *mut c_void, index: u32) -> HRESULT {
-        let done: extern "system" fn(*mut c_void, u32) -> bool = call(array, 0x18);
+        let done: extern "win64" fn(*mut c_void, u32) -> bool = call(array, 0x18);
         let start = Instant::now();
         while !done(array, index) {
             assert!(start.elapsed() < Duration::from_secs(10), "never completed");
@@ -1143,10 +1406,14 @@ mod tests {
         assert_eq!(std::mem::offset_of!(QueueDesc, unknown), 0x18);
     }
 
+    fn compress_zlib(plain: &[u8]) -> Vec<u8> {
+        miniz_oxide::deflate::compress_to_vec_zlib(plain, 6)
+    }
+
     #[test]
     fn raw_and_zlib_reads_from_a_file() {
         let plain = pattern(300_000);
-        let packed = miniz_oxide::deflate::compress_to_vec_zlib(&plain, 6);
+        let packed = compress_zlib(&plain);
         let mut contents = plain.clone();
         contents.extend_from_slice(&packed);
         let (_dir, file) = file_with(&contents);
@@ -1178,7 +1445,7 @@ mod tests {
     #[test]
     fn memory_sources_inflate_too() {
         let plain = pattern(70_000);
-        let packed = miniz_oxide::deflate::compress_to_vec_zlib(&plain, 6);
+        let packed = compress_zlib(&plain);
         let (queue, array) = (new_queue(1), status_array(1));
         let mut out = vec![0u8; plain.len()];
         let options = ZLIB | MEMORY_SOURCE;
@@ -1232,7 +1499,7 @@ mod tests {
     #[test]
     fn half_a_queue_submits_itself() {
         let (_dir, file) = file_with(&pattern(64));
-        let create: extern "system" fn(*mut c_void, *const QueueDesc, *const Guid, Out) -> HRESULT =
+        let create: extern "win64" fn(*mut c_void, *const QueueDesc, *const Guid, Out) -> HRESULT =
             call(factory(), 0x50);
         let desc = QueueDesc {
             source_type: 0,
@@ -1355,7 +1622,7 @@ mod tests {
     #[test]
     fn zlib_then_bcpack() {
         with_test_tables();
-        let packed = miniz_oxide::deflate::compress_to_vec_zlib(&BC4_STREAM, 6);
+        let packed = compress_zlib(&BC4_STREAM);
         let (_dir, file) = file_with(&packed);
         let (queue, array) = (new_queue(0), status_array(1));
         let mut out = [0u8; 16];
@@ -1442,6 +1709,7 @@ mod tests {
         assert_eq!(out, [0; 16]);
     }
 
+    #[cfg(windows)]
     #[test]
     fn physical_page_destinations() {
         use crate::modules::xmem;
@@ -1484,6 +1752,7 @@ mod tests {
         let seen = unsafe { std::slice::from_raw_parts(mapped.cast::<u8>().add(PAGE - 40), 100) };
         assert_eq!(seen, plain);
     }
+    #[cfg(windows)]
     #[test]
     fn zlib_into_pages_in_place_and_across_allocations() {
         use crate::modules::xmem;
@@ -1497,7 +1766,7 @@ mod tests {
         };
         let (a, b) = (allocate(3), allocate(1));
         let plain = pattern(2 * PAGE + 100);
-        let packed = miniz_oxide::deflate::compress_to_vec_zlib(&plain, 6);
+        let packed = compress_zlib(&plain);
         // One allocation's pages in order (one window), then pages of two
         // (through a buffer), both from 50 bytes into the first.
         let mut destinations = [a.clone(), vec![a[0], a[1], b[0]]];
@@ -1541,5 +1810,62 @@ mod tests {
         }
         assert_eq!(xmem::XMemFreePhysicalPages(3, a.as_ptr()), 1);
         assert_eq!(xmem::XMemFreePhysicalPages(1, b.as_ptr()), 1);
+    }
+
+    #[test]
+    fn zlib_inflate_handles_short_exact_empty_and_bad_streams() {
+        let plain = pattern(65_537);
+        let packed = compress_zlib(&plain);
+
+        // Exact fit.
+        let mut exact = vec![0u8; plain.len()];
+        assert_eq!(inflate(&packed, &mut exact), Ok(plain.len()));
+        assert_eq!(exact, plain);
+
+        // Short stream into a larger buffer passes and returns bytes written;
+        // guard bytes outside the slice passed to `inflate` stay untouched.
+        let mut larger = vec![0xAA; plain.len() + 64];
+        assert_eq!(
+            inflate(&packed, &mut larger[..plain.len() + 32]),
+            Ok(plain.len())
+        );
+        assert_eq!(&larger[..plain.len()], &plain[..]);
+        assert!(larger[plain.len() + 32..].iter().all(|&b| b == 0xAA));
+
+        // Empty valid stream passes for empty or non-empty destinations.
+        let empty = compress_zlib(&[]);
+        assert_eq!(inflate(&empty, &mut []), Ok(0));
+        let mut scratch = [0x55u8; 4];
+        assert_eq!(inflate(&empty, &mut scratch), Ok(0));
+
+        // Oversized stream (destination too small, including empty) fails.
+        let mut small = vec![0u8; plain.len() - 1];
+        assert_eq!(inflate(&packed, &mut small), Err(INVALID_DATA));
+        assert_eq!(inflate(&packed, &mut []), Err(INVALID_DATA));
+
+        // Truncated stream (missing trailer or payload bytes) fails.
+        let mut out = vec![0u8; plain.len()];
+        assert_eq!(
+            inflate(&packed[..packed.len() - 1], &mut out),
+            Err(INVALID_DATA)
+        );
+        assert_eq!(
+            inflate(&packed[..packed.len() / 2], &mut out),
+            Err(INVALID_DATA)
+        );
+        assert_eq!(inflate(&[], &mut out), Err(INVALID_DATA));
+
+        // Corrupt Adler-32 trailer fails.
+        let mut bad_adler = packed.clone();
+        *bad_adler.last_mut().unwrap() ^= 1;
+        assert_eq!(inflate(&bad_adler, &mut out), Err(INVALID_DATA));
+
+        // Corrupt header/payload fails, and subsequent valid inflate on the
+        // same thread still succeeds (verifies thread-local state reset).
+        let mut bad_body = packed.clone();
+        bad_body[2] ^= 0xFF;
+        assert_eq!(inflate(&bad_body, &mut out), Err(INVALID_DATA));
+        assert_eq!(inflate(&packed, &mut out), Ok(plain.len()));
+        assert_eq!(out, plain);
     }
 }

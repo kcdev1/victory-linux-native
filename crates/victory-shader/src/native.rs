@@ -99,6 +99,8 @@ const RECORD_LAYOUT: usize = 0x28;
 const RECORD_USED: usize = 0x30;
 const RECORD_COUNTS: usize = 0x38;
 const ENTRY_SIZE: u64 = 20;
+/// `s0`-`s105`: the SGPRs a program can address (106 on is VCC).
+const SGPRS: u32 = 106;
 const MAX_SEMANTICS: u32 = 32;
 const PS_INPUTS: usize = 0x24;
 const PS_INPUT_COUNT: usize = 0x124;
@@ -165,6 +167,23 @@ pub struct NativeProgram {
 }
 
 impl NativeProgram {
+    /// Changes words of [`Self::code`] (diagnostics, `VICTORY_SHADER_PATCH`:
+    /// [`diagnostic_patches`]); [`Self::patched_code`] then starts from the
+    /// changed code. Fails on a word that is not a whole aligned one of the
+    /// code.
+    pub fn patch_words(&mut self, patches: &[CodePatch]) -> Result<(), ShaderError> {
+        for p in patches {
+            let word = self
+                .code
+                .get_mut(p.at..p.at.saturating_add(4))
+                .filter(|_| p.at.is_multiple_of(4))
+                .ok_or(Malformed("a VICTORY_SHADER_PATCH word outside the code"))?;
+            let old = u32::from_le_bytes([word[0], word[1], word[2], word[3]]);
+            word.copy_from_slice(&((old & !p.clear) | p.set).to_le_bytes());
+        }
+        Ok(())
+    }
+
     /// The code with each render target's export patched for its full
     /// 32-bit format, so exports carry the shader's values unconverted (as
     /// the console does at pipeline creation for that format).
@@ -328,9 +347,15 @@ impl ComputeIo {
         end.unwrap_or(0).max(self.user_sgprs()) + (self.rsrc2 & 1) as u8
     }
 
-    /// Thread id components in v0, v1, v2 (1 to 3).
+    /// Thread id components in v0, v1, v2 (1 to 3). `TIDIG_COMP_CNT` is a
+    /// 2-bit field, but a thread id has only three components: 3 loads x, y
+    /// and z as 2 does, and v3 stays an ordinary VGPR (belobug 765712f4;
+    /// before, v3 was read as a fourth component DXIL does not have).
+    /// `VICTORY_THREAD_ID_THREE=0` gives the old count; the shader cache
+    /// keys on it.
     pub fn thread_id_vgprs(&self) -> u8 {
-        (self.rsrc2 >> 11 & 3) as u8 + 1
+        let field = (self.rsrc2 >> 11 & 3) as u8;
+        if thread_id_three() { field.min(2) + 1 } else { field + 1 }
     }
 
     /// LDS bytes per thread group (512-byte granules).
@@ -407,6 +432,125 @@ pub struct UsedResource {
     pub dwords: u8,
     pub user_data: u8,
     pub slot: u8,
+}
+
+/// `VICTORY_THREAD_ID_THREE=0`: a `TIDIG_COMP_CNT` of 3 gives four thread
+/// id components as before ([`ComputeIo::thread_id_vgprs`]).
+fn thread_id_three() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_THREAD_ID_THREE").is_none_or(|v| v != "0"))
+}
+
+/// One word of a program's code changed before translation: `(word &
+/// !clear) | set` at byte `at` (diagnostics, [`diagnostic_patches`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CodePatch {
+    pub at: usize,
+    pub clear: u32,
+    pub set: u32,
+}
+
+/// Diagnostics, off unless set: `VICTORY_SHADER_PATCH=<hash>:<offset>:<clear>:<set>,...`
+/// (all hexadecimal, `0x` optional) changes one word of the machine code of
+/// the program a container is translated for (its vertex, pixel, compute
+/// or mesh program, as `emit::translate` picks it) before translation, to
+/// see what a part of a shader does to the picture. `<hash>` is the
+/// container's hash as the log names it (`hash=`, the first 16 digits of
+/// its blake3; a prefix matches), `<offset>` the word's byte offset in the
+/// program's code (as `at 0x...` in translation failures and in
+/// disassembly), then the bits cleared and the bits set. Entries that do
+/// not parse are left out. Used by `victory-gpu`'s shader cache (which
+/// keys its entries on the variable) and `victory translate`.
+pub fn diagnostic_patches() -> &'static [(String, CodePatch)] {
+    static PATCHES: std::sync::OnceLock<Vec<(String, CodePatch)>> = std::sync::OnceLock::new();
+    PATCHES.get_or_init(|| {
+        std::env::var("VICTORY_SHADER_PATCH").map_or_else(|_| Vec::new(), |v| parse_patches(&v))
+    })
+}
+
+fn parse_patches(list: &str) -> Vec<(String, CodePatch)> {
+    let hex = |x: &str| {
+        let x = x.trim();
+        u64::from_str_radix(x.strip_prefix("0x").unwrap_or(x), 16).ok()
+    };
+    list.split(',')
+        .filter_map(|entry| {
+            let mut f = entry.split(':');
+            let hash = f.next()?.trim().to_lowercase();
+            let (at, clear, set) = (hex(f.next()?)?, hex(f.next()?)?, hex(f.next()?)?);
+            if f.next().is_some() || hash.is_empty() || hex(&hash).is_none() {
+                return None;
+            }
+            Some((
+                hash,
+                CodePatch {
+                    at: usize::try_from(at).ok()?,
+                    clear: u32::try_from(clear).ok()?,
+                    set: u32::try_from(set).ok()?,
+                },
+            ))
+        })
+        .collect()
+}
+
+/// The [`diagnostic_patches`] for the container whose hash (hexadecimal, as
+/// logged) is `hash`.
+pub fn diagnostic_patches_for(hash: &str) -> Vec<CodePatch> {
+    diagnostic_patches()
+        .iter()
+        .filter(|(h, _)| hash.starts_with(h.as_str()))
+        .map(|(_, p)| *p)
+        .collect()
+}
+
+/// The program a container is translated for: its first vertex, pixel,
+/// compute or mesh program.
+pub fn translated_program(programs: &mut [NativeProgram]) -> Option<&mut NativeProgram> {
+    programs.iter_mut().find(|p| {
+        matches!(
+            p.stage,
+            HwStage::Vs | HwStage::Ps | HwStage::Cs | HwStage::Ms
+        )
+    })
+}
+
+/// `VICTORY_REGISTER_BOUNDS=0`: stage data whose registers lie past the
+/// register files is read as before ([`registers_fit`]).
+fn register_bounds() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_REGISTER_BOUNDS").is_none_or(|v| v != "0"))
+}
+
+/// Registers the stage data names by 8-bit numbers must exist (belobug
+/// 808e9217, 536aa296): resource tracking turns a root parameter's
+/// user-data byte into an SGPR with [`HwStage::user_sgpr`] (8 more for the
+/// merged and mesh stages) and the high half of a root descriptor at one
+/// more, and I/O raising loads a vertex input's channel `c` from
+/// `v[vgpr + c]`. Past the register files those adds overflowed: a panic
+/// in debug builds, a wrapped register that misattributes inputs in
+/// release. A compute program's parameters at or past its user SGPR
+/// count sit in a table in memory ([`crate::spill`]), not in SGPRs.
+fn registers_fit(stage: HwStage, layout: &[RootParam], io: &StageIo) -> Result<(), ShaderError> {
+    let in_memory = |p: &RootParam| match io {
+        StageIo::Cs(cs) => p.user_data >= cs.user_sgprs(),
+        _ => false,
+    };
+    if layout.iter().filter(|p| !in_memory(p)).any(|p| {
+        let first = u32::from(p.user_data) + u32::from(stage.user_sgpr(0));
+        u64::from(first) + u64::from(p.sgprs.max(1)) > u64::from(SGPRS)
+    }) {
+        return Err(Malformed("root parameter outside the SGPRs"));
+    }
+    if let StageIo::Vs { inputs, .. } = io
+        && inputs.iter().any(|i| {
+            i.mask
+                .checked_ilog2()
+                .is_some_and(|last| u32::from(i.vgpr) + last > u32::from(u8::MAX))
+        })
+    {
+        return Err(Malformed("vertex input outside the VGPRs"));
+    }
+    Ok(())
 }
 
 /// The native programs in a `DXIL` part's data; empty for the PC layout.
@@ -502,7 +646,7 @@ fn programs(fssm: &[u8]) -> Result<Vec<NativeProgram>, ShaderError> {
                 user_data: e[16],
                 slot: e[17],
             })
-            .collect();
+            .collect::<Vec<RootParam>>();
         let used = table(RECORD_USED, RECORD_COUNTS + 4)?
             .as_chunks::<{ ENTRY_SIZE as usize }>()
             .0
@@ -540,6 +684,9 @@ fn programs(fssm: &[u8]) -> Result<Vec<NativeProgram>, ShaderError> {
             HwStage::Ms => ms_io(stage_data, u32_at(record, RECORD_LDS)?)?,
             _ => StageIo::None,
         };
+        if register_bounds() {
+            registers_fit(stage, &layout, &io)?;
+        }
         out.push(NativeProgram {
             stage,
             wave64: u32_at(record, RECORD_FLAGS)? & FLAG_WAVE32 == 0,
@@ -841,6 +988,20 @@ mod tests {
             }]
         );
 
+        // belobug 808e9217: parameters must sit in SGPRs the program can
+        // address: s9 plus 97 dwords ends at s105, one more is past it, and
+        // so is a user-data byte past the SGPR file.
+        let entry = FSSM_HEADER + tables as usize;
+        let layout = |blob: &[u8]| native_programs(&part(&[(KIND_NATIVE, &xbch(blob))]));
+        let mut wide = blob.clone();
+        wide[entry + 8..entry + 12].copy_from_slice(&97u32.to_le_bytes());
+        assert_eq!(layout(&wide).unwrap()[0].layout[0].sgprs, 97);
+        wide[entry + 8..entry + 12].copy_from_slice(&98u32.to_le_bytes());
+        assert!(layout(&wide).is_err());
+        let mut far = blob.clone();
+        far[entry + 16] = 0xFF;
+        assert!(layout(&far).is_err());
+
         blob[record + RECORD_COUNTS] = 9;
         assert!(native_programs(&part(&[(KIND_NATIVE, &xbch(&blob))])).is_err());
     }
@@ -958,6 +1119,57 @@ mod tests {
     }
 
     #[test]
+    fn diagnostic_patches_change_one_word_of_the_code() {
+        let list = parse_patches(
+            "0123456789ABCDEF:4:ffff:0x12, 0123:0x8:0:80000000,bad,01:4:1,01:4:1:2:3,:4:1:2",
+        );
+        let at = |at, clear, set| CodePatch { at, clear, set };
+        assert_eq!(
+            list,
+            [
+                ("0123456789abcdef".to_owned(), at(4, 0xFFFF, 0x12)),
+                ("0123".to_owned(), at(8, 0, 0x8000_0000)),
+            ]
+        );
+        let mut p = NativeProgram {
+            stage: HwStage::Cs,
+            wave64: false,
+            vgprs: 1,
+            layout: vec![],
+            used: vec![],
+            io: StageIo::None,
+            code: [0xAAAA_BBBBu32, 0xCCCC_DDDD, 0xEEEE_FFFF]
+                .iter()
+                .flat_map(|w| w.to_le_bytes())
+                .collect(),
+        };
+        p.patch_words(&[at(4, 0xFFFF, 0x12), at(8, 0xFFFF_0000, 0)]).unwrap();
+        assert_eq!(
+            p.code,
+            [0xAAAA_BBBBu32, 0xCCCC_0012, 0x0000_FFFF]
+                .iter()
+                .flat_map(|w| w.to_le_bytes())
+                .collect::<Vec<u8>>()
+        );
+        // Unaligned, or past the code: refused.
+        assert!(p.patch_words(&[at(2, 0, 1)]).is_err());
+        assert!(p.patch_words(&[at(12, 0, 1)]).is_err());
+        assert!(p.patch_words(&[at(usize::MAX - 3, 0, 1)]).is_err());
+    }
+
+    /// belobug 765712f4.
+    #[test]
+    fn thread_id_count_three_is_still_three_components() {
+        // TIDIG_COMP_CNT (bits 11-12) of 3: still x, y and z in v0-v2,
+        // never a fourth component in v3.
+        let cs = ComputeIo {
+            rsrc2: 3 << 11,
+            threads: [4, 4, 4],
+        };
+        assert_eq!(cs.thread_id_vgprs(), 3);
+    }
+
+    #[test]
     fn initialized_sgprs_covers_user_system_and_scratch() {
         // 5 user SGPRs, group ids x and y (s5, s6), no scratch: s0..=s6.
         let cs = ComputeIo {
@@ -1019,5 +1231,82 @@ mod tests {
         let at = FSSM_HEADER + slot(HwStage::Ls);
         bad_record[at..at + 8].copy_from_slice(&u64::MAX.to_le_bytes());
         assert!(native_programs(&part(&[(KIND_NATIVE, &xbch(&bad_record))])).is_err());
+    }
+
+    /// belobug 536aa296.
+    #[test]
+    fn rejects_vertex_inputs_past_the_vgprs() {
+        let vs = fssm(&[(HwStage::Vs, &VS_CODE)]);
+        let e = stage_data_at(&vs, HwStage::Vs);
+        // One input in v252 or v253: x-w of v252 end at v255 and fit; from
+        // v253, w would be v256.
+        let input = |vgpr: u8, mask: u8| {
+            let mut blob = vs.clone();
+            blob[e + VS_INPUT_COUNT..][..4].copy_from_slice(&1u32.to_le_bytes());
+            blob[e + VS_INPUTS..][..5].copy_from_slice(&[0, 0, mask, vgpr, 0]);
+            native_programs(&part(&[(KIND_NATIVE, &xbch(&blob))]))
+        };
+        assert!(input(252, 0xf).is_ok());
+        assert!(input(255, 0x1).is_ok());
+        assert!(input(255, 0).is_ok(), "no channel is loaded");
+        for (vgpr, mask) in [(253, 0xf), (255, 0x2)] {
+            assert!(
+                matches!(
+                    input(vgpr, mask),
+                    Err(Malformed("vertex input outside the VGPRs"))
+                ),
+                "v{vgpr} mask {mask:#x}"
+            );
+        }
+    }
+
+    /// A compute program's parameters past its user SGPRs are in memory
+    /// (`spill.rs`): no SGPR bound applies to them.
+    #[test]
+    fn spilled_compute_parameters_need_no_sgprs() {
+        let p = RootParam {
+            root: RootType::Constants,
+            table_offset_dwords: 0,
+            sgprs: 200,
+            base_register: 0,
+            user_data: 16,
+            slot: 0,
+        };
+        let io = |user_sgprs: u32| {
+            StageIo::Cs(ComputeIo {
+                rsrc2: user_sgprs << 1,
+                threads: [1, 1, 1],
+            })
+        };
+        assert!(registers_fit(HwStage::Cs, &[p], &io(2)).is_ok());
+        assert!(registers_fit(HwStage::Cs, &[p], &io(17)).is_err());
+    }
+
+    #[test]
+    fn rejects_truncated_oversized_and_bad_checksum_xbch_streams() {
+        let plain = fssm(&[(HwStage::Vs, &VS_CODE)]);
+        let good = xbch(&plain);
+        assert_eq!(unpack(&good).unwrap(), plain);
+
+        // Truncated zlib stream (drop last byte, update packed length).
+        let mut truncated = good[..good.len() - 1].to_vec();
+        let new_packed = (truncated.len() - XBCH_HEADER) as u64;
+        truncated[8..16].copy_from_slice(&new_packed.to_le_bytes());
+        assert!(unpack(&truncated).is_err());
+
+        // Stated unpacked size smaller than the inflated output.
+        let mut oversized = good.clone();
+        oversized[16..24].copy_from_slice(&((plain.len() - 1) as u64).to_le_bytes());
+        assert!(unpack(&oversized).is_err());
+
+        // Stated unpacked size larger than the inflated output.
+        let mut underfilled = good.clone();
+        underfilled[16..24].copy_from_slice(&((plain.len() + 1) as u64).to_le_bytes());
+        assert!(unpack(&underfilled).is_err());
+
+        // Corrupt Adler-32 trailer.
+        let mut bad_adler = good.clone();
+        *bad_adler.last_mut().unwrap() ^= 1;
+        assert!(unpack(&bad_adler).is_err());
     }
 }

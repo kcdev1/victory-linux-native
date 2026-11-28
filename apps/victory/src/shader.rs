@@ -113,6 +113,13 @@ pub fn run(paths: Vec<PathBuf>, verbose: bool, disasm: bool) -> Result<()> {
                         for n in &programs {
                             *t.native_stages.entry(n.stage).or_default() += 1;
                             list.push(format!("{:?} {} B", n.stage, n.code.len()));
+                            // The pixel stage's depth order (Z_ORDER, bits 4-5:
+                            // 0 late, 1 early then late, 2 re-Z, 3 early then
+                            // re-Z; DEPTH_BEFORE_SHADER, bit 12: the shader
+                            // runs only for samples that passed the test).
+                            if let victory_shader::native::StageIo::Ps { db_shader_control, .. } = &n.io {
+                                list.push(format!("db_shader_control {db_shader_control:#x}"));
+                            }
                             match gfx10::decode(&n.code) {
                                 Ok(insts) => {
                                     t.decoded += 1;
@@ -125,6 +132,15 @@ pub fn run(paths: Vec<PathBuf>, verbose: bool, disasm: bool) -> Result<()> {
                                         listing
                                             .extend(n.layout.iter().map(|p| format!("    {p:?}")));
                                         listing.extend(n.used.iter().map(|u| format!("    {u:?}")));
+                                        // How the stages link: inputs by
+                                        // `v_interp` attribute, outputs by
+                                        // `exp param`, each to a signature row.
+                                        listing.extend(io_lines(&n.io));
+                                        listing.extend(
+                                            victory_shader::emit::describe_signatures(&container)
+                                                .into_iter()
+                                                .map(|l| format!("    {l}")),
+                                        );
                                         listing.extend(
                                             insts.iter().map(|i| format_instruction(i, n.wave64)),
                                         );
@@ -215,6 +231,26 @@ pub fn run(paths: Vec<PathBuf>, verbose: bool, disasm: bool) -> Result<()> {
         println!("(none found: shaders may sit in compressed or encrypted archives)");
     }
     Ok(())
+}
+
+/// The stage data's inputs and outputs, one per line (a pixel stage's
+/// export patches left out: only their targets).
+fn io_lines(io: &victory_shader::native::StageIo) -> Vec<String> {
+    use victory_shader::native::StageIo;
+    match io {
+        StageIo::Ps { inputs, input_addr, patches, .. } => {
+            let mut out: Vec<_> = inputs.iter().map(|i| format!("    {i:?}")).collect();
+            let mrts: Vec<_> = patches.iter().map(|p| p.mrt).collect();
+            out.push(format!("    input_addr {input_addr:#x} export patches for mrt {mrts:?}"));
+            out
+        }
+        StageIo::Vs { inputs, outputs } => {
+            let ins = inputs.iter().map(|i| format!("    {i:?}"));
+            ins.chain(outputs.iter().map(|o| format!("    {o:?}"))).collect()
+        }
+        StageIo::Ms(ms) => ms.outputs.iter().map(|o| format!("    {o:?}")).collect(),
+        StageIo::Cs(_) | StageIo::None => Vec::new(),
+    }
 }
 
 fn format_instruction(i: &Instruction, wave64: bool) -> String {

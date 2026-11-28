@@ -82,7 +82,7 @@ fn patch(code: &mut [u8], at: usize, thunks: usize) -> usize {
         let c = &code[i..i + LOAD_LEN];
         let rex = c[1];
         let reg = usize::from((c[3] >> 3) & 7) | if rex & 4 != 0 { 8 } else { 0 };
-        // shortcut: a byte match, not a decode. In Grand Theft Auto VI all
+        // shortcut: a byte match, not a decode. In the title all
         // 53,246 hits are instruction starts and none is missed (checked
         // against a full disassembly); decode .text if a title shows one.
         if c[0] == 0x65
@@ -210,7 +210,7 @@ mod tests {
             // SAFETY: our page, made executable to run the patched code.
             unsafe { VirtualProtect(page as _, 4096, PAGE_EXECUTE_READ, &mut old) };
             // SAFETY: the page holds the patched load and a return.
-            let f: extern "system" fn() -> usize = unsafe { std::mem::transmute(page) };
+            let f: extern "win64" fn() -> usize = unsafe { std::mem::transmute(page) };
             assert_eq!(f(), tls_array() + 3 * 8, "REX {rex:#x} ModRM {modrm:#x}");
             // SAFETY: our page again.
             unsafe { VirtualProtect(page as _, 4096, PAGE_READWRITE, &mut old) };

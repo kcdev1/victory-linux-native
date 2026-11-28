@@ -9,12 +9,19 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use crate::object::{self, E_NOTIMPL, FENCE, HRESULT, Iid, Object, S_OK, Table, This, guid};
 use crate::resource::PAGEABLE_IIDS;
 
-pub(crate) const FENCE_IIDS: [Iid; 4] = [
+pub(crate) const FENCE_IIDS: [Iid; 5] = [
     guid(
         0x0a753dcf,
         0xc4d8,
         0x4b91,
         [0xad, 0xf6, 0xbe, 0x5a, 0x60, 0xd9, 0x5a, 0x76],
+    ),
+    // ID3D12Fence1: GetCreationFlags (0x58) is ours already.
+    guid(
+        0x433685fe,
+        0xe22b,
+        0x4ca0,
+        [0xa8, 0xdb, 0xb5, 0xb4, 0xf4, 0xdd, 0x0e, 0x4a],
     ),
     PAGEABLE_IIDS[0],
     PAGEABLE_IIDS[1],
@@ -37,7 +44,7 @@ fn fence<'a>(this: This) -> &'a Fence {
     unsafe { &*this.cast::<Fence>() }
 }
 
-pub(crate) extern "system" fn create(
+pub(crate) extern "win64" fn create(
     _: This,
     initial: u64,
     flags: u32,
@@ -54,6 +61,18 @@ pub(crate) extern "system" fn create(
     object::hand_out(FENCE, fence, iid, &FENCE_IIDS, out)
 }
 
+/// What signals a title event on Linux, where events live in
+/// `victory-hle`'s handle table.
+#[cfg(not(windows))]
+static SET_EVENT: std::sync::OnceLock<fn(usize)> = std::sync::OnceLock::new();
+
+/// Sets what signals a title event handle (Linux: the handle table's
+/// `SetEvent`). Until set, fence events are not signalled.
+#[cfg(not(windows))]
+pub fn on_set_event(set: fn(usize)) {
+    let _ = SET_EVENT.set(set);
+}
+
 fn set_event(event: usize) {
     #[cfg(windows)]
     // SAFETY: the title passed an event handle.
@@ -61,10 +80,13 @@ fn set_event(event: usize) {
         windows_sys::Win32::System::Threading::SetEvent(event as *mut c_void)
     };
     #[cfg(not(windows))]
-    let _ = event;
+    match SET_EVENT.get() {
+        Some(set) => set(event),
+        None => tracing::warn!(event, "no event handle table; fence event not signalled"),
+    }
 }
 
-extern "system" fn query(this: This, iid: *const Iid, out: *mut This) -> HRESULT {
+extern "win64" fn query(this: This, iid: *const Iid, out: *mut This) -> HRESULT {
     object::answer(
         FENCE,
         iid,
@@ -72,13 +94,13 @@ extern "system" fn query(this: This, iid: *const Iid, out: *mut This) -> HRESULT
         out,
     )
 }
-extern "system" fn release(this: This) -> u32 {
+extern "win64" fn release(this: This) -> u32 {
     object::release_boxed::<Fence>(this)
 }
-extern "system" fn completed(this: This) -> u64 {
+pub(crate) extern "win64" fn completed(this: This) -> u64 {
     fence(this).value.load(Ordering::Acquire)
 }
-extern "system" fn set_event_on_completion(this: This, value: u64, event: *mut c_void) -> HRESULT {
+extern "win64" fn set_event_on_completion(this: This, value: u64, event: *mut c_void) -> HRESULT {
     let fence = fence(this);
     let mut waiters = fence.waiters.lock().unwrap_or_else(|e| e.into_inner());
     if fence.value.load(Ordering::Acquire) >= value {
@@ -88,6 +110,18 @@ extern "system" fn set_event_on_completion(this: This, value: u64, event: *mut c
         return S_OK;
     }
     if event.is_null() {
+        // With submissions sent to the card and not waited for
+        // (`crate::host::late`) the signal may be behind them: they are
+        // settled, which sets it.
+        if crate::host::late() {
+            drop(waiters);
+            crate::host::settle_for_fence();
+            if fence.value.load(Ordering::Acquire) >= value {
+                return S_OK;
+            }
+            tracing::warn!(value, "blocking fence wait not implemented");
+            return E_NOTIMPL;
+        }
         // shortcut: a null event means "block until reached"; nothing can
         // reach it while no GPU work runs, so fail instead of hanging.
         tracing::warn!(value, "blocking fence wait not implemented");
@@ -96,7 +130,8 @@ extern "system" fn set_event_on_completion(this: This, value: u64, event: *mut c
     waiters.push((value, event as usize));
     S_OK
 }
-pub(crate) extern "system" fn signal(this: This, value: u64) -> HRESULT {
+/// Moves the fence to `value` and sets the events that waited for it.
+pub(crate) fn set(this: This, value: u64) {
     let fence = fence(this);
     let mut waiters = fence.waiters.lock().unwrap_or_else(|e| e.into_inner());
     fence.value.store(value, Ordering::Release);
@@ -107,14 +142,19 @@ pub(crate) extern "system" fn signal(this: This, value: u64) -> HRESULT {
         }
         !reached
     });
+}
+pub(crate) extern "win64" fn signal(this: This, value: u64) -> HRESULT {
+    set(this, value);
+    // A queue may have waited for it: what it held runs now.
+    crate::queue::release_held(false);
     S_OK
 }
 
-extern "system" fn creation_flags(this: This) -> u32 {
+extern "win64" fn creation_flags(this: This) -> u32 {
     fence(this).flags
 }
 /// Where the value lives (GPU addresses are CPU addresses).
-extern "system" fn gpu_address(this: This) -> u64 {
+extern "win64" fn gpu_address(this: This) -> u64 {
     (&raw const fence(this).value) as u64
 }
 
@@ -133,12 +173,11 @@ static FUNCTIONS: Table<24> = {
     Table(f)
 };
 
-#[cfg(test)]
+#[cfg(all(test, windows))]
 mod tests {
     use super::*;
     use crate::object::slot;
 
-    #[cfg(windows)]
     #[test]
     fn signals_set_waiting_events() {
         use windows_sys::Win32::Foundation::{CloseHandle, WAIT_OBJECT_0};
@@ -146,12 +185,12 @@ mod tests {
 
         let mut f = std::ptr::null();
         assert_eq!(create(std::ptr::null(), 1, 0, &FENCE_IIDS[0], &mut f), S_OK);
-        assert_eq!(slot::<extern "system" fn(This) -> u64>(f, 0x40)(f), 1);
+        assert_eq!(slot::<extern "win64" fn(This) -> u64>(f, 0x40)(f), 1);
         // SAFETY: plain auto-reset event.
         let event = unsafe { CreateEventW(std::ptr::null(), 0, 0, std::ptr::null()) };
         assert!(!event.is_null());
-        let wait = slot::<extern "system" fn(This, u64, *mut c_void) -> HRESULT>(f, 0x48);
-        let signal = slot::<extern "system" fn(This, u64) -> HRESULT>(f, 0x50);
+        let wait = slot::<extern "win64" fn(This, u64, *mut c_void) -> HRESULT>(f, 0x48);
+        let signal = slot::<extern "win64" fn(This, u64) -> HRESULT>(f, 0x50);
         assert_eq!(wait(f, 5, event), S_OK);
         // SAFETY: a valid event.
         assert_ne!(unsafe { WaitForSingleObject(event, 0) }, WAIT_OBJECT_0);
@@ -162,12 +201,32 @@ mod tests {
         // SAFETY: as above.
         assert_eq!(unsafe { WaitForSingleObject(event, 0) }, WAIT_OBJECT_0);
         assert_eq!(wait(f, 9, std::ptr::null_mut()), E_NOTIMPL);
-        // Grand Theft Auto VI reads the value at the fence's address.
-        let at = slot::<extern "system" fn(This) -> u64>(f, 0x60)(f);
+        // The title reads the value at the fence's address.
+        let at = slot::<extern "win64" fn(This) -> u64>(f, 0x60)(f);
         // SAFETY: the fence's value.
         assert_eq!(unsafe { *(at as *const u64) }, 5);
         // SAFETY: ours.
         unsafe { CloseHandle(event) };
-        assert_eq!(slot::<extern "system" fn(This) -> u32>(f, 0x10)(f), 0);
+        assert_eq!(slot::<extern "win64" fn(This) -> u32>(f, 0x10)(f), 0);
+    }
+}
+
+#[cfg(test)]
+mod fence1_tests {
+    use super::*;
+    use crate::object::slot;
+
+    #[test]
+    fn fences_answer_for_fence1() {
+        let mut f = std::ptr::null();
+        assert_eq!(create(std::ptr::null(), 0, 0, &FENCE_IIDS[1], &mut f), S_OK);
+        let mut again = std::ptr::null();
+        assert_eq!(query(f, &FENCE_IIDS[1], &mut again), S_OK);
+        assert_eq!(again, f);
+        // GetCreationFlags.
+        assert_eq!(slot::<extern "win64" fn(This) -> u32>(f, 0x58)(f), 0);
+        let release = slot::<extern "win64" fn(This) -> u32>(f, 0x10);
+        assert_eq!(release(f), 1);
+        assert_eq!(release(f), 0);
     }
 }

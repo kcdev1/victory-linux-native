@@ -29,7 +29,7 @@ pub static IID: Iid = guid(
 );
 
 /// The levels the device answers to, as on PC: `ID3D12Device1` to
-/// `ID3D12Device8`, and `ID3D12Device11`, which Grand Theft Auto VI creates
+/// `ID3D12Device8`, and `ID3D12Device11`, which the title creates
 /// its device as. Each level's table is the one before plus its methods.
 const LEVEL_IIDS: [Iid; 9] = [
     guid(
@@ -94,7 +94,7 @@ pub(crate) fn is_device(iid: *const Iid) -> bool {
 }
 
 /// The interface version these layouts were checked against (2.4). Both
-/// Minecraft (March 2022) and Grand Theft Auto VI (April 2026) pass it.
+/// Minecraft (March 2022) and the title (April 2026) pass it.
 pub const CHECKED_VERSION: u32 = 0x0002_0004;
 
 /// Feature level 12_2, what the console hardware supports.
@@ -125,7 +125,7 @@ pub(crate) fn device() -> This {
 /// Device creation: `(adapter, parameters, iid, out)`. The parameters start
 /// with the interface version; the rest (ring and scratch sizes, features
 /// to leave out) does not matter to us yet.
-pub extern "system" fn create(
+pub extern "win64" fn create(
     _adapter: *const c_void,
     parameters: *const u32,
     iid: *const Iid,
@@ -153,6 +153,10 @@ pub extern "system" fn create(
     if *iid == LEVEL_IIDS[8] {
         NEWER.store(true, std::sync::atomic::Ordering::Relaxed);
     }
+    // `VICTORY_REPLAY_CAPTURE`: from here on the device and what it makes
+    // record what the title asks of them.
+    #[cfg(feature = "diagnostics")]
+    crate::replay::device_created(iid, version);
     object::answer(object::DEVICE, iid, Some(device()), out)
 }
 
@@ -160,7 +164,7 @@ pub extern "system" fn create(
 /// queues then have the newer layouts (two more methods each; see
 /// `list` and `queue`), although the interface version stays 2.4.
 /// shortcut: the creation interface is the only sign of the newer layouts
-/// we have (Grand Theft Auto VI, April 2026, versus Minecraft, March 2022);
+/// we have (the title, April 2026, versus Minecraft, March 2022);
 /// look for a better one if a title breaks the rule.
 static NEWER: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
@@ -169,7 +173,7 @@ pub(crate) fn newer() -> bool {
 }
 
 /// The device, or its DXGI side.
-extern "system" fn query_interface(this: This, iid: *const Iid, out: *mut This) -> HRESULT {
+extern "win64" fn query_interface(this: This, iid: *const Iid, out: *mut This) -> HRESULT {
     let found = if is_device(iid) {
         Some(this)
     } else if object::is(iid, &dxgi::DEVICE_IIDS) {
@@ -197,7 +201,7 @@ const _: () = assert!(size_of::<VirtualMemory>() == 0x20);
 /// `d3d12_xs!D3D12ConfigureVirtualMemoryX`, called before any graphics
 /// allocation. The inputs size console structures we do not have; the
 /// range out is all of user space, since GPU addresses are CPU addresses.
-pub extern "system" fn configure_virtual_memory(config: *mut VirtualMemory) -> HRESULT {
+pub extern "win64" fn configure_virtual_memory(config: *mut VirtualMemory) -> HRESULT {
     // SAFETY: the title passes its configuration (null is tolerated).
     let Some(config) = (unsafe { config.as_mut() }) else {
         return E_INVALIDARG;
@@ -225,11 +229,12 @@ fn user_space() -> (u64, u64) {
             info.lpMaximumApplicationAddress as u64,
         )
     }
+    // x86-64 Linux: 47-bit user space, above the zero page block.
     #[cfg(not(windows))]
     (0x1_0000, 0x7fff_fffe_ffff)
 }
 
-extern "system" fn node_count(_: This) -> u32 {
+extern "win64" fn node_count(_: This) -> u32 {
     1
 }
 
@@ -262,7 +267,7 @@ const OPTIONS: [u32; 16] = [
     2,  // resource heap tier
 ];
 
-extern "system" fn check_feature_support(
+extern "win64" fn check_feature_support(
     _: This,
     feature: u32,
     data: *mut c_void,
@@ -346,6 +351,56 @@ fn feature_levels(data: *mut c_void) -> HRESULT {
     }
 }
 
+/// Device methods 0x1c8 and 0x218 (`SLOT`). The title calls both
+/// (title+0x2477578 and title+0x24800d5) as `(this, description, interface
+/// id, out)`, asks for `ID3D12PipelineState`, and on success keeps the
+/// object `out` names and draws with it; on failure it goes without that
+/// pipeline, silently. What the descriptions hold is not known: the calls
+/// fail as they always did, with `out` null, and the first ones log the
+/// description's words and what its first word points at, so that the two
+/// methods can be written.
+/// shortcut: not implemented. Answering `S_OK` here without making the
+/// pipeline would hand the title whatever its stack held as an object.
+extern "win64" fn unknown_pipeline<const SLOT: usize>(
+    _: This,
+    desc: *const u8,
+    _iid: *const Iid,
+    out: *mut This,
+) -> HRESULT {
+    use std::sync::atomic::{AtomicU32, Ordering};
+    static CALLS: [AtomicU32; 2] = [const { AtomicU32::new(0) }; 2];
+    let calls = CALLS[usize::from(SLOT == 0x218)].fetch_add(1, Ordering::Relaxed) + 1;
+    if !out.is_null() {
+        // SAFETY: the title's out pointer (a local of its own).
+        unsafe { *out = std::ptr::null() };
+    }
+    if calls <= 4 || calls.is_power_of_two() {
+        // Sixteen 64-bit words at `at`, read through the kernel: neither
+        // pointer is known to be mapped.
+        let words = |at: usize| -> Option<Vec<u64>> {
+            let mut bytes = [0u8; 128];
+            (at != 0 && crate::host::read_into(at as *const u8, &mut bytes)).then(|| {
+                bytes
+                    .as_chunks::<8>().0.iter()
+                    .map(|c| c.iter().rev().fold(0u64, |v, &b| v << 8 | u64::from(b)))
+                    .collect()
+            })
+        };
+        let description = words(desc as usize);
+        let first = description
+            .as_ref()
+            .and_then(|w| words(w[0] as usize));
+        tracing::warn!(
+            slot = format_args!("{:#x}", SLOT),
+            calls,
+            description = format_args!("{description:x?}"),
+            first_points_at = format_args!("{first:x?}"),
+            "a pipeline creation method that is not implemented: the title goes without this pipeline"
+        );
+    }
+    E_NOTIMPL
+}
+
 /// IUnknown 3, object methods 4, device methods 76 (0x18-0x290), then the
 /// methods `ID3D12Device1` to `ID3D12Device8` add, in order: 3, 1, 3, 6, 9,
 /// 1, 2, 9 (0x298-0x3a0, the console's own among them), then those of
@@ -377,13 +432,18 @@ static FUNCTIONS: Table<160> = {
     f[27] = resource::create_committed as *const (); // 0xd8
     f[28] = resource::create_heap as *const (); // 0xe0
     f[29] = resource::create_placed as *const (); // 0xe8
+    f[34] = object::ignore as *const (); // 0x110 MakeResident: memory is always resident
+    f[35] = object::ignore as *const (); // 0x118 Evict: memory is never evicted
     f[36] = fence::create as *const (); // 0x120
     f[38] = resource::copyable_footprints as *const (); // 0x130
     f[39] = query::create as *const (); // 0x138
+    f[40] = object::ignore as *const (); // 0x140 SetStablePowerState: a profiling setting
     f[41] = signature::create as *const (); // 0x148
     f[48] = queue::create_x as *const (); // 0x180
+    f[57] = unknown_pipeline::<0x1c8> as *const (); // 0x1c8
     f[61] = descriptor::create_sampler_x as *const (); // 0x1e8
     f[62] = pipeline::create_compute_x as *const (); // 0x1f0
+    f[67] = unknown_pipeline::<0x218> as *const (); // 0x218
     f[69] = object::ignore as *const (); // 0x228 debug error filter
     f[70] = descriptor::create_placed_srv as *const (); // 0x230
     f[71] = descriptor::create_placed_uav as *const (); // 0x238
@@ -426,23 +486,34 @@ mod tests {
         assert_ne!(unsafe { device.cast::<u8>().add(0x18).read() }, 0);
         assert_eq!(create_as(&[0; 16]).0, E_NOINTERFACE);
         assert_eq!(
-            slot::<extern "system" fn(This) -> u32>(device, 0x38)(device),
+            slot::<extern "win64" fn(This) -> u32>(device, 0x38)(device),
             1
         );
-        let missing = slot::<extern "system" fn() -> HRESULT>(device, 0xf0);
+        let missing = slot::<extern "win64" fn() -> HRESULT>(device, 0xf0);
         assert_eq!(missing(), E_NOTIMPL);
     }
 
     #[test]
+    fn residency_and_power_state_calls_succeed() {
+        let device = super::device();
+        type Residency = extern "win64" fn(This, u32, *const This) -> HRESULT;
+        for at in [0x110, 0x118] {
+            assert_eq!(slot::<Residency>(device, at)(device, 0, std::ptr::null()), S_OK);
+        }
+        let stable = slot::<extern "win64" fn(This, i32) -> HRESULT>(device, 0x140);
+        assert_eq!(stable(device, 1), S_OK);
+    }
+
+    #[test]
     fn newer_device_levels_are_the_same_device() {
-        // ID3D12Device11, as Grand Theft Auto VI asks for it.
+        // ID3D12Device11, as the title asks for it.
         let (hr, device) = create_as(&LEVEL_IIDS[8]);
         assert_eq!((hr, device), (S_OK, super::device()));
         let mut same = std::ptr::null();
         assert_eq!(query_interface(device, &LEVEL_IIDS[4], &mut same), S_OK);
         assert_eq!(same, device);
         // A Device8 method we have not written fails without crashing.
-        let missing = slot::<extern "system" fn() -> HRESULT>(device, 0x3a0);
+        let missing = slot::<extern "win64" fn() -> HRESULT>(device, 0x3a0);
         assert_eq!(missing(), E_NOTIMPL);
     }
 
@@ -450,7 +521,7 @@ mod tests {
     /// interface the device itself answers to.
     #[test]
     fn the_device_is_found_at_every_level_through_others() {
-        type Get = extern "system" fn(This, *const Iid, *mut This) -> HRESULT;
+        type Get = extern "win64" fn(This, *const Iid, *mut This) -> HRESULT;
         let fence_iid = &crate::fence::FENCE_IIDS[0];
         let mut fence = std::ptr::null();
         assert_eq!(
@@ -472,7 +543,7 @@ mod tests {
         let mut found = device();
         assert_eq!(get_device(fence, fence_iid, &mut found), E_NOINTERFACE);
         assert!(found.is_null());
-        slot::<extern "system" fn(This) -> u32>(fence, 0x10)(fence);
+        slot::<extern "win64" fn(This) -> u32>(fence, 0x10)(fence);
     }
 
     /// The host's: a fence's `GetDevice` for `ID3D12Device5`.
@@ -512,7 +583,7 @@ mod tests {
 
     #[test]
     fn feature_levels_pick_the_highest_supported() {
-        type Check = extern "system" fn(This, u32, *mut c_void, u32) -> HRESULT;
+        type Check = extern "win64" fn(This, u32, *mut c_void, u32) -> HRESULT;
         let device = device();
         let check = slot::<Check>(device, 0x68);
         let query = |levels: &[u32], size| {

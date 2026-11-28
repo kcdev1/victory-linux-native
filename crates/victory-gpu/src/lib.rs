@@ -12,47 +12,82 @@
 //! descriptor heaps, [`root`] root signatures, [`query`] query heaps,
 //! [`signature`] command signatures, [`pipeline`] pipeline states,
 //! [`frame`] frame pacing, [`object`] what all console graphics objects
-//! share, [`console`] which console model the title sees. Planned:
+//! share, [`console`] which console model the title sees; with
+//! diagnostics, `replay` captures frames and replays them. Planned:
 //! `present` (swap chain).
 
-#[cfg(all(windows, feature = "diagnostics"))]
+// The `windows` crate's D3D12 and DXGI bindings, generated for Linux.
+#[cfg(not(windows))]
+extern crate victory_windows as windows;
+
+mod ambient;
+mod bound_slots;
+// Card time stamps at our sends (`VICTORY_CARD_STAMPS=1`, diagnostics).
+mod card_stamp;
+#[cfg(feature = "diagnostics")]
 mod capture;
 pub mod console;
-#[cfg(all(windows, feature = "diagnostics"))]
+#[cfg(feature = "diagnostics")]
 mod copystat;
 pub mod descriptor;
 pub mod device;
-#[cfg(windows)]
 mod draw;
 pub mod dxgi;
 pub mod fence;
+mod feedback;
+mod filled;
+mod fps_overlay;
 pub mod frame;
-#[cfg(windows)]
 mod host;
-#[cfg(windows)]
+pub mod host_rt;
+#[cfg(feature = "diagnostics")]
+mod host_rt_light;
+#[cfg(feature = "diagnostics")]
+mod host_rt_lookup;
+mod host_rt_probes;
 mod indirect;
+#[cfg(windows)]
+mod inplace;
+#[cfg(not(windows))]
+pub mod linux;
 pub mod list;
 pub mod object;
 pub mod pipeline;
-#[cfg(windows)]
+mod present;
 mod primitive;
 pub mod query;
 pub mod queue;
+#[cfg(feature = "diagnostics")]
+pub mod replay;
 pub mod resource;
+mod room;
 pub mod root;
-#[cfg(windows)]
 mod sampler;
-#[cfg(windows)]
 pub mod shader_cache;
-#[cfg(windows)]
+mod memory;
+// The settings menu (F1): its keys come from victory-hle's `gameinput`.
+pub mod menu;
+mod ped_watch;
 mod shadow;
 pub mod signature;
-#[cfg(windows)]
+#[cfg(feature = "diagnostics")]
+mod slot_trace;
+#[cfg(feature = "diagnostics")]
+mod stale_probe;
+mod stall;
+mod standin;
 mod texture;
-#[cfg(windows)]
+mod vram;
 mod watch;
 
-#[cfg(windows)]
+/// The program's name as the user sees it: the window's title and caption,
+/// and (Linux) the app id the compositor knows the window by.
+pub(crate) const APP_NAME: &str = "VIctory";
+
 pub use host::on_failure;
 #[cfg(windows)]
-pub use watch::{title_memory_remapped, writing as kernel_will_write};
+pub use inplace::{title_memory_freeing, title_memory_section, title_memory_view};
+pub use watch::{
+    title_memory_reading, title_memory_remapped, title_memory_remapping, title_memory_written, title_writes_begin, title_writes_end,
+    title_writes_tracked, writing as kernel_will_write,
+};

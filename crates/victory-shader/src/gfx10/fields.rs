@@ -11,7 +11,9 @@ use super::{Encoding, Instruction};
 pub enum Operand {
     /// Scalar registers by operand code: 0-105 `s0`-`s105`, 106/107
     /// `vcc_lo`/`vcc_hi`, 108-123 `ttmp0`-`ttmp15`, 124 `m0`, 125 `null`,
-    /// 126/127 `exec_lo`/`exec_hi`.
+    /// 126/127 `exec_lo`/`exec_hi`. The decoder gives no code above 127; the
+    /// IR names scalars parked in VGPR lanes by the codes from 128 up
+    /// (`crate::ir::PARKED`).
     Scalar {
         code: u8,
         dwords: u8,
@@ -805,9 +807,49 @@ fn image_addr_dwords(name: &str, dim: u8, a16: bool) -> u8 {
     } else if name.contains("_mip") {
         packed += 1;
     }
+    if sample_d_g16_on() {
+        // GFX10.3 sizes derivatives by the opcode (`_g16`: two per dword,
+        // each direction its own) and coordinates and levels by a16, apart
+        // (belobug 72655937, after LLVM's `SITargetLowering::lowerImage`
+        // where `hasG16`; its MC test gfx10_asm_mimg.s has
+        // `image_sample_d ... 2D a16` with five address dwords: four
+        // derivatives and the packed coordinates).
+        let derivs = if name.ends_with("_g16") {
+            2 * derivs.div_ceil(2)
+        } else {
+            2 * derivs
+        };
+        let packed = if a16 { packed.div_ceil(2) } else { packed };
+        return whole + derivs + packed;
+    }
+    // shortcut: a16 taken to pack the derivatives too, and `_g16` not to
+    // (`VICTORY_SAMPLE_D_G16=1` sizes them by the opcode).
     if a16 {
         whole + 2 * derivs.div_ceil(2) + packed.div_ceil(2)
     } else {
         whole + 2 * derivs + packed
     }
+}
+
+/// `VICTORY_SAMPLE_D_G16=1`: an image sample's derivatives are 16-bit (two
+/// per dword, each direction starting a dword) in the `_g16` opcodes only,
+/// its coordinates and level with a16, as GFX10.3 has them (belobug
+/// 72655937). Without it a16 packs the derivatives too, so an a16
+/// `image_sample_d` with 32-bit derivatives has too few address dwords and
+/// reads its derivatives and coordinates from the wrong halves. Off by
+/// default. The decoder and the lowering (`emit`) read it; part of the
+/// shader cache key.
+pub fn sample_d_g16_on() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_SAMPLE_D_G16.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_SAMPLE_D_G16").is_some_and(|v| v == "1"))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// A test's choice for [`sample_d_g16_on`], for its thread only.
+    pub(crate) static TEST_SAMPLE_D_G16: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }

@@ -2,12 +2,19 @@
 //! to begin. Ours is a clock started by the first interval set, ticking
 //! once per interval; the token is the frame number. Each event kind
 //! (origin, vblank, flip) happens once per tick, so two waits for the same
-//! kind never end on the same tick: Grand Theft Auto VI polls the origin
+//! kind never end on the same tick: the title polls the origin
 //! with "token on time-out" (starting its next frame at once) and is paced
 //! by a blocking wait for the flip before each present.
 //!
 //! shortcut: event offsets are ignored (every event is at the tick); tie
 //! the clock to presentation if a title paces by them.
+//!
+//! Debugging aid: `VICTORY_FRAME_SPEED=<factor>[@<frames>]` ticks the clock
+//! `factor` times as often as the title asks (at most 16), for its first
+//! `frames` frames if given. What the title counts in frames rather than
+//! time passes sooner if it keeps up. Grand Theft Auto VI's intro video
+//! does not: Bink paces it by its own clock (run b0, `4@700`: 784 frames
+//! in 15.4 s); `VICTORY_SKIP_BINK=1` ends it instead.
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
 use std::sync::Mutex;
@@ -30,6 +37,57 @@ struct Clock {
     interval: Duration,
     /// The tick number at `start` (ticks go on across interval changes).
     first: u64,
+    /// The interval the title asked for, and whether `interval` is still
+    /// the faster one `VICTORY_FRAME_SPEED` asks for.
+    asked: Duration,
+    fast: bool,
+}
+
+/// `VICTORY_FRAME_SPEED`: the factor, and for how many frames.
+#[cfg(any(test, feature = "diagnostics"))]
+fn speed(text: &str) -> Option<(f64, u64)> {
+    let (factor, frames) = match text.split_once('@') {
+        Some((factor, frames)) => (factor, frames.trim().parse().ok()?),
+        None => (text, u64::MAX),
+    };
+    let factor: f64 = factor.trim().parse().ok()?;
+    (factor.is_finite() && factor > 1.0).then_some((factor.min(16.0), frames))
+}
+
+#[cfg(feature = "diagnostics")]
+fn fast() -> Option<(f64, u64)> {
+    static FAST: std::sync::OnceLock<Option<(f64, u64)>> = std::sync::OnceLock::new();
+    *FAST.get_or_init(|| {
+        let (factor, frames) = speed(&std::env::var("VICTORY_FRAME_SPEED").ok()?)?;
+        tracing::warn!(
+            factor,
+            frames,
+            "VICTORY_FRAME_SPEED: frames are paced faster than the title asks"
+        );
+        Some((factor, frames))
+    })
+}
+
+#[cfg(not(feature = "diagnostics"))]
+fn fast() -> Option<(f64, u64)> {
+    None
+}
+
+/// A clock from now on, its ticks following the last one handed out.
+fn new_clock(asked: Duration) -> Clock {
+    let first = LAST
+        .iter()
+        .map(|t| t.load(Ordering::Relaxed))
+        .max()
+        .unwrap_or(0);
+    let factor = fast().filter(|&(_, frames)| current() < frames).map(|(f, _)| f);
+    Clock {
+        start: Instant::now(),
+        interval: factor.map_or(asked, |f| asked.div_f64(f)),
+        first,
+        asked,
+        fast: factor.is_some(),
+    }
 }
 
 static CLOCK: Mutex<Option<Clock>> = Mutex::new(None);
@@ -42,7 +100,7 @@ fn clock() -> std::sync::MutexGuard<'static, Option<Clock>> {
 /// Device method: a frame every `length` microseconds. The period is how
 /// many intervals a frame may take to reach the display (pipeline depth),
 /// not part of the rate.
-pub(crate) extern "system" fn set_interval(
+pub(crate) extern "win64" fn set_interval(
     _: This,
     _output: This,
     length: u32,
@@ -55,21 +113,12 @@ pub(crate) extern "system" fn set_interval(
     };
     tracing::info!(?interval, "frame interval");
     // A new interval starts from now, after the last tick handed out.
-    let first = LAST
-        .iter()
-        .map(|t| t.load(Ordering::Relaxed))
-        .max()
-        .unwrap_or(0);
-    *clock() = Some(Clock {
-        start: Instant::now(),
-        interval,
-        first,
-    });
+    *clock() = Some(new_clock(interval));
     S_OK
 }
 
 /// Device method: events are scheduled at every tick.
-pub(crate) extern "system" fn schedule(
+pub(crate) extern "win64" fn schedule(
     _: This,
     _kind: u32,
     _offset: u32,
@@ -82,6 +131,13 @@ pub(crate) extern "system" fn schedule(
 /// Frames begun so far (frame waits that ended).
 pub(crate) fn current() -> u64 {
     FRAME.load(Ordering::Relaxed)
+}
+
+/// A replay's frame begins (`crate::replay`: it makes no frame waits).
+#[cfg(feature = "diagnostics")]
+#[cfg_attr(windows, allow(dead_code))]
+pub(crate) fn begun(frame: u64) {
+    FRAME.store(frame, Ordering::Relaxed);
 }
 
 /// Per event kind (origin, vblank, flip and later kinds): the last tick a
@@ -97,11 +153,16 @@ fn last(kind: u32) -> &'static AtomicU64 {
 /// let the next one end on the same tick), and how long until it.
 fn next_tick(kind: u32) -> (u64, Duration) {
     let mut clock = clock();
-    let c = clock.get_or_insert_with(|| Clock {
-        start: Instant::now(),
-        interval: SIXTIETH,
-        first: 0,
-    });
+    let c = clock.get_or_insert_with(|| new_clock(SIXTIETH));
+    if c.fast && fast().is_none_or(|(_, frames)| current() >= frames) {
+        tracing::info!(
+            frame = current(),
+            "VICTORY_FRAME_SPEED: frames paced as the title asks from here"
+        );
+        *c = new_clock(c.asked);
+        c.interval = c.asked;
+        c.fast = false;
+    }
     let elapsed = c.start.elapsed().as_nanos();
     let interval = c.interval.as_nanos().max(1);
     let tick =
@@ -117,7 +178,7 @@ fn next_tick(kind: u32) -> (u64, Duration) {
 /// wait then hands out the new frame's token. Other events keep the token
 /// the title passes. Ticks are absolute (start plus whole intervals), so
 /// lateness never accumulates.
-pub(crate) extern "system" fn wait(
+pub(crate) extern "win64" fn wait(
     _: This,
     kind: u32,
     timeout_ms: u32,
@@ -126,8 +187,22 @@ pub(crate) extern "system" fn wait(
     token: *mut u64,
 ) -> HRESULT {
     let origin = kind == ORIGIN;
-    let (tick, wait) = next_tick(kind);
+    let (mut tick, mut wait) = next_tick(kind);
     let limit = Duration::from_millis(u64::from(timeout_ms));
+    // A blocking wait for an event that has happened since the last wait
+    // for it ended (a frame took longer than a tick) ends at once, on the
+    // tick that passed: sleeping on to the next one cost 17 ms of every
+    // 730 ms frame (run 58: "2.0 frame waits sleeping 16.8 ms"). Polls (a
+    // time-out shorter than a tick) answer as before.
+    // `VICTORY_LATE_WAITS=1` sleeps to the next tick, as before.
+    static SLEEP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*SLEEP.get_or_init(|| std::env::var_os("VICTORY_LATE_WAITS").is_some_and(|v| v == "1"))
+        && limit >= wait
+        && tick > last(kind).load(Ordering::Relaxed) + 1
+    {
+        tick -= 1;
+        wait = Duration::ZERO;
+    }
     let hr = if wait > limit {
         std::thread::sleep(limit);
         TIMEOUT
@@ -136,6 +211,12 @@ pub(crate) extern "system" fn wait(
         last(kind).fetch_max(tick, Ordering::Relaxed);
         S_OK
     };
+    #[cfg(feature = "diagnostics")]
+    {
+        use crate::copystat::{C, add};
+        add(C::PaceWaits, 1);
+        add(C::PaceUs, wait.min(limit).as_micros() as u64);
+    }
     // A frame begun on a time-out takes no tick: its flip still does.
     if origin && (hr == S_OK || flags & TOKEN_ON_TIMEOUT != 0) {
         // Tokens count frames (consecutive), not ticks.
@@ -160,7 +241,7 @@ pub(crate) extern "system" fn wait(
 }
 
 /// Device method: no statistics are kept, so none are returned.
-pub(crate) extern "system" fn statistics(
+pub(crate) extern "win64" fn statistics(
     _: This,
     _token: u64,
     _kinds: u32,
@@ -206,7 +287,9 @@ mod tests {
         // origin poll that times out (and starts the frame), then a
         // blocking flip wait. Each flip takes its own tick.
         const FLIP: u32 = 2;
-        assert_eq!(set_interval(null, null, 5_000, 3, 0), S_OK);
+        // 50 ms ticks: a thread woken 15-30 ms late on a busy host (seen with
+        // 5 ms ticks) still makes its tick.
+        assert_eq!(set_interval(null, null, 50_000, 3, 0), S_OK);
         let mut token = 0;
         let flips: Vec<u64> = (0..4)
             .map(|_| {
@@ -222,5 +305,15 @@ mod tests {
         // Even when a flip wait begins on the tick another just ended on.
         let (tick, _) = next_tick(FLIP);
         assert!(tick > flips[3]);
+    }
+
+    #[test]
+    fn frame_speed_reads_a_factor_and_a_frame_count() {
+        assert_eq!(speed("4"), Some((4.0, u64::MAX)));
+        assert_eq!(speed(" 2.5 @ 1100"), Some((2.5, 1100)));
+        assert_eq!(speed("100@5"), Some((16.0, 5)));
+        for off in ["", "1", "0.5", "x", "4@", "4@x", "inf", "NaN"] {
+            assert_eq!(speed(off), None, "{off}");
+        }
     }
 }

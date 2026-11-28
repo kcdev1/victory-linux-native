@@ -6,14 +6,23 @@
 //! (compiler options) and the zlib-compressed GFX10 code. The bitcode may use
 //! console-only intrinsics, so the GFX10 code is translated in general.
 
+// The `windows` crate's D3D12 bindings, generated for Linux.
+#[cfg(all(not(windows), any(test, feature = "host")))]
+extern crate victory_windows as windows;
+
+pub mod bvh;
 pub mod dxbc;
 pub mod dxil;
 pub mod emit;
 pub mod gfx10;
+#[cfg(unix)]
+pub mod hostlib;
 pub mod io;
 pub mod ir;
 pub mod native;
 pub mod resource;
+pub mod spill;
+pub mod splice;
 pub mod structure;
 
 pub use dxbc::{Container, FourCC, Part};
@@ -21,6 +30,33 @@ pub use dxil::{DxilProgram, ShaderKind, XboxExtras};
 pub use native::{
     HwStage, NativeProgram, ResourceType, RootParam, RootType, UsedResource, native_programs,
 };
+
+/// Fingerprint of the translator source, build settings, and dependencies.
+pub const TRANSLATOR_BUILD: &str = env!("VICTORY_TRANSLATOR_BUILD");
+
+/// The translator's output version, set by hand: raise it with a change
+/// that alters what the translator emits for a container. Only the shader
+/// cache's `VICTORY_SHADER_CACHE_KEY=output` mode keys on it (in place of
+/// [`TRANSLATOR_BUILD`], so a rebuild that emits the same bytes keeps its
+/// entries); there each entry also names the builds known to emit it, and
+/// `victory translate --fill-cache` translates again the entries the
+/// current build has not checked; one whose output changed under the same
+/// version fails the fill (`--accept-changed-output` replaces it).
+///
+/// 2: pixel programs the console runs only for samples that passed the
+/// depth test take the host's depth test before their memory writes
+/// (`USER_DEPTH_VIEW`, `USER_DEPTH_FAIL`).
+/// 3: that test counts a depth within a few steps of the target's as
+/// equal too, and programs whose lanes take values from outside their
+/// quad read `USER_DEPTH_FAIL_WAVE` for it.
+/// 4: a descriptor is traced only for the lanes that run its access (the
+/// instruction's guard as well as the block's reach; codex/wave-guard).
+/// 5: wave64 programs `VICTORY_WAVE32_ALLOW` lists get their own forms on
+/// 32-lane hosts (by default `sr_tracing:CS_Tiling_Generate_Opaque` runs in
+/// waves of 32).
+/// 6: a listed program's branches are not taken wave-wide inside a loop left
+/// on a value its two host waves may hold differently (`VICTORY_WAVE_LATCH`).
+pub const TRANSLATOR_VERSION: u32 = 6;
 
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
 pub enum ShaderError {
