@@ -1,0 +1,5 @@
+# open-recomp: shared knowledge and attempts (https://github.com/openrecomp/open-recomp)
+[mcp_servers.open-recomp]
+command = "orc"
+args = ["mcp"]
+

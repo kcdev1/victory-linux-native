@@ -67,6 +67,11 @@ enum Command {
         /// Also list the decoded native instructions (implies --verbose).
         #[arg(long)]
         disasm: bool,
+        /// Only the containers at these byte offsets in the file (hex with
+        /// 0x or decimal, comma-separated; as the `@<offset>` of a listing
+        /// line): the others are not unpacked or decoded (tools/disasm.sh).
+        #[arg(long, value_delimiter = ',', value_parser = parse_offset)]
+        at: Vec<u64>,
     },
     /// Run every shader found (containers, SGD5 files) through the
     /// translator and report what it cannot handle yet.
@@ -253,6 +258,16 @@ enum Console {
     SeriesS,
 }
 
+/// A byte offset as `shader-info --at` takes it: `0x` hex or decimal.
+fn parse_offset(text: &str) -> Result<u64, String> {
+    let text = text.trim();
+    match text.strip_prefix("0x").or_else(|| text.strip_prefix("0X")) {
+        Some(hex) => u64::from_str_radix(hex, 16),
+        None => text.parse(),
+    }
+    .map_err(|e| format!("not an offset: {text} ({e})"))
+}
+
 fn main() -> Result<()> {
     victory_core::logging::init("info");
     // The audio recorder `run` starts for `VICTORY_AUDIO_CAPTURE`.
@@ -277,7 +292,8 @@ fn main() -> Result<()> {
             paths,
             verbose,
             disasm,
-        } => shader::run(paths, verbose || disasm, disasm),
+            at,
+        } => shader::run(paths, verbose || disasm, disasm, &at),
         Command::Translate {
             paths,
             validate,

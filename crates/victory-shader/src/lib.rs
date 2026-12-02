@@ -69,7 +69,12 @@ pub const TRANSLATOR_BUILD: &str = env!("VICTORY_TRANSLATOR_BUILD");
 /// 7: `shader_binning_utils:CS_GenerateShaderBinOffsets` (8dd8d739047fe557) is on the
 /// default `VICTORY_WAVE32_ALLOW` list: with the switch unset it is emitted in its exact
 /// wave-wide form, not the per-half-wave sums (`emit::WAVE32_ALLOW_DEFAULT`).
-pub const TRANSLATOR_VERSION: u32 = 7;
+/// 8: a loop whose trip count the code fixes (a counter SGPR from a constant,
+/// stepped by constants, compared with a constant at its back edge) runs its
+/// whole count past the stage's iteration cap, up to 65,535 trips, if it is
+/// not nested (`emit::trips`; `PS_IntegrateEnvBRDF` a467d848ace5810d took 512
+/// of its 1,024 samples).
+pub const TRANSLATOR_VERSION: u32 = 8;
 
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
 pub enum ShaderError {

@@ -1492,6 +1492,7 @@ pub(crate) extern "win64" fn present(
             crate::capture::dump_targets(frame);
         }
         crate::capture::dump_after(frame);
+        crate::loop_caps::present(frame);
         crate::draw_probe::presented(frame);
         crate::draw::target_slots(frame);
     }

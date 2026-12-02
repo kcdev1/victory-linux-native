@@ -739,7 +739,10 @@ pub(crate) fn bound(this: This) {
         tracing::info!(pipeline = ?this, frame, stage = shader.stage, size = shader.container.len(), hash = %shader.hash, "first bind");
         // The frame the listing and target dumps count (as draw.rs does).
         #[cfg(feature = "diagnostics")]
-        crate::capture::shader_bound(&shader.hash, crate::queue::presented() + 1);
+        {
+            crate::capture::shader_bound(&shader.hash, crate::queue::presented() + 1);
+            crate::loop_caps::first_bind(&shader.hash, &shader.container, crate::queue::presented() + 1);
+        }
     }
 }
 

@@ -3,7 +3,10 @@
 //! containers: `VICTORY_LAMP_SHADOWS_CONTAINER=<file>`
 //! (`559d9f0184e15fe3`, as `VICTORY_SHADER_SAVE` or `VICTORY_DUMP_MATCH`
 //! writes it) and `VICTORY_LASER_CONTAINER=<file>` (`32ed072b9f845048`);
-//! each program's tests are skipped without its container.
+//! each program's tests are skipped without its container. Where the lamp
+//! shadow tracer's group count comes from is read in two more,
+//! `VICTORY_SHADOW_ARGS_CONTAINER` (`495c6013589afd60`) and
+//! `VICTORY_SHADOW_CLASSIFY_CONTAINER` (`5cf00dc39042edaf`).
 //! `VICTORY_DXIL_SPIRV=<dxil-spirv>` for the validation, as the others'.
 
 use super::{SLOT_TLAS, USER_HOST_TLAS, lower, native, translate};
@@ -509,9 +512,9 @@ fn lamp_shadows_end_at_the_first_hit_and_the_laser_keeps_the_nearest() {
 ///   0x20f8: no ray traced shadow for it), and no lane left to trace once
 ///   those facing away are decided (0x1284, to 0x20f8). And the dispatch is
 ///   indirect: its group count is what `CS_SetShadowMaskIndirectArgs`
-///   (495c6013) writes, the tiles `CS_GenerateShadowMasks_Checkerboard`
-///   (5cf00dc3) appended for a wave whose shadow map visibility varies past
-///   a threshold.
+///   (495c6013) copies, the tiles `CS_GenerateShadowMasks_Checkerboard`
+///   (5cf00dc3) appended to counter dword 5
+///   ([`the_lamp_shadow_tracers_group_count_is_counter_dword_5`]).
 #[test]
 fn the_lamp_shadow_stand_in_runs_where_the_walk_did() {
     let Some(bytes) = SHADOWS.bytes() else { return };
@@ -556,4 +559,120 @@ fn the_lamp_shadow_stand_in_runs_where_the_walk_did() {
         around,
         [(0xd40, "s_cbranch_execz", 0x212c), (0xdbc, "s_cbranch_scc1", 0x20f8), (0x1284, "s_cbranch_scc0", 0x20f8)]
     );
+}
+
+/// The container environment variable `var` names, if it names one.
+fn container(var: &str) -> Option<Vec<u8>> {
+    let Some(path) = std::env::var_os(var) else {
+        eprintln!("{var} names no container; skipped");
+        return None;
+    };
+    Some(std::fs::read(path).unwrap())
+}
+
+/// Each `(offset, name, words)` is the instruction at that offset of
+/// `native`'s code, word for word.
+fn holds(native: &crate::NativeProgram, what: &str, expect: &[(usize, &str, &[u32])]) {
+    let list = gfx10::decode(&native.patched_code()).unwrap();
+    for &(at, name, words) in expect {
+        let i = list.iter().find(|i| i.offset == at).unwrap_or_else(|| panic!("{what}: no instruction at {at:#x}"));
+        assert_eq!((i.name(), &i.words[..]), (Some(name), words), "{what} at {at:#x}");
+    }
+}
+
+/// Whether `native` reads register `register` (of `kind`, `stride` bytes an
+/// element) through dword `dword` of its table in user data 5 (slot 1).
+fn reads(native: &crate::NativeProgram, kind: crate::ResourceType, dword: u32, register: u32, stride: u32) -> bool {
+    native.used.iter().any(|u| {
+        (u.kind, u.root, u.user_data, u.table_offset_dwords, u.lower_bound, u.stride)
+            == (kind, RootType::Table, 5, dword, register, stride)
+    })
+}
+
+/// Where the lamp shadow tracer's group count comes from (`splice::lamps`'
+/// notes), on the title's containers: the tracer's
+/// (`VICTORY_LAMP_SHADOWS_CONTAINER`), `CS_SetShadowMaskIndirectArgs`'
+/// (`VICTORY_SHADOW_ARGS_CONTAINER`, `495c6013589afd60`) and
+/// `CS_GenerateShadowMasks_Checkerboard_NoHair`'s
+/// (`VICTORY_SHADOW_CLASSIFY_CONTAINER`, `5cf00dc39042edaf`); each part is
+/// skipped without its container.
+/// - The tracer reads one 8-byte tile record a group, from u49 (table dword
+///   56) by its group id (s7).
+/// - 495c6013 writes counter dword 4 of u31, divided by 1 or 2, into u50
+///   (table dword 16) always, and copies counter dword 5 into u51 (table
+///   dword 8), the tracer's indirect record, when its root constant (s6) is
+///   not 0.
+/// - 5cf00dc3 adds to counter dword 5 and writes the 8-byte tile record to
+///   u49 (table dword 72 there); counter dword 4 goes with the 12-byte
+///   records of u48. Which tiles it adds depends on the boxes of t380
+///   (table dword 8, 24 bytes each), `b5 + 0x60` of them and at most 256.
+#[test]
+fn the_lamp_shadow_tracers_group_count_is_counter_dword_5() {
+    use crate::ResourceType::{Cbv, Srv, Uav};
+    if let Some(bytes) = SHADOWS.bytes() {
+        let tracer = native(&bytes);
+        assert!(reads(&tracer, Uav, 56, 49, 8), "the tracer's tile records");
+        holds(&tracer, "the tracer", &[
+            // v4 = the group id; s[0:3] = table dword 56 (u49)
+            (0x2c, "v_mov_b32", &[0x7E08_0207]),
+            (0x38, "s_load_dwordx4", &[0xF408_0028, 0xFA00_00E0]),
+            (0xa0, "buffer_load_dwordx2", &[0xE034_2000, 0x8000_0404]),
+        ]);
+    }
+    if let Some(bytes) = container("VICTORY_SHADOW_ARGS_CONTAINER") {
+        let args = native(&bytes);
+        assert!(reads(&args, Uav, 0, 31, 4), "u31, the counters");
+        assert!(reads(&args, Uav, 8, 51, 1), "u51 at table dword 8");
+        assert!(reads(&args, Uav, 16, 50, 1), "u50 at table dword 16");
+        assert!(
+            args.used.iter().any(|u| (u.kind, u.user_data, u.table_offset_dwords, u.lower_bound) == (Cbv, 4, 1424, 5)),
+            "b5, dword 1424 of the table in user data 4"
+        );
+        assert!(
+            args.layout.iter().any(|p| (p.root, p.user_data, p.base_register) == (RootType::Constants, 6, 500)),
+            "the root constant b500 in s6"
+        );
+        holds(&args, "495c6013", &[
+            // counter dword 4, divided as b5 + 0x88 says, into table dword
+            // 16 (u50)
+            (0x24, "v_mov_b32", &[0x7E00_0284]),
+            (0x40, "buffer_load_format_x", &[0xE000_2000, 0x8000_0000]),
+            (0x48, "s_buffer_load_dword", &[0xF420_0104, 0xFA00_0088]),
+            (0x94, "s_load_dwordx4", &[0xF408_0206, 0xFA00_0040]),
+            (0xe0, "buffer_store_dword", &[0xE070_0000, 0x8002_0000]),
+            // past the copy when s6 is 0
+            (0xd4, "s_cmp_eq_u32", &[0xBF06_8006]),
+            (0xe8, "s_cbranch_scc1", &[0xBF85_0008]),
+            // counter dword 5 into table dword 8 (u51)
+            (0xec, "v_mov_b32", &[0x7E00_0285]),
+            (0xf0, "s_load_dwordx4", &[0xF408_0106, 0xFA00_0020]),
+            (0xf8, "buffer_load_format_x", &[0xE000_2000, 0x8000_0000]),
+            (0x104, "buffer_store_dword", &[0xE070_0000, 0x8001_0000]),
+        ]);
+    }
+    if let Some(bytes) = container("VICTORY_SHADOW_CLASSIFY_CONTAINER") {
+        let classify = native(&bytes);
+        assert!(reads(&classify, Uav, 56, 31, 4), "u31, the counters");
+        assert!(reads(&classify, Uav, 64, 48, 12), "u48, the dword 4 list");
+        assert!(reads(&classify, Uav, 72, 49, 8), "u49, the dword 5 list");
+        assert!(reads(&classify, Srv, 8, 380, 24), "t380, the boxes");
+        holds(&classify, "5cf00dc3", &[
+            // the boxes: b5 + 0x60 of them, at most 256, from table dword 8
+            (0x1214, "s_buffer_load_dword", &[0xF420_074A, 0xFA00_0060]),
+            (0x13ec, "s_movk_i32", &[0xB00F_0100]),
+            (0x1400, "s_min_u32", &[0x83C4_0F1D]),
+            (0x75a0, "s_load_dwordx4", &[0xF408_040D, 0xFA00_0020]),
+            // counter dword 4 and its 12-byte record in u48
+            (0x7a74, "v_mov_b32", &[0x7E4C_0284]),
+            (0x7a80, "buffer_atomic_add", &[0xE0C8_6000, 0x8004_2326]),
+            (0x7a98, "s_load_dwordx4", &[0xF408_040D, 0xFA00_0100]),
+            (0x7ae4, "buffer_store_dwordx3", &[0xE07C_2000, 0x8004_2629]),
+            // counter dword 5 and its 8-byte record in u49
+            (0x7bc0, "s_load_dwordx4", &[0xF408_040D, 0xFA00_00E0]),
+            (0x7bcc, "v_mov_b32", &[0x7E44_0285]),
+            (0x7bd8, "buffer_atomic_add", &[0xE0C8_6000, 0x8004_2122]),
+            (0x7bf0, "s_load_dwordx4", &[0xF408_040D, 0xFA00_0120]),
+            (0x7c1c, "buffer_store_dwordx2", &[0xE074_2000, 0x8004_2427]),
+        ]);
+    }
 }

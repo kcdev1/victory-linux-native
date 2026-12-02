@@ -47,10 +47,10 @@ pub(crate) fn listed(n: u64) -> bool {
     let also = ALSO.get_or_init(|| frame_list("VICTORY_CAPTURE_WORLD_ALSO"));
     let first = WORLD.load(std::sync::atomic::Ordering::Relaxed);
     let after = n.wrapping_sub(first);
-    let shader = SHADER_FRAME.load(std::sync::atomic::Ordering::Relaxed);
     named
         || first != u64::MAX && ([2, 6, 30, 80].contains(&after) || also.contains(&after))
-        || shader != u64::MAX && (n == shader || n == shader + 1 || shader_frame(n))
+        || first_bind_frame(n)
+        || shader_frame(n)
 }
 
 /// `VICTORY_CAPTURE_WINDOW=1` (off unless `1`; read once): each saved
@@ -122,32 +122,81 @@ fn ops_named(frame: u64) -> bool {
     LIST.get_or_init(|| frame_list("VICTORY_LIST_FRAMES")).contains(&frame)
 }
 
-/// `VICTORY_CAPTURE_SHADER=<16-digit hash>`: the frame in which a pipeline
-/// with that shader is first bound, and the frame after it, are captured
-/// like listed frames (op listing; with `VICTORY_DUMP_TARGETS`, their
-/// targets). For passes whose frame moves from run to run, such as the
-/// per-character skin bake (`PS_BakeDecorations`): fixed frame numbers
-/// missed it.
-static SHADER_FRAME: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(u64::MAX);
+/// `VICTORY_CAPTURE_SHADER=<hash>[,<hash>...]` (16-digit hashes, or
+/// prefixes of 8 digits or more; at most [`WANTED_MOST`]): for each, the
+/// frame in which a pipeline with that shader is first bound, and the
+/// frame after it, are captured like listed frames (op listing; with
+/// `VICTORY_DUMP_TARGETS`, their targets; with `VICTORY_DUMP_SOURCES`,
+/// `VICTORY_DUMP_AFTER`, ... their dumps). For passes whose frame moves
+/// from run to run, such as the per-character skin bake
+/// (`PS_BakeDecorations`) or the lighting table `PS_IntegrateEnvBRDF`
+/// draws once (frame 396 to 499, 2026-12-02): fixed frame numbers missed
+/// them, or took 180 listed frames to catch one.
+static SHADER_FIRST: [std::sync::atomic::AtomicU64; WANTED_MOST] =
+    [const { std::sync::atomic::AtomicU64::new(u64::MAX) }; WANTED_MOST];
 
-/// The shader `VICTORY_CAPTURE_SHADER` names, if any.
-pub(crate) fn wanted_shader() -> Option<&'static str> {
-    static WANTED: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
-    WANTED
-        .get_or_init(|| {
-            std::env::var("VICTORY_CAPTURE_SHADER").ok().map(|v| v.trim().to_ascii_lowercase()).filter(|v| v.len() == 16)
-        })
-        .as_deref()
+/// The hashes `VICTORY_CAPTURE_SHADER` names at most.
+const WANTED_MOST: usize = 8;
+
+/// The shaders `VICTORY_CAPTURE_SHADER` names (lower case; empty: none).
+pub(crate) fn wanted_shaders() -> &'static [String] {
+    static WANTED: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+    WANTED.get_or_init(|| {
+        let (wanted, refused) = parse_wanted(&std::env::var("VICTORY_CAPTURE_SHADER").unwrap_or_default());
+        if !refused.is_empty() {
+            tracing::warn!(
+                "VICTORY_CAPTURE_SHADER: entries left out (not 8 to 16 hex digits, or past {WANTED_MOST}): {}",
+                refused.join(",")
+            );
+        }
+        wanted
+    })
+}
+
+/// [`wanted_shaders`] from the switch's text, and the entries refused.
+fn parse_wanted(value: &str) -> (Vec<String>, Vec<String>) {
+    let (mut wanted, mut refused) = (Vec::new(), Vec::new());
+    for entry in parse_hashes(value) {
+        let ok = (8..=16).contains(&entry.len()) && entry.chars().all(|c| c.is_ascii_hexdigit());
+        if ok && wanted.len() < WANTED_MOST {
+            wanted.push(entry);
+        } else {
+            refused.push(entry);
+        }
+    }
+    (wanted, refused)
+}
+
+/// Which of [`wanted_shaders`] names shader `hash`.
+fn wanted_index(wanted: &[String], hash: &str) -> Option<usize> {
+    wanted.iter().position(|w| hash.starts_with(w.as_str()))
+}
+
+/// Whether `VICTORY_CAPTURE_SHADER` names shader `hash`.
+pub(crate) fn wanted_shader(hash: &str) -> bool {
+    wanted_index(wanted_shaders(), hash).is_some()
+}
+
+/// Whether frame `n` is the frame of a wanted shader's first bind or the
+/// one after it.
+fn first_bind_frame(n: u64) -> bool {
+    use std::sync::atomic::Ordering::Relaxed;
+    SHADER_FIRST.iter().any(|f| covers_first(f.load(Relaxed), n))
+}
+
+/// Frame `n` is first bind frame `first` (`u64::MAX`: none) or the next.
+fn covers_first(first: u64, n: u64) -> bool {
+    first != u64::MAX && (n == first || n == first.saturating_add(1))
 }
 
 /// A pipeline with shader `hash` was bound for the first time, while frame
 /// `frame` is being recorded.
 pub(crate) fn shader_bound(hash: &str, frame: u64) {
-    if wanted_shader() != Some(hash) {
+    let Some(i) = wanted_index(wanted_shaders(), hash) else {
         return;
-    }
+    };
     use std::sync::atomic::Ordering::Relaxed;
-    if SHADER_FRAME.compare_exchange(u64::MAX, frame, Relaxed, Relaxed).is_ok() {
+    if SHADER_FIRST[i].compare_exchange(u64::MAX, frame, Relaxed, Relaxed).is_ok() {
         tracing::info!(hash, frame, "VICTORY_CAPTURE_SHADER: the shader's first bind; frames {} and {} are captured", frame, frame + 1);
     }
 }
@@ -207,8 +256,8 @@ fn size_wanted(sizes: &[u32], viewport: Option<(u32, u32)>) -> bool {
 pub(crate) fn shader_drawn(frame: u64, viewport: Option<(u32, u32)>) {
     use std::sync::atomic::Ordering::Relaxed;
     let most = shader_frames_most();
-    let first = SHADER_FRAME.load(Relaxed);
-    if most == 0 || first == u64::MAX || frame == first || frame == first + 1 || shader_frame(frame) {
+    let bound = SHADER_FIRST.iter().any(|f| f.load(Relaxed) != u64::MAX);
+    if most == 0 || !bound || first_bind_frame(frame) || shader_frame(frame) {
         return;
     }
     if !size_wanted(shader_sizes(), viewport) {
@@ -256,9 +305,60 @@ pub(crate) fn op(list: usize, what: impl FnOnce() -> String) {
 
 #[cfg(feature = "diagnostics")]
 pub(crate) fn host_op(list: &crate::host::HostList, what: impl FnOnce() -> String) {
-    let frame = crate::queue::presented() + 1;
+    let now = crate::queue::presented() + 1;
+    let frame = if list_whole() {
+        let mut frames = RECORDING_FRAMES.lock().unwrap_or_else(|e| e.into_inner());
+        recording_frame(&mut frames, list.recording(), now)
+    } else {
+        now
+    };
     let recording = ops_requested(frame).then(|| list.recording());
     op_at(frame, std::ptr::from_ref(list) as usize, recording, what);
+}
+
+/// `VICTORY_LIST_WHOLE=1` (off unless `1`): the ops a host list records
+/// (draws, dispatches, copies: what [`host_op`] notes) go to the listing
+/// of the frame in which that recording began, not of the frame being
+/// built when each is noted. Without it a listing is cut at the present:
+/// the title records its late passes (the tiled lighting among them) on
+/// threads still recording when the frame is presented, so their ops land
+/// in the next frame's listing, which is not written unless that frame is
+/// listed too (bl105 and lt110 frames 1100-1150: no lighting draw in the
+/// file; eb114, every frame from 380 to 560 listed: the lighting at the
+/// start of frame 457's file, spread over 458's, at the end of 459's).
+/// Lines noted by list address alone (`STENCIL REF`, `DEPTH BOUNDS`) and
+/// the queues' lines (`SUBMIT`, `RUN held`) keep the present's count.
+#[cfg(feature = "diagnostics")]
+fn list_whole() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_LIST_WHOLE").is_ok_and(|v| v.trim() == "1"))
+}
+
+/// The frame each live host list recording began in ([`list_whole`]).
+#[cfg(feature = "diagnostics")]
+static RECORDING_FRAMES: std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<u64, u64>>> =
+    std::sync::LazyLock::new(Default::default);
+
+/// Presents a recording's ops follow the frame it began in at most; a
+/// recording older than that (one the title keeps and submits often) goes
+/// on with the present's count.
+#[cfg(any(feature = "diagnostics", test))]
+const WHOLE_LAG: u64 = 2;
+
+/// The listing an op of recording `recording` (0: none) goes to while frame
+/// `now` is being built: the frame the recording began in, within
+/// [`WHOLE_LAG`] presents. Recordings older than that are let go of once
+/// `frames` grows large.
+#[cfg(any(feature = "diagnostics", test))]
+fn recording_frame(frames: &mut std::collections::HashMap<u64, u64>, recording: u64, now: u64) -> u64 {
+    if recording == 0 {
+        return now;
+    }
+    let start = *frames.entry(recording).or_insert(now);
+    if frames.len() > 4096 {
+        frames.retain(|_, f| now.saturating_sub(*f) <= WHOLE_LAG);
+    }
+    if now.saturating_sub(start) > WHOLE_LAG { now } else { start }
 }
 
 #[cfg(feature = "diagnostics")]
@@ -576,6 +676,218 @@ fn dump_on() -> bool {
     *ON.get_or_init(|| folder().is_some() && std::env::var_os("VICTORY_DUMP_TARGETS").is_some())
 }
 
+/// `VICTORY_DUMP_RAW=1` (off unless `1`): each texture dump's values are
+/// also saved whole as `<name>.npy` beside its PNG ([`raw_texels`]): every
+/// texel at full size, every channel (alpha too), floats as 32-bit floats,
+/// normalized formats as their 0..1 (or -1..1) values, integer formats as
+/// 32-bit integers. The PNG is scaled for display through 8 bits (a cube
+/// curve for float colour) and at half size for targets: the 2026-12-02
+/// lighting table's 0.5 was read through that. `tools/dumpval.py` reads
+/// the `.npy` when it is there.
+fn raw_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_DUMP_RAW").is_ok_and(|v| v.trim() == "1"))
+}
+
+/// The values of a texture's texels as a NumPy array ([`raw_texels`]).
+#[derive(Debug, PartialEq)]
+struct Raw {
+    /// NumPy's type: `<f4`, `<u4` or `<i4`.
+    descr: &'static str,
+    channels: usize,
+    /// The values, little-endian, row by row.
+    bytes: Vec<u8>,
+}
+
+/// What a texel of `format` holds, for [`raw_texels`]: bytes a texel,
+/// channels, and the array's type.
+fn raw_layout(format: u32) -> Option<(usize, usize, &'static str)> {
+    const F: &str = "<f4";
+    const U: &str = "<u4";
+    const I: &str = "<i4";
+    Some(match format {
+        1 | 3 => (16, 4, U),
+        2 => (16, 4, F),
+        4 => (16, 4, I),
+        5 | 7 => (12, 3, U),
+        6 => (12, 3, F),
+        8 => (12, 3, I),
+        9..=11 | 13 => (8, 4, F),
+        12 => (8, 4, U),
+        14 => (8, 4, I),
+        15 | 17 => (8, 2, U),
+        16 => (8, 2, F),
+        18 => (8, 2, I),
+        19..=22 => (8, 1, F),
+        23 | 24 | 89 => (4, 4, F),
+        25 => (4, 4, U),
+        26 | 67 => (4, 3, F),
+        27..=29 | 31 | 87 | 88 | 90..=93 => (4, 4, F),
+        30 => (4, 4, U),
+        32 => (4, 4, I),
+        33..=35 | 37 => (4, 2, F),
+        36 => (4, 2, U),
+        38 => (4, 2, I),
+        39..=41 | 44..=46 => (4, 1, F),
+        42 | 47 => (4, 1, U),
+        43 => (4, 1, I),
+        48 | 49 | 51 => (2, 2, F),
+        50 => (2, 2, U),
+        52 => (2, 2, I),
+        53..=56 | 58 => (2, 1, F),
+        57 => (2, 1, U),
+        59 => (2, 1, I),
+        60 | 61 | 63 | 65 => (1, 1, F),
+        62 => (1, 1, U),
+        64 => (1, 1, I),
+        _ => return None,
+    })
+}
+
+/// The `w` by `h` texels of a mip read back (rows `pitch` bytes apart) as
+/// [`Raw`] values; `None` for a format not handled (block-compressed ones
+/// among them) or rows too short.
+fn raw_texels(format: u32, w: usize, h: usize, pitch: usize, rows: &[u8]) -> Option<Raw> {
+    let (n, channels, descr) = raw_layout(format)?;
+    if !spans(rows, pitch, w, h, n) {
+        return None;
+    }
+    let u16_at = |b: &[u8], i: usize| u16::from_le_bytes([b[2 * i], b[2 * i + 1]]);
+    let u32_at = |b: &[u8], i: usize| u32::from_le_bytes(b[4 * i..4 * i + 4].try_into().unwrap_or([0; 4]));
+    let unorm = |v: u32, bits: u32| v as f32 / ((1u64 << bits) - 1) as f32;
+    let snorm = |v: i32, bits: u32| (v as f32 / ((1i64 << (bits - 1)) - 1) as f32).max(-1.0);
+    let mut bytes = Vec::with_capacity(w * h * channels * 4);
+    let push_f = |v: f32, out: &mut Vec<u8>| out.extend(v.to_le_bytes());
+    for y in 0..h {
+        for x in 0..w {
+            let b = &rows[y * pitch + x * n..][..n];
+            match format {
+                // Words as they are (integer and typeless 32-bit formats).
+                1 | 3 | 4 | 5 | 7 | 8 | 15 | 17 | 18 | 42 | 43 => {
+                    for i in 0..channels {
+                        bytes.extend(u32_at(b, i).to_le_bytes());
+                    }
+                }
+                2 | 6 | 16 | 39..=41 | 19..=22 => {
+                    for i in 0..channels {
+                        bytes.extend(u32_at(b, i).to_le_bytes());
+                    }
+                }
+                9 | 10 | 33 | 34 | 53 | 54 => {
+                    for i in 0..channels {
+                        push_f(half(u16_at(b, i)), &mut bytes);
+                    }
+                }
+                11 | 35 | 55 | 56 => {
+                    for i in 0..channels {
+                        push_f(unorm(u32::from(u16_at(b, i)), 16), &mut bytes);
+                    }
+                }
+                13 | 37 | 58 => {
+                    for i in 0..channels {
+                        push_f(snorm(i32::from(u16_at(b, i) as i16), 16), &mut bytes);
+                    }
+                }
+                12 | 36 | 57 => {
+                    for i in 0..channels {
+                        bytes.extend(u32::from(u16_at(b, i)).to_le_bytes());
+                    }
+                }
+                14 | 38 | 59 => {
+                    for i in 0..channels {
+                        bytes.extend(i32::from(u16_at(b, i) as i16).to_le_bytes());
+                    }
+                }
+                23 | 24 | 25 | 89 => {
+                    let v = u32_at(b, 0);
+                    let c = [v & 0x3ff, v >> 10 & 0x3ff, v >> 20 & 0x3ff, v >> 30];
+                    for (i, &c) in c.iter().enumerate() {
+                        match format {
+                            25 => bytes.extend(c.to_le_bytes()),
+                            // The XR bias: 384 is 0.0, 894 is 1.0.
+                            89 if i < 3 => push_f((c as f32 - 384.0) / 510.0, &mut bytes),
+                            _ => push_f(unorm(c, if i < 3 { 10 } else { 2 }), &mut bytes),
+                        }
+                    }
+                }
+                26 => {
+                    let v = u32_at(b, 0);
+                    for c in [small_float(v & 0x7ff, 6), small_float(v >> 11 & 0x7ff, 6), small_float(v >> 22, 5)] {
+                        push_f(c, &mut bytes);
+                    }
+                }
+                67 => {
+                    let v = u32_at(b, 0);
+                    let scale = 2f32.powi((v >> 27) as i32 - 24);
+                    for k in 0..3 {
+                        push_f((v >> (9 * k) & 0x1ff) as f32 * scale, &mut bytes);
+                    }
+                }
+                27..=29 | 87 | 88 | 90..=93 => {
+                    let rgba = if matches!(format, 27..=29) { [b[0], b[1], b[2], b[3]] } else { [b[2], b[1], b[0], b[3]] };
+                    for c in rgba {
+                        push_f(unorm(u32::from(c), 8), &mut bytes);
+                    }
+                }
+                31 | 51 | 63 => {
+                    for &c in &b[..channels] {
+                        push_f(snorm(i32::from(c as i8), 8), &mut bytes);
+                    }
+                }
+                30 | 50 | 62 => {
+                    for &c in &b[..channels] {
+                        bytes.extend(u32::from(c).to_le_bytes());
+                    }
+                }
+                32 | 52 | 64 => {
+                    for &c in &b[..channels] {
+                        bytes.extend(i32::from(c as i8).to_le_bytes());
+                    }
+                }
+                48 | 49 | 60 | 61 | 65 => {
+                    for &c in &b[..channels] {
+                        push_f(unorm(u32::from(c), 8), &mut bytes);
+                    }
+                }
+                44..=46 => push_f(unorm(u32_at(b, 0) & 0xff_ffff, 24), &mut bytes),
+                47 => bytes.extend((u32_at(b, 0) >> 24).to_le_bytes()),
+                _ => return None,
+            }
+        }
+    }
+    Some(Raw { descr, channels, bytes })
+}
+
+/// A NumPy `.npy` file (format 1.0) of `raw`'s values, `h` by `w` by
+/// its channels.
+fn npy(h: usize, w: usize, raw: &Raw) -> Vec<u8> {
+    let mut header = format!(
+        "{{'descr': '{}', 'fortran_order': False, 'shape': ({h}, {w}, {}), }}",
+        raw.descr, raw.channels
+    );
+    // Magic, version, length, header: a multiple of 64 bytes, ended by a newline.
+    let total = (10 + header.len() + 1).next_multiple_of(64);
+    header.extend(std::iter::repeat_n(' ', total - 10 - header.len() - 1));
+    header.push('\n');
+    let mut out = Vec::with_capacity(total + raw.bytes.len());
+    out.extend_from_slice(b"\x93NUMPY\x01\x00");
+    out.extend((header.len() as u16).to_le_bytes());
+    out.extend_from_slice(header.as_bytes());
+    out.extend_from_slice(&raw.bytes);
+    out
+}
+
+/// Saves `raw` as `<name>.npy` where [`save_scaled`] saves pictures.
+fn save_npy(name: &str, h: usize, w: usize, raw: &Raw) {
+    let into = INTO.with_borrow(Clone::clone);
+    let Some(folder) = into.as_ref().or(folder()) else { return };
+    let path = folder.join(format!("{name}.npy"));
+    match std::fs::create_dir_all(folder).and_then(|()| std::fs::write(&path, npy(h, w, raw))) {
+        Ok(()) => tracing::info!(path = %path.display(), "raw values saved"),
+        Err(e) => tracing::warn!(error = %e, path = %path.display(), "raw values not saved"),
+    }
+}
+
 /// `VICTORY_DUMP_MIPS=1`: every mip of each dumped target, not mip 0 alone.
 fn mips_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -696,11 +1008,10 @@ pub(crate) fn note_copy(dst: crate::object::This, src: Option<crate::object::Thi
 /// dump of every mip of up to about 40 copies stalls the frame); without,
 /// every [`listed`] frame.
 fn copy_frame(n: u64) -> bool {
-    if wanted_shader().is_none() {
+    if wanted_shaders().is_empty() {
         return listed(n);
     }
-    let first = SHADER_FRAME.load(std::sync::atomic::Ordering::Relaxed);
-    first != u64::MAX && (n == first || n == first + 1 || shader_frame(n))
+    first_bind_frame(n) || shader_frame(n)
 }
 
 /// A draw or dispatch with a shader `VICTORY_DUMP_SOURCES` names renders
@@ -2563,6 +2874,11 @@ fn dump_one(host: &crate::host::Host, texture: &ID3D12Resource, state: u32, at: 
         let (w, h) = (((d.Width >> mip).max(1)) as usize, ((d.Height >> mip).max(1)) as usize);
         let format = f.Format.0 as u32;
         let decoded = decode(format, f.Width as usize, f.Height as usize, pitch, rows, w, h);
+        if raw_on()
+            && let Some(raw) = raw_texels(format, w, h, pitch, rows)
+        {
+            save_npy(&name, h, w, &raw);
+        }
         // Mip 0 of a target at half size, as before; other mips at half
         // size above 512 texels a side.
         let half = (at.role == Role::Target && mip == 0) || w > 512 || h > 512;
@@ -3610,5 +3926,99 @@ mod tests {
         assert!(super::decode(61, 256, 3, 256, &r8[..256 * 3 - 1], 256, 3).is_none());
         assert!(super::decode(28, 64, 2, 256, &[0; 256 + 255], 64, 2).is_none());
         assert!(super::decode(28, 64, 2, 256, &[0; 256 + 256], 64, 2).is_some());
+    }
+
+    /// `VICTORY_CAPTURE_SHADER` takes several hashes or prefixes of 8
+    /// digits or more, at most eight.
+    #[test]
+    fn several_shaders_trigger_a_capture() {
+        let (wanted, refused) =
+            super::parse_wanted(" A467D848ACE5810D,8992ac65, f9b6e272,123,xyz12345678,a467d848ace5810d00");
+        assert_eq!(wanted, ["a467d848ace5810d", "8992ac65", "f9b6e272"]);
+        assert_eq!(refused, ["123", "xyz12345678", "a467d848ace5810d00"]);
+        assert_eq!(super::wanted_index(&wanted, "8992ac65c3b6b5eb"), Some(1));
+        assert_eq!(super::wanted_index(&wanted, "0000000000000000"), None);
+        let many: Vec<String> = (0..10).map(|i| format!("{i:016x}")).collect();
+        let (wanted, refused) = super::parse_wanted(&many.join(","));
+        assert_eq!((wanted.len(), refused.len()), (super::WANTED_MOST, 2));
+        // The first bind's frame and the next are captured.
+        assert!(super::covers_first(455, 455) && super::covers_first(455, 456));
+        assert!(!super::covers_first(455, 454) && !super::covers_first(455, 457));
+        assert!(!super::covers_first(u64::MAX, u64::MAX));
+    }
+
+    /// `VICTORY_LIST_WHOLE`: a recording's ops stay in the listing of the
+    /// frame it began in across the present, within two presents.
+    #[test]
+    fn a_recording_stays_in_its_frame() {
+        let mut frames = std::collections::HashMap::new();
+        assert_eq!(super::recording_frame(&mut frames, 7, 1150), 1150);
+        // The present of 1150 came; the lighting list goes on recording.
+        assert_eq!(super::recording_frame(&mut frames, 7, 1151), 1150);
+        // A recording begun after it is the next frame's.
+        assert_eq!(super::recording_frame(&mut frames, 8, 1151), 1151);
+        assert_eq!(super::recording_frame(&mut frames, 7, 1152), 1150);
+        // Older than two presents: the present's count again.
+        assert_eq!(super::recording_frame(&mut frames, 7, 1153), 1153);
+        // No recording: the present's count.
+        assert_eq!(super::recording_frame(&mut frames, 0, 1153), 1153);
+        // Old recordings are let go of once there are many; recent ones stay.
+        for r in 100..5000 {
+            super::recording_frame(&mut frames, r, 2000);
+        }
+        assert!(!frames.contains_key(&7) && !frames.contains_key(&8));
+        assert_eq!(frames.len(), 4900);
+    }
+
+    fn raw_f32(raw: &super::Raw) -> Vec<f32> {
+        raw.bytes.chunks_exact(4).map(|b| f32::from_le_bytes(b.try_into().unwrap())).collect()
+    }
+
+    /// `VICTORY_DUMP_RAW`: texels as their values, every channel.
+    #[test]
+    fn raw_values_of_each_kind_of_format() {
+        // R16G16B16A16_FLOAT: 0.5, 1.0, 0.494 (the table's 0x3fe8), alpha 1; a pitch past the row.
+        let mut rows = vec![0u8; 16 + 8];
+        for (i, h) in [0x3800u16, 0x3c00, 0x37e8, 0x3c00].iter().enumerate() {
+            rows[2 * i..2 * i + 2].copy_from_slice(&h.to_le_bytes());
+        }
+        let raw = super::raw_texels(10, 1, 1, 16, &rows).unwrap();
+        assert_eq!((raw.descr, raw.channels), ("<f4", 4));
+        assert_eq!(raw_f32(&raw), [0.5, 1.0, super::half(0x37e8), 1.0]);
+        // R11G11B10_FLOAT: 1.0 in each channel.
+        let v: u32 = 0x3c0 | 0x3c0 << 11 | 0x1e0 << 22;
+        assert_eq!(raw_f32(&super::raw_texels(26, 1, 1, 4, &v.to_le_bytes()).unwrap()), [1.0, 1.0, 1.0]);
+        // R10G10B10A2_UNORM: 1023, 0, 511, 3.
+        let v: u32 = 1023 | 511 << 20 | 3 << 30;
+        let got = raw_f32(&super::raw_texels(24, 1, 1, 4, &v.to_le_bytes()).unwrap());
+        assert_eq!(got[..2], [1.0, 0.0]);
+        assert!((got[2] - 511.0 / 1023.0).abs() < 1e-7 && got[3] == 1.0);
+        // B8G8R8A8_UNORM comes out in RGBA order.
+        assert_eq!(raw_f32(&super::raw_texels(87, 1, 1, 4, &[0, 51, 255, 255]).unwrap()), [1.0, 0.2, 0.0, 1.0]);
+        // R32_UINT stays an integer; R8_SNORM clamps -128 to -1.
+        let raw = super::raw_texels(42, 2, 1, 8, &[1, 0, 0, 0, 0xff, 0xff, 0xff, 0xff]).unwrap();
+        assert_eq!((raw.descr, raw.bytes.as_slice()), ("<u4", &[1, 0, 0, 0, 0xff, 0xff, 0xff, 0xff][..]));
+        assert_eq!(raw_f32(&super::raw_texels(63, 2, 1, 2, &[0x80, 0x7f]).unwrap()), [-1.0, 1.0]);
+        // R9G9B9E5: 1.0, 0.5, 0 (exponent 16: scale 2^-8).
+        let v: u32 = 256 | 128 << 9 | 16 << 27;
+        assert_eq!(raw_f32(&super::raw_texels(67, 1, 1, 4, &v.to_le_bytes()).unwrap()), [1.0, 0.5, 0.0]);
+        // Rows too short, a block-compressed format: none.
+        assert!(super::raw_texels(10, 2, 1, 16, &rows[..15]).is_none());
+        assert!(super::raw_texels(71, 4, 4, 8, &[0; 64]).is_none());
+    }
+
+    /// The `.npy` header NumPy reads: magic, version 1.0, its length, a
+    /// dictionary padded to 64 bytes with a newline.
+    #[test]
+    fn npy_files_are_numpy_arrays() {
+        let raw = super::Raw { descr: "<f4", channels: 3, bytes: vec![0; 2 * 4 * 3 * 4] };
+        let file = super::npy(2, 4, &raw);
+        assert_eq!(&file[..8], b"\x93NUMPY\x01\x00");
+        let len = usize::from(u16::from_le_bytes([file[8], file[9]]));
+        assert_eq!((10 + len) % 64, 0);
+        let header = std::str::from_utf8(&file[10..10 + len]).unwrap();
+        assert!(header.starts_with("{'descr': '<f4', 'fortran_order': False, 'shape': (2, 4, 3), }"));
+        assert!(header.ends_with('\n'));
+        assert_eq!(file.len(), 10 + len + 96);
     }
 }

@@ -1,0 +1,10 @@
+{
+  "mcpServers": {
+    "open-recomp": {
+      "args": [
+        "mcp"
+      ],
+      "command": "orc"
+    }
+  }
+}

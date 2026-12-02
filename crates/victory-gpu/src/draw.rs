@@ -5233,14 +5233,16 @@ impl State {
     /// draw or dispatch with the shader `VICTORY_CAPTURE_SHADER` names makes
     /// its frame captured from here on. Before its own line is listed. A
     /// draw passes its first viewport (`VICTORY_CAPTURE_SHADER_SIZE`); a
-    /// dispatch (`compute`) none.
+    /// dispatch (`compute`) none. Also counts the op for
+    /// `VICTORY_LOOP_CAPS` (`crate::loop_caps::drawn`).
     #[cfg(feature = "diagnostics")]
     fn shader_drawn(&self, compute: bool) {
-        let Some(wanted) = crate::capture::wanted_shader() else {
+        crate::loop_caps::drawn(self.pipeline as This);
+        if crate::capture::wanted_shaders().is_empty() {
             return;
-        };
+        }
         if crate::pipeline::host_pipeline(self.pipeline as This)
-            .is_some_and(|p| p.stages.iter().any(|s| s.shader.hash == wanted))
+            .is_some_and(|p| p.stages.iter().any(|s| crate::capture::wanted_shader(&s.shader.hash)))
         {
             let viewport = self.viewports.first().filter(|_| !compute).map(|v| (v.Width as u32, v.Height as u32));
             crate::capture::shader_drawn(crate::queue::presented() + 1, viewport);
@@ -7261,11 +7263,18 @@ impl State {
         }
         #[cfg(feature = "diagnostics")]
         {
-            list.note_op(|| {
-                self.op_text(format!("indirect kind {kind} max {max} at {arguments:#x}"), kind == DISPATCH)
-            });
+            // As a direct draw or dispatch does: the capture trigger and the
+            // loop census before the op's line, its sources after it
+            // (`indirect_dumps`). The deferred lighting draws only by
+            // ExecuteIndirect: without this VICTORY_DUMP_SOURCES on it
+            // dumped nothing (run lt110, 2026-12-02).
+            let compute = indirect_dumps(kind).compute;
+            self.shader_drawn(compute);
+            list.note_op(|| self.op_text(format!("indirect kind {kind} max {max} at {arguments:#x}"), compute));
             // (Root constants a signature sets per record are not seen
-            // here: the ones bound before are read.)
+            // here: the ones bound before are read, by this line and by
+            // the sources' words.)
+            self.dump_sources(compute);
             if kind != DISPATCH {
                 self.dump_ped_albedo(list, &format!("indirect kind {kind} max {max}"));
             }
@@ -7310,7 +7319,7 @@ impl State {
         #[cfg(feature = "diagnostics")]
         {
             let how = format!("indirect kind {kind} max {max} at {arguments:#x}");
-            if kind != DISPATCH {
+            if indirect_dumps(kind).targets {
                 self.snapshot_after(list, &how);
                 self.note_fed(arguments, u64::from(stride) * u64::from(max.max(1)));
             }
@@ -8062,6 +8071,41 @@ pub(crate) fn depth_bounds(list: &HostList, min: f32, max: f32) {
     {
         // SAFETY: an open list on a device that supports depth bounds.
         unsafe { l1.OMSetDepthBounds(min, max) };
+    }
+}
+
+/// What the capture switches do for an ExecuteIndirect op of `kind` (0
+/// draw, 1 indexed draw, 2 dispatch, 10 mesh draw; `State::indirect`): as
+/// for the same op made directly. A dispatch reads the compute roots and
+/// has no render targets for `VICTORY_DUMP_AFTER`; every kind runs the
+/// capture trigger and `VICTORY_DUMP_SOURCES`.
+#[cfg(any(feature = "diagnostics", test))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct IndirectDumps {
+    /// The op's roots are the compute ones.
+    compute: bool,
+    /// Its render targets are snapshotted (`VICTORY_DUMP_AFTER`).
+    targets: bool,
+}
+
+#[cfg(any(feature = "diagnostics", test))]
+fn indirect_dumps(kind: u32) -> IndirectDumps {
+    let compute = kind == 2;
+    IndirectDumps { compute, targets: !compute }
+}
+
+#[cfg(test)]
+mod indirect_dump_tests {
+    use super::{IndirectDumps, indirect_dumps};
+
+    /// The deferred lighting draws by ExecuteIndirect (kind 0); the probe
+    /// passes dispatch by it (kind 2); meshes draw by it (kind 10).
+    #[test]
+    fn indirect_ops_dump_as_direct_ones() {
+        for kind in [0, 1, 10] {
+            assert_eq!(indirect_dumps(kind), IndirectDumps { compute: false, targets: true }, "kind {kind}");
+        }
+        assert_eq!(indirect_dumps(2), IndirectDumps { compute: true, targets: false });
     }
 }
 

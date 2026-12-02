@@ -3734,6 +3734,10 @@ struct Deferred {
     /// `VICTORY_HOST_RT_GEORECORD=1`: the stand-in records beside those
     /// top levels, filled there too ([`HostList::host_rt_record`]).
     host_rt_records: Vec<crate::host_rt::RecordFill>,
+    /// `VICTORY_HOST_RT_REBUILD`: clones setting bottom levels aside
+    /// (dest, source), which the list's prelude runs at its first
+    /// submission only ([`HostList::host_rt_aside`]).
+    host_rt_asides: Vec<(u64, u64)>,
     /// `VICTORY_UPLOADS_AHEAD`: its prelude uploads ran in the prelude
     /// ahead of its submission's first list (`HostList::uploads_ahead`):
     /// its own prelude leaves them out.
@@ -13367,7 +13371,17 @@ impl HostList {
         // before it).
         let host_rt_fills = self.deferred().host_rt_fills.clone();
         let host_rt_records = self.deferred().host_rt_records.clone();
-        if barriers.is_empty() && syncs.is_empty() && budget.is_none() && uploads.is_empty() && host_rt_fills.is_empty() {
+        // The clones setting bottom levels aside: taken by the first run's
+        // prelude, so no later run of the list has them
+        // ([`HostList::host_rt_aside`]).
+        let host_rt_asides = if again { Vec::new() } else { std::mem::take(&mut self.deferred().host_rt_asides) };
+        if barriers.is_empty()
+            && syncs.is_empty()
+            && budget.is_none()
+            && uploads.is_empty()
+            && host_rt_fills.is_empty()
+            && host_rt_asides.is_empty()
+        {
             return None;
         }
         drop(states);
@@ -13396,6 +13410,9 @@ impl HostList {
         let recorded = unsafe {
             allocator.Reset().and_then(|()| {
                 list.Reset(allocator, None)?;
+                // First: the list's own steps after this prelude may take
+                // the ranges these clones read.
+                crate::host_rt::aside_at_submission(list, &host_rt_asides);
                 if !to_copy.is_empty() {
                     list.ResourceBarrier(&to_copy);
                 }
@@ -14195,6 +14212,16 @@ impl HostList {
     /// until it is reset.
     pub(crate) fn host_rt_record(&self, record: crate::host_rt::RecordFill) {
         self.deferred().host_rt_records.push(record);
+    }
+
+    /// `VICTORY_HOST_RT_REBUILD`: a clone setting a bottom level aside
+    /// (`crate::host_rt::Batch::aside`), which the list's prelude runs at
+    /// the list's first submission, before anything of the list, and never
+    /// again: a later run of the list (at a later submission before its
+    /// reset, or its second in one submission) may find the source's range
+    /// given to a build since (`crate::host_rt::aside_at_submission`).
+    pub(crate) fn host_rt_aside(&self, dest: u64, source: u64) {
+        self.deferred().host_rt_asides.push((dest, source));
     }
 
     /// `VICTORY_PED_WATCH`: a watched draw picks a texture from `slot`.

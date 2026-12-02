@@ -76,6 +76,8 @@ mod inplace;
 mod launches;
 mod keep;
 mod levels;
+#[cfg(feature = "diagnostics")]
+mod loop_caps;
 #[cfg(not(windows))]
 pub mod linux;
 pub mod list;

@@ -749,6 +749,11 @@ struct Window {
     dark_hits: u64,
     hit_light: [f64; 3],
     other_light: [f64; 3],
+    /// Of the rays with a bin and a record, by [`ray_class`]: the rays and
+    /// their light summed (the far path's, the near hits in the field
+    /// view, those in the main view).
+    class_rays: [u64; 3],
+    class_light: [[f64; 3]; 3],
     /// Samples a read of title memory failed for.
     unread: u64,
     /// Of the rays with a bin, read with their records: those with no
@@ -1153,6 +1158,12 @@ impl Tally {
                         if record.is_some_and(|r| r.near) {
                             near.push((slot, dark));
                         }
+                        if let Some(k) = record.map(|r| Self::ray_class(&r)) {
+                            self.w.class_rays[k] += 1;
+                            for (s, c) in self.w.class_light[k].iter_mut().zip(rgb) {
+                                *s += f64::from(c);
+                            }
+                        }
                         self.split(bin, dark, record, bound, &tables, materials.as_deref(), early.as_ref());
                         &mut self.w.hit_light
                     } else {
@@ -1300,6 +1311,16 @@ impl Tally {
         }
     }
 
+    /// A ray with a bin by its record: 0 the far path (no near hit), 1 a
+    /// near hit in the field view, 2 a near hit in the main view.
+    fn ray_class(r: &Record) -> usize {
+        match (r.near, r.main) {
+            (false, _) => 0,
+            (true, false) => 1,
+            (true, true) => 2,
+        }
+    }
+
     /// A ray with bin `bin` (not 0xffff), `dark` or not, and its record.
     #[allow(clippy::too_many_arguments)]
     fn split(
@@ -1384,7 +1405,9 @@ impl Tally {
             "host rt probes light: probe resolves in traced pictures run {} left out {} (in the stand-in's run {} \
              left out {}); run with an input written by: {}; sampled pictures {} (unread {}): their probe resolves' \
              thread groups run {} left out {}, run with an input written by: {}; rays {} with a bin (hits) {}, of \
-             them with no light {}; mean light of the hits {} and of the other rays {}; of the rays with a bin, \
+             them with no light {}; mean light of the hits {} and of the other rays {}; of the rays with a bin \
+             and a record, the rays and their mean light: the far path (no near hit) {} {}, near hits in the field \
+             view {} {}, in the main view {} {}; of the rays with a bin, \
              read with their hit records (rays/with no light; records unread {}): with no near hit (dword 2 bit 31 \
              clear: the far path's bin, cb 0x4c = {far_bin}; binned otherwise {}) {}, of them with a far hit (bit \
              28) {}; near hits {}: by face back {} front {} (bit 30); by the resolve's lookup (m = the contribution \
@@ -1421,6 +1444,12 @@ impl Tally {
             w.dark_hits,
             mean(w.hit_light, w.hits),
             mean(w.other_light, w.rays - w.hits),
+            w.class_rays[0],
+            mean(w.class_light[0], w.class_rays[0]),
+            w.class_rays[1],
+            mean(w.class_light[1], w.class_rays[1]),
+            w.class_rays[2],
+            mean(w.class_light[2], w.class_rays[2]),
             w.unrecorded,
             w.far_path_other_bin,
             w.far_path,
@@ -1974,6 +2003,13 @@ mod tests {
         assert_eq!((w.far_path, w.far_hit, w.far_path_other_bin), (Split { rays: 1, dark: 1 }, Split::default(), 0));
         assert_eq!(w.near, Split { rays: 4, dark: 3 });
         assert_eq!(w.faces, [Split { rays: 3, dark: 2 }, Split { rays: 1, dark: 1 }]);
+        // The light by class: the far path's ray (dark), three near hits in
+        // the field view, one in the main view; every hit has a record, so
+        // the classes' light adds up to the hits'.
+        assert_eq!(w.class_rays, [1, 3, 1]);
+        assert_eq!(w.class_light[0], [0.0; 3]);
+        let summed: Vec<f64> = (0..3).map(|c| w.class_light.iter().map(|l| l[c]).sum()).collect();
+        assert_eq!(summed, w.hit_light.to_vec());
         let one = |dark| Split { rays: 1, dark };
         assert_eq!(w.lookups, [one(0), one(1), one(1), one(1), Split::default()]);
         // t356's view at the record; t355's the previous one (its worst).

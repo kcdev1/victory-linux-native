@@ -71,14 +71,28 @@
 //! wave only by three branches: no lane on the screen (0xd40), the wave's
 //! lamp without bit 28 in the third dword of its record at `cb[s94 + 16]`
 //! (0xd98-0xdbc), and no lane left once those facing away are decided
-//! (0x1264-0x1284); and its dispatch is indirect, the group count being
-//! the tiles `CS_GenerateShadowMasks_Checkerboard_NoHair` (5cf00dc3)
-//! appended (counter dword 4, 0x7a80: a wave whose shadow map visibility
-//! varies past the threshold in dword 3, 0x7914; the counters are u31),
-//! divided by 1 or 2 as a constant's low bits say, rounded down, by
-//! `CS_SetShadowMaskIndirectArgs` (495c6013, 0x40-0xe0)
-//! (`emit::splice_tests::lamps`, "runs where the walk did"). Which of
-//! these held in those scenes is not in the runs' logs.
+//! (0x1264-0x1284) (`emit::splice_tests::lamps`, "runs where the walk
+//! did").
+//!
+//! Its dispatch is indirect, one group a tile: the group reads its tile
+//! record (8 bytes) from u49 (table dword 56, 0x38) by its group id (0xa0),
+//! and the group count is u31 dword 5, which `CS_SetShadowMaskIndirectArgs`
+//! (495c6013) copies into dword 0 of u51 (table dword 8, 0xec-0x104) when
+//! its root constant (s6, b500) is not 0. `CS_GenerateShadowMasks_
+//! Checkerboard_NoHair` (5cf00dc3) adds a tile there (dword 5 at 0x7bd8,
+//! the record at 0x7c1c) for a lit wave whose lamp has no bit 0 in dword
+//! `+0x8c` of its record (0x7224), or has bit 28 in `+24` (0x7258) and its
+//! line to the wave's points passes through one of the boxes in t380
+//! (table dword 8, 24 bytes each, `b5 + 0x60` of them and at most 256:
+//! 0x1214, 0x1400, the loop 0x7580-0x7710). The title binds t380 only
+//! while it has such boxes (1 to 32 in the runs saved by 2026-12-02) and
+//! a null view otherwise (1942 of those runs' 2372 classifier
+//! dispatches), so a frame without them traces no lamp shadow: a count of
+//! 0 there is the title's. Counter dword 4 (0x7a80, the variance
+//! test at 0x7914) is the other list (u48, 12 bytes): 495c6013 writes it,
+//! divided by 1 or 2 as `b5 + 0x88`'s low bits say, into u50 (table dword
+//! 16, 0x24-0xe0), the indirect record of `0ea6fac38d096770`, not of this
+//! tracer (`emit::splice_tests::lamps`, "group count").
 //!
 //! shortcut (both, as the template's regions): the console's node-visit
 //! budget (0xfffe visits, counted for the whole wave at the top level) is

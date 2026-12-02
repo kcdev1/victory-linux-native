@@ -112,6 +112,7 @@ mod splice_sun_tests;
 #[cfg(test)]
 mod splice_walks_tests;
 mod threading;
+mod trips;
 pub mod validator;
 #[cfg(test)]
 mod valu_tests;

@@ -1,0 +1,105 @@
+#!/usr/bin/env -S python3 -I
+"""tools/shader-names: shader hash -> name, stage, archive and offset.
+
+  shader-names build [CENSUS...]   (re)build the index from census files
+                                   (default: $VICTORY_WORK/tools/census/*.census, the
+                                   work folder being the one above this worktree;
+                                   lines `<archive>@<offset> <name> #<hash> ~<crc> <stage>\t...`
+                                   as `victory translate --list` writes them)
+  shader-names QUERY...            look up: a 16-digit hash, a hash prefix
+                                   (4 digits or more), or a name pattern
+                                   (a regular expression, case-insensitive)
+  shader-names --tsv QUERY...      the same, as tab-separated fields
+  shader-names stats               counts by stage and archive
+
+The index lives in ~/.cache/victory-rf/shader-names.tsv (outside the repo: it
+is derived from the game's files). Every 16-digit hash in the listings
+(`[compute <hash>]`, `[vertex <hash>, pixel <hash>]`) and the switches
+(VICTORY_DUMP_SOURCES, VICTORY_CAPTURE_SHADER, ...) is this hash.
+"""
+
+import glob
+import os
+import re
+import sys
+
+sys.dont_write_bytecode = True
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import rflib  # noqa: E402
+
+LINE = re.compile(r'^(?P<archive>[^@\s]+)@(?P<offset>0x[0-9a-fA-F]+) (?P<name>.+?) #(?P<hash>[0-9a-f]{16}) ~[0-9a-f]{8} (?P<stage>[A-Za-z]+)\b')
+DEFAULT = os.path.join(rflib.WORK, 'tools', 'census', '*.census')
+
+
+def build(paths):
+    paths = paths or sorted(glob.glob(DEFAULT))
+    if not paths:
+        rflib.die(f'no census files (looked for {DEFAULT})')
+    rows, dup, bad = {}, 0, 0
+    for p in paths:
+        with open(p, errors='replace') as f:
+            for line in f:
+                m = LINE.match(line)
+                if not m:
+                    bad += line.strip() != '' and '@' in line[:200]
+                    continue
+                h = m['hash']
+                if h in rows:
+                    dup += 1
+                    continue
+                rows[h] = (m['name'], m['stage'], m['archive'], m['offset'].lower())
+    os.makedirs(rflib.CACHE, exist_ok=True)
+    tmp = rflib.NAMES_INDEX + '.tmp'
+    with open(tmp, 'w') as f:
+        f.write('# hash\tname\tstage\tarchive\toffset (tools/shader-names build from ' + ' '.join(paths) + ')\n')
+        for h in sorted(rows):
+            f.write(h + '\t' + '\t'.join(rows[h]) + '\n')
+    os.replace(tmp, rflib.NAMES_INDEX)
+    print(f'{len(rows)} shaders indexed ({dup} repeated hashes, {bad} lines not read) -> {rflib.NAMES_INDEX}')
+
+
+def lookup(queries, tsv):
+    names = rflib.load_names()
+    if not names:
+        rflib.die('no index yet: run `tools/shader-names build`')
+    found = 0
+    for q in queries:
+        ql = q.lower()
+        if re.fullmatch(r'[0-9a-f]{16}', ql):
+            hits = [ql] if ql in names else []
+        elif re.fullmatch(r'[0-9a-f]{4,15}', ql):
+            hits = sorted(h for h in names if h.startswith(ql))
+        else:
+            rx = re.compile(q, re.I)
+            hits = sorted(h for h, v in names.items() if rx.search(v[0]))
+        if not hits:
+            print(f'{q}: not in the index', file=sys.stderr)
+        for h in hits:
+            name, stage, archive, offset = names[h]
+            found += 1
+            if tsv:
+                print('\t'.join((h, name, stage, archive, offset)))
+            else:
+                print(f'{h} {stage:2s} {rflib.short_name(name)}  ({os.path.basename(archive)}@{offset})')
+    return found
+
+
+def main():
+    args = sys.argv[1:]
+    if not args or args[0] in ('-h', '--help'):
+        print(__doc__)
+        return
+    if args[0] == 'build':
+        build(args[1:])
+    elif args[0] == 'stats':
+        from collections import Counter
+        names = rflib.load_names()
+        print(Counter(v[1] for v in names.values()))
+        print(Counter(os.path.basename(v[2]) for v in names.values()))
+    else:
+        tsv = args[0] == '--tsv'
+        sys.exit(0 if lookup(args[1:] if tsv else args, tsv) else 1)
+
+
+if __name__ == '__main__':
+    main()

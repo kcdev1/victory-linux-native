@@ -1,0 +1,15 @@
+[
+ {"name": "papers locker", "kind": "bounce", "box": [745, 310, 830, 360]},
+ {"name": "paper low", "kind": "bounce", "box": [760, 400, 830, 440]},
+ {"name": "right wall upper", "kind": "bounce", "box": [880, 40, 950, 90]},
+ {"name": "poster photo", "kind": "bounce", "box": [770, 50, 850, 100]},
+ {"name": "left wall upper", "kind": "bounce", "box": [20, 40, 120, 120]},
+ {"name": "left wall mid", "kind": "bounce", "box": [20, 200, 120, 300]},
+ {"name": "locker door dark", "kind": "bounce", "box": [700, 280, 730, 330]},
+ {"name": "window sky", "kind": "direct", "box": [330, 60, 420, 150]},
+ {"name": "window ground", "kind": "direct", "box": [450, 330, 600, 420]},
+ {"name": "window frame bottom", "kind": "direct", "box": [300, 465, 600, 475]},
+ {"name": "shirt lettering dark", "kind": "direct", "box": [140, 395, 380, 445], "ref_box": [145, 390, 385, 445], "pct": [0, 15]},
+ {"name": "shirt median band", "kind": "direct", "box": [90, 330, 450, 510], "ref_box": [80, 330, 460, 510], "pct": [40, 60]},
+ {"name": "hair dark", "kind": "direct", "box": [160, 90, 320, 330], "ref_box": [170, 90, 330, 330], "pct": [0, 30]}
+]

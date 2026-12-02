@@ -1,0 +1,4 @@
+name = "VIctory native Linux fork"
+kb = "openrecomp/open-recomp"
+default_scope = "platform/xseries/game/7952987a"
+repo = "kcdev1/victory-linux-native"

@@ -597,6 +597,109 @@ fn evict_after() -> Option<u64> {
     *ON.get_or_init(|| evict_from(std::env::var("VICTORY_HOST_RT_EVICT").ok().as_deref()))
 }
 
+/// The memory, in MiB, that bottom levels evicted by their age at the cap
+/// are set aside in with `VICTORY_HOST_RT_REBUILD=1`
+/// ([`Planner::aside_cap`]), apart from the pool and its cap.
+const ASIDE_MIB: u64 = 64;
+/// The most MiB `VICTORY_HOST_RT_REBUILD` may name.
+const ASIDE_MOST_MIB: u64 = 256;
+/// A buffer of aside memory, at most (and the aside cap at most).
+const ASIDE_CHUNK: u64 = 16 << 20;
+
+/// How much memory `VICTORY_HOST_RT_REBUILD` (`text`) gives bottom levels
+/// evicted by their age at the cap, set aside as they were and brought
+/// back when a top level names them again ([`Planner::aside_cap`]): `1` or
+/// `on` [`ASIDE_MIB`] MiB, or a number of MiB from 2 to
+/// [`ASIDE_MOST_MIB`]; unset, `0` or `off`: none, nothing is set aside, as
+/// before.
+fn rebuild_from(text: Option<&str>) -> Option<u64> {
+    match text.map(str::trim) {
+        None | Some("" | "0" | "off") => None,
+        Some("1" | "on") => Some(ASIDE_MIB << 20),
+        Some(t) => match t.parse::<u64>() {
+            Ok(mib) if (2..=ASIDE_MOST_MIB).contains(&mib) => Some(mib << 20),
+            _ => {
+                tracing::warn!(value = t, "VICTORY_HOST_RT_REBUILD: not 1, 0 or 2 to 256 MiB, nothing is set aside");
+                None
+            }
+        },
+    }
+}
+
+/// [`rebuild_from`] from the environment.
+fn rebuild() -> Option<u64> {
+    static ON: OnceLock<Option<u64>> = OnceLock::new();
+    *ON.get_or_init(|| rebuild_from(std::env::var("VICTORY_HOST_RT_REBUILD").ok().as_deref()))
+}
+
+/// `VICTORY_HOST_RT_HIDE`'s value: whether the characters are hidden
+/// ([`Planner::hide_card`]): only for `card`.
+fn hide_card_from(value: Option<&str>) -> bool {
+    match value.map(str::trim) {
+        None | Some("" | "0" | "off") => false,
+        Some("card") => true,
+        Some(other) => {
+            tracing::warn!(value = other, "VICTORY_HOST_RT_HIDE: not card or 0, nothing is hidden");
+            false
+        }
+    }
+}
+
+/// [`hide_card_from`] from the environment.
+fn hide_card() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| hide_card_from(std::env::var("VICTORY_HOST_RT_HIDE").ok().as_deref()))
+}
+
+/// The most bottom levels set aside one top level's build brings back
+/// ([`Planner::bring_back`]); the rest wait for the next top level that
+/// names them.
+const REBUILD_MOST: usize = 256;
+
+/// A bottom level evicted by its age at the cap, set aside as it was: a
+/// clone of it (`CopyRaytracingAccelerationStructure` CLONE, the only
+/// kind besides COMPACT vkd3d-proton makes: no serialising) in aside
+/// memory ([`Planner::aside_cap`]), and what the structure it was is
+/// made of again when it is brought back ([`Planner::bring_back`]).
+struct Aside {
+    /// Its range of aside memory, its host GPU address and bytes.
+    span: Span,
+    gpu: u64,
+    len: u64,
+    /// Where its clone was recorded: it holds the structure once that
+    /// list is submitted, nothing if the list was discarded.
+    mark: Arc<Mark>,
+    /// The title addresses that named the structure, while none names
+    /// anything else.
+    names: Vec<u64>,
+    /// The frame it was set aside: the oldest go first for room.
+    since: u64,
+    signature: Signature,
+    prebuild: Prebuild,
+    stamp: Option<Stamp>,
+    doubts: u8,
+    sources: Option<Arc<[victory_shader::georecord::Geometry]>>,
+    /// Its [`Kind`] (none of [`Kind::DYNAMIC`]) and the title memory it was
+    /// built from ([`Structure::proof`]): read again before it is brought
+    /// back, the same bytes, or it is not.
+    kind: u8,
+    proof: Arc<[Region]>,
+}
+
+/// A bottom level set aside being brought back ([`Planner::bring_back`])
+/// on a list not submitted yet: the [`Aside`] (its range still read by
+/// that list) and the id of the structure brought back. Submitted, it was
+/// brought back; discarded, it is set aside again
+/// ([`Planner::settle_bringing`]).
+struct Bringing {
+    aside_id: u64,
+    aside: Aside,
+    id: u64,
+    mark: Arc<Mark>,
+    /// The frame it was planned in.
+    frame: u64,
+}
+
 /// Whether `VICTORY_HOST_RT_RECORD_ORDER` (`text`) asks for a dispatch's
 /// own top level to be the one named at its record whatever frame that was
 /// built in, as before [`AtSubmission::Frame`]: `1`.
@@ -1139,6 +1242,8 @@ impl Recording {
         // The compacted copies are the list's builds too: discarded, they
         // are nothing.
         builds.extend(batch.copies.iter().map(|c| c.built));
+        // So are the bottom levels brought back from aside memory.
+        builds.extend(batch.back.iter().map(|c| c.built));
         Recording { mark, builds, tops: std::mem::take(&mut batch.tops), sink }
     }
 
@@ -1528,6 +1633,20 @@ pub(crate) struct Batch {
     /// sources until the list is reset ([`Hold`]).
     pub(crate) copies: Vec<CompactCopy>,
     pub(crate) holds: Vec<Hold>,
+    /// [`Planner::aside_cap`]: clones of bottom levels evicted by their age
+    /// into aside memory, `from` the structure's id and build, `built` the
+    /// [`Aside`]'s id and 0, run in the list's prelude at its first
+    /// submission only (`crate::host::HostList::host_rt_aside`), before
+    /// anything of the list: a list runs again at a later submission until
+    /// it is reset (and twice when a submission names it twice), and by
+    /// then a build of it, or of a list after it, may have taken the range
+    /// such a clone reads; and clones of bottom levels set aside back into
+    /// the pool, in the list's steps after the compacting copies, before
+    /// the builds (the top levels that name them), `from` the [`Aside`],
+    /// `built` the new structure's id and 1: run again with the list, their
+    /// source and dest held until its reset ([`Planner::bring_back`]).
+    pub(crate) aside: Vec<CompactCopy>,
+    pub(crate) back: Vec<CompactCopy>,
     /// With geometry records: the served transforms of the batch's bottom
     /// levels, read again at the list's submission
     /// ([`record::late_transforms`]).
@@ -1684,6 +1803,28 @@ impl Pool {
         free.insert(at, len);
     }
 
+    /// Takes what is free of `s` out of the free ranges (their parts
+    /// outside it stay free): the ranges taken, in order.
+    fn carve(&mut self, s: Span) -> Vec<Span> {
+        let free = &mut self.chunks[s.chunk].free;
+        let end = s.offset + s.len;
+        let first = free.range(..=s.offset).next_back().map_or(s.offset, |(&at, _)| at);
+        let over: Vec<(u64, u64)> = free.range(first..end).map(|(&at, &n)| (at, n)).filter(|&(at, n)| at + n > s.offset).collect();
+        let mut taken = Vec::new();
+        for (at, n) in over {
+            free.remove(&at);
+            if at < s.offset {
+                free.insert(at, s.offset - at);
+            }
+            if at + n > end {
+                free.insert(end, at + n - end);
+            }
+            let (from, to) = (at.max(s.offset), (at + n).min(end));
+            taken.push(Span { chunk: s.chunk, offset: from, len: to - from });
+        }
+        taken
+    }
+
     fn gpu(&self, s: Span) -> u64 {
         self.chunks[s.chunk].gpu + s.offset
     }
@@ -1788,12 +1929,46 @@ struct Structure {
     sources: Option<Arc<[victory_shader::georecord::Geometry]>>,
     /// A top level's geometry record ([`record`]).
     record: Option<record::RecordAt>,
+    /// With [`Planner::aside_cap`], a bottom level's [`Kind`] bits: what
+    /// may change it other than a build the planner sees, and whether it
+    /// is a compacted copy (0 without the switch).
+    kind: u8,
+    /// With [`Planner::aside_cap`], a bottom level that nothing but a build
+    /// of the title's changes ([`Kind::DYNAMIC`] none of it): every byte of
+    /// title memory its last build was made from, by hash (the CPU's reads
+    /// of it, its vertices the card read in place, its transforms). What
+    /// proves it is still the title's structure when it is brought back
+    /// ([`Planner::bring_back`]). None otherwise.
+    proof: Option<Arc<[Region]>>,
 }
 
 impl Structure {
     fn updatable(&self) -> bool {
         self.signature.flags & ALLOW_UPDATE != 0
     }
+}
+
+/// [`Structure::kind`]'s bits, with `VICTORY_HOST_RT_REBUILD`.
+struct Kind;
+
+impl Kind {
+    /// Built to take updates: the title refits it (its skinned peds and
+    /// props, every frame), from what it is on the card at the time.
+    const UPDATABLE: u8 = 1;
+    /// Vertices or transforms the card writes (the title's skinning
+    /// passes), read in place by its build.
+    const CARD_WRITTEN: u8 = 2;
+    /// Indices taken on the card by our skinned pass
+    /// (`VICTORY_HOST_RT_SKINNED`, [`CardIndices`]).
+    const CARD_INDICES: u8 = 4;
+    /// Some title memory it was built from could not be read on the CPU:
+    /// nothing proves it again.
+    const UNREAD: u8 = 8;
+    /// A compacted copy.
+    const COMPACTED: u8 = 16;
+    /// What keeps a bottom level from being set aside: something else than
+    /// a build the planner sees may change it, or nothing proves it.
+    const DYNAMIC: u8 = Self::UPDATABLE | Self::CARD_WRITTEN | Self::CARD_INDICES | Self::UNREAD;
 }
 
 /// Counts over a report window.
@@ -2005,6 +2180,52 @@ pub(crate) struct Counters {
     pub(crate) aged_out: u64,
     pub(crate) aged_out_bytes: u64,
     pub(crate) aged_out_spared: u64,
+    /// [`Planner::aside_cap`]: bottom levels evicted by their age set aside
+    /// (cloned into aside memory) and their bytes; evicted and not set
+    /// aside: aside memory had no room, or the structure was not one to
+    /// clone (not valid, or its last build's list was discarded).
+    pub(crate) set_aside: u64,
+    /// Instances given mask 0 by [`Planner::hide_card`].
+    pub(crate) hidden: u64,
+    pub(crate) set_aside_bytes: u64,
+    pub(crate) aside_no_room: u64,
+    pub(crate) aside_unfit: u64,
+    /// Set aside and let go of: the oldest, for room in aside memory (one
+    /// let go of only where that makes a range of the room asked for); as
+    /// the title built at (or refused a build at) every address that
+    /// named them; as their clone's list was discarded (their addresses
+    /// name nothing, "evicted", until the title builds there again).
+    pub(crate) aside_dropped: u64,
+    pub(crate) aside_replaced: u64,
+    pub(crate) aside_lost: u64,
+    /// Brought back into the pool (a clone of the clone) as a top level
+    /// named them, counted once that list is submitted; left for a later
+    /// one as their clone's list was not submitted yet; not brought back
+    /// as the pool had no room (free, a new buffer under the cap, or
+    /// bottom levels evicted by their age; never a top level shed: not a
+    /// refused build, counted apart from the refusals at the cap and the
+    /// cap's other counts).
+    pub(crate) brought_back: u64,
+    pub(crate) back_waiting: u64,
+    pub(crate) back_no_room: u64,
+    /// Brought back on a list discarded (reset without a submission): set
+    /// aside again, named by its addresses as before
+    /// ([`Planner::settle_bringing`]).
+    pub(crate) back_undone: u64,
+    /// Evicted and not set aside as something else than a build the
+    /// planner sees may change them ([`Kind::DYNAMIC`]): built to take
+    /// updates (the title refits them), vertices or transforms the card
+    /// writes, indices our skinned pass takes, title memory not all read.
+    pub(crate) aside_dynamic: [u64; 4],
+    /// Of those brought back, compacted copies; set aside and not brought
+    /// back as the title memory they were built from holds other bytes now
+    /// (or the card writes it), let go of; the bytes read to tell, and the
+    /// time; the bytes read at builds for their proof ([`Planner::kind_of`]).
+    pub(crate) back_compacted: u64,
+    pub(crate) back_changed: u64,
+    pub(crate) back_proof_read: u64,
+    pub(crate) back_proof_us: u64,
+    pub(crate) proof_read: u64,
     /// Geometry records ([`record`]).
     pub(crate) records: record::RecordCounts,
 }
@@ -2025,7 +2246,32 @@ pub(crate) struct ViewShape {
     pub(crate) lo: [i32; 3],
     pub(crate) hi: [i32; 3],
     pub(crate) any: bool,
+    /// Its instances, and of them those of [`ViewShape::card`]'s kind.
+    pub(crate) instances: u64,
+    /// The instances whose bottom level the card changes between the
+    /// title's builds ([`Kind::CARD_WRITTEN`] or [`Kind::CARD_INDICES`]:
+    /// the skinned peds and the hair; known only with
+    /// `VICTORY_HOST_RT_REBUILD`, which sorts bottom levels by kind), their
+    /// triangles, and their masks or'd and and'd (0 for none).
+    pub(crate) card: u64,
+    pub(crate) card_triangles: u64,
+    pub(crate) card_masks: u8,
+    pub(crate) card_masks_all: u8,
+    /// The instances no ray of the probe tracer's near loops
+    /// ([`PROBE_NEAR_MASK`]) and of the irradiance cache gather
+    /// ([`CACHE_GATHER_MASK`]) can hit, by their mask; and of them those of
+    /// [`ViewShape::card`]'s kind.
+    pub(crate) unseen: [u64; 2],
+    pub(crate) card_unseen: [u64; 2],
 }
+
+/// The instance mask of the probe tracer's near loops L1-L3
+/// (`victory_shader`'s `emit/hosted.rs` `NEAR_MASK`: 0xc5c, 0x1ad4, 0x2684
+/// of f22a76fcb967ee59).
+const PROBE_NEAR_MASK: u8 = 0xda;
+/// The instance mask of the irradiance cache gather's loops but its far
+/// field's (`victory_shader::splice::IC_GATHER_REGISTERS`).
+const CACHE_GATHER_MASK: u8 = 0x58;
 
 impl ViewShape {
     fn add(&mut self, other: &ViewShape) {
@@ -2043,6 +2289,17 @@ impl ViewShape {
         for k in 0..3 {
             self.lo[k] = self.lo[k].min(other.lo[k]);
             self.hi[k] = self.hi[k].max(other.hi[k]);
+        }
+        self.instances += other.instances;
+        if other.card != 0 {
+            self.card_masks_all = if self.card == 0 { other.card_masks_all } else { self.card_masks_all & other.card_masks_all };
+        }
+        self.card += other.card;
+        self.card_triangles += other.card_triangles;
+        self.card_masks |= other.card_masks;
+        for k in 0..2 {
+            self.unseen[k] += other.unseen[k];
+            self.card_unseen[k] += other.card_unseen[k];
         }
     }
 }
@@ -2325,6 +2582,61 @@ pub(crate) struct Planner {
     /// this many frames go before a build is refused
     /// ([`Planner::evict_unused`]). None as made.
     pub(crate) evict_after: Option<u64>,
+    /// [`rebuild`]: the most bytes of aside memory, apart from the pool
+    /// and its cap. A bottom level evicted by its age at the cap
+    /// ([`Planner::evict_unused`]) is set aside first ([`Aside`]: a clone
+    /// run once, in its list's prelude at that list's first submission,
+    /// before anything of the list: [`Batch::aside`]), the oldest set
+    /// aside going for room; when a top level of the title names one of
+    /// its addresses again (the title builds a structure once and names it
+    /// as long as it keeps it, so that address named nothing until the
+    /// title built there again, and rays went through it), it is brought
+    /// back into the pool before that top level ([`Planner::bring_back`]):
+    /// the very structure, cloned twice, nothing built from title memory.
+    /// Only a bottom level that nothing but a build of the title's changes
+    /// ([`Kind::DYNAMIC`] none of it), and only while the title memory it
+    /// was built from holds the same bytes ([`Structure::proof`],
+    /// [`Planner::proven`]). None as made: nothing is set aside, as before.
+    pub(crate) aside_cap: Option<u64>,
+    /// `VICTORY_HOST_RT_HIDE=card` (diagnostic, off): instances whose bottom
+    /// level the card changes ([`Kind::CARD_WRITTEN`], [`Kind::CARD_INDICES`]:
+    /// the skinned peds and the hair; known with [`Planner::aside_cap`]) are
+    /// given mask 0, so no ray of any spliced tracer hits them: what the
+    /// characters give the traced light, by its absence.
+    pub(crate) hide_card: bool,
+    aside: Pool,
+    /// The bottom levels set aside, by their own ids, and the title
+    /// addresses that name them.
+    asides: HashMap<u64, Aside>,
+    aside_names: HashMap<u64, u64>,
+    /// Ranges of aside memory let go of that no bring-back reads, with the
+    /// mark of the list whose prelude clones into them (once, at its first
+    /// submission: [`Batch::aside`]): free once that list is submitted
+    /// (any list given the range is recorded after that, so submitted
+    /// after it, and runs after it on the one queue) or discarded (the
+    /// clone never runs).
+    aside_held: Vec<(Span, Arc<Mark>)>,
+    /// Ranges of aside memory a bring-back read ([`Batch::back`]: in the
+    /// list's own steps, which run again at every submission of it until
+    /// its reset), as the pool's `held`: the frame, the range, and the id
+    /// of the structure brought back, which that list holds until it is
+    /// reset ([`Hold`]): free [`KEEP_FRAMES`] on and once no list holds it.
+    aside_read: Vec<(u64, Span, u64)>,
+    /// Bottom levels set aside being brought back on lists not submitted
+    /// yet ([`Planner::settle_bringing`]).
+    bringing: Vec<Bringing>,
+    /// Ranges of the pool that the clone of a bottom level set aside,
+    /// recorded under the mark, reads (in that list's prelude, once, at its
+    /// first submission): not given out (on another list, which may be
+    /// submitted first) until that list is submitted or discarded.
+    unread: Vec<(Span, Arc<Mark>)>,
+    /// While a batch is planned: its list's mark, the clones setting
+    /// bottom levels aside it records first (in its prelude), and the pool
+    /// ranges they read (a build of the batch may take them: the prelude
+    /// runs before the list, once).
+    planning: Option<Arc<Mark>>,
+    setting_aside: Vec<CompactCopy>,
+    reading: Vec<Span>,
     /// [`georecord`]: each top level built gets a geometry record
     /// ([`record`]). Off as made.
     pub(crate) georecord: bool,
@@ -2382,6 +2694,18 @@ impl Planner {
             compact_frame: (0, 0),
             tidy: false,
             evict_after: None,
+            aside_cap: None,
+            hide_card: false,
+            aside: Pool { best: true, ..Pool::default() },
+            asides: HashMap::new(),
+            aside_names: HashMap::new(),
+            aside_held: Vec::new(),
+            aside_read: Vec::new(),
+            bringing: Vec::new(),
+            unread: Vec::new(),
+            planning: None,
+            setting_aside: Vec::new(),
+            reading: Vec::new(),
             georecord: false,
             records: Pool::default(),
             records_held: Vec::new(),
@@ -2422,6 +2746,9 @@ impl Planner {
         let now = self.now;
         self.drain();
         self.switch_copies();
+        if !self.bringing.is_empty() {
+            self.settle_bringing();
+        }
         self.give_held();
         self.staged.retain(|&(f, _)| f + KEEP_FRAMES > now);
         self.promote();
@@ -2441,6 +2768,44 @@ impl Planner {
             self.pool.give(s);
         }
         self.release_records(now);
+        self.give_read();
+    }
+
+    /// Pool ranges a clone setting a bottom level aside reads
+    /// ([`Planner::unread`]), and aside memory let go of
+    /// ([`Planner::aside_held`]), whose list was submitted or discarded,
+    /// are free again: those clones run once, in that list's prelude at its
+    /// first submission ([`Batch::aside`]), never again however often the
+    /// list runs. Aside memory a bring-back read ([`Planner::aside_read`]:
+    /// in the list's own steps, which run again with the list) only as the
+    /// pool's ranges let go of are: [`KEEP_FRAMES`] on, once the list that
+    /// holds the structure brought back is reset.
+    fn give_read(&mut self) {
+        let recorded = |(_, m): &(Span, Arc<Mark>)| m.state() == RECORDED;
+        if !self.unread.is_empty() {
+            let (keep, done): (Vec<_>, Vec<_>) = std::mem::take(&mut self.unread).into_iter().partition(recorded);
+            self.unread = keep;
+            for (s, _) in done {
+                self.pool.give(s);
+            }
+        }
+        if !self.aside_held.is_empty() {
+            let (keep, done): (Vec<_>, Vec<_>) = std::mem::take(&mut self.aside_held).into_iter().partition(recorded);
+            self.aside_held = keep;
+            for (s, _) in done {
+                self.aside.give(s);
+            }
+        }
+        if !self.aside_read.is_empty() {
+            let (pins, now) = (&self.pins, self.now);
+            let (done, keep): (Vec<_>, Vec<_>) = std::mem::take(&mut self.aside_read)
+                .into_iter()
+                .partition(|&(f, _, id)| f + KEEP_FRAMES <= now && !pins.contains_key(&id));
+            self.aside_read = keep;
+            for (_, s, _) in done {
+                self.aside.give(s);
+            }
+        }
     }
 
     /// Frames since the previous top level `g` was built, if it is there.
@@ -3315,6 +3680,7 @@ impl Planner {
 
     fn name(&mut self, address: u64, id: u64) {
         self.unname(address);
+        self.forget_aside(address);
         self.names.insert(address, id);
         self.gone.remove(&address);
         if let Some(s) = self.structures.get_mut(&id) {
@@ -3329,6 +3695,8 @@ impl Planner {
     /// [`EVICTED`]), kept to name why an instance finds nothing there.
     fn unname_for(&mut self, address: u64, why: usize) {
         self.unname(address);
+        // (what the title holds there now is not what was set aside)
+        self.forget_aside(address);
         if self.gone.len() >= 1 << 17 {
             self.gone.clear();
         }
@@ -3438,6 +3806,25 @@ impl Planner {
     /// structures named by nothing is given up first ([`Planner::shed`]),
     /// once what they keep is past [`Planner::orphan_budget`].
     fn room(&mut self, backend: &mut dyn Backend, len: u64, top: bool) -> Result<Span, Refusal> {
+        let found = self.room_found(backend, len, top);
+        if let Err(Refusal::Cap) = found {
+            if self.orphan_bytes().1 > self.orphan_budget() {
+                self.shed();
+            } else {
+                self.window.unshed += 1;
+            }
+            self.evict();
+        }
+        found
+    }
+
+    /// [`Planner::room`] without what it does at the cap once nothing is
+    /// found (top levels shed, stale structures let go of): free pool
+    /// memory, a new buffer under the cap, or bottom levels evicted by
+    /// their age ([`Planner::evict_unused`]); [`Refusal::Cap`] otherwise.
+    /// A bottom level brought back takes room only so
+    /// ([`Planner::bring_back`]): it is not a build of the title's.
+    fn room_found(&mut self, backend: &mut dyn Backend, len: u64, top: bool) -> Result<Span, Refusal> {
         if let Some(s) = self.pool.take(len, top) {
             return Ok(s);
         }
@@ -3453,15 +3840,9 @@ impl Planner {
             self.pool.add(gpu, size, top);
             return self.pool.take(len, top).ok_or(Refusal::Device);
         }
-        if let Some(s) = self.evict_unused(len, top) {
+        if let Some(s) = self.evict_unused(backend, len, top) {
             return Ok(s);
         }
-        if self.orphan_bytes().1 > self.orphan_budget() {
-            self.shed();
-        } else {
-            self.window.unshed += 1;
-        }
-        self.evict();
         Err(Refusal::Cap)
     }
 
@@ -3479,7 +3860,23 @@ impl Planner {
     /// times `len` (or a [`CHUNK`]) bytes go for one build. The top levels
     /// that hold one are left invalid, and its address names nothing
     /// ("evicted") until the title builds there again.
-    fn evict_unused(&mut self, len: u64, top: bool) -> Option<Span> {
+    /// With [`Planner::aside_cap`] one is set aside first
+    /// ([`Planner::set_aside`]) while a batch is planned; what is free of
+    /// the ranges those clones read is not given out until their list is
+    /// submitted ([`Planner::unread`]).
+    fn evict_unused(&mut self, backend: &mut dyn Backend, len: u64, top: bool) -> Option<Span> {
+        let read_before = self.reading.len();
+        let found = self.evict_unused_into(backend, len, top);
+        if let Some(mark) = self.planning.clone() {
+            for s in self.reading[read_before..].to_vec() {
+                self.unread.extend(self.pool.carve(s).into_iter().map(|c| (c, mark.clone())));
+            }
+        }
+        found
+    }
+
+    /// [`Planner::evict_unused`] but for the ranges read.
+    fn evict_unused_into(&mut self, backend: &mut dyn Backend, len: u64, top: bool) -> Option<Span> {
         let n = self.evict_after?.max(EVICT_LEAST);
         let now = self.now;
         let copying: HashSet<u64> = self.copies.iter().flat_map(|&(c, s, _)| [c, s]).collect();
@@ -3507,6 +3904,7 @@ impl Planner {
             }
             let s = &self.structures[&id];
             let (names, bytes) = (s.names.clone(), s.span.len);
+            self.set_aside(backend, id);
             self.retire_dated(id, true);
             for a in names {
                 if self.gone.len() < 1 << 17 {
@@ -3523,6 +3921,458 @@ impl Planner {
             }
         }
         None
+    }
+
+    /// [`Planner::aside_cap`], while a batch is planned: the bottom level
+    /// `id`, about to be evicted by its age, is set aside ([`Aside`]): a
+    /// clone of it into aside memory, run in the list's prelude at its
+    /// first submission ([`Batch::aside`]: its last build's list was
+    /// submitted before, so it runs after that build, and before anything
+    /// of the list, which may take its range), and its addresses name the
+    /// clone until the title builds there again. Only a valid structure.
+    /// Room in aside memory: a free range, a new buffer under the cap, or
+    /// the oldest set aside let go of where that makes such a range
+    /// ([`Planner::aside_room`]); none, it is only evicted, as before.
+    /// Only a bottom level that nothing but a build of the title's changes,
+    /// with the title memory it was built from to prove it by
+    /// ([`Structure::proof`]): never one the title refits (ALLOW_UPDATE:
+    /// its skinned peds and props), one whose vertices or transforms the
+    /// card writes, one our skinned pass takes indices for, or one built
+    /// from memory the CPU could not read (ux101, the diner: brought back
+    /// as they were, the characters were lit as by an old copy of
+    /// themselves; [`Kind::DYNAMIC`]). Those are only evicted, as before.
+    /// Whether it was.
+    fn set_aside(&mut self, backend: &mut dyn Backend, id: u64) -> bool {
+        let (Some(cap), Some(mark)) = (self.aside_cap, self.planning.clone()) else {
+            return false;
+        };
+        let s = &self.structures[&id];
+        if !s.valid || s.top || s.mark.state() != SUBMITTED {
+            self.window.aside_unfit += 1;
+            return false;
+        }
+        let dynamic = s.kind & Kind::DYNAMIC;
+        let proof = match (&s.proof, dynamic) {
+            (Some(proof), 0) => proof.clone(),
+            _ => {
+                // Counted by the first that holds, in this order.
+                let why = [Kind::UPDATABLE, Kind::CARD_WRITTEN, Kind::CARD_INDICES].iter().position(|&k| dynamic & k != 0);
+                self.window.aside_dynamic[why.unwrap_or(3)] += 1;
+                return false;
+            }
+        };
+        // Its bytes as built (a compacted copy's: its compacted size); a
+        // clone writes no more than that.
+        let len = s.prebuild.result.next_multiple_of(ALIGN).min(s.span.len);
+        // (one that would take a quarter of it is not worth the others)
+        if len > cap / 4 {
+            self.window.aside_no_room += 1;
+            return false;
+        }
+        let span = loop {
+            if let Some(span) = self.aside.take(len, false) {
+                break span;
+            }
+            let size = len.max(ASIDE_CHUNK.min(cap)).next_multiple_of(64 << 10);
+            if self.aside.made + size <= cap {
+                let Some(gpu) = backend.chunk(size) else {
+                    self.window.aside_no_room += 1;
+                    return false;
+                };
+                self.aside.add(gpu, size, false);
+                continue;
+            }
+            // The oldest that make a free range of `len` bytes with what is
+            // free beside them, and only if some do: none goes for nothing.
+            let Some(oldest) = self.aside_room(len) else {
+                self.window.aside_no_room += 1;
+                return false;
+            };
+            for a in oldest {
+                self.drop_aside(a);
+                self.window.aside_dropped += 1;
+            }
+            self.give_read();
+        };
+        let aside_id = self.next;
+        self.next += 1;
+        let gpu = self.aside.gpu(span);
+        let s = &self.structures[&id];
+        self.setting_aside.push(CompactCopy { dest: gpu, source: s.gpu, len, built: (aside_id, 0), from: (id, s.builds) });
+        self.reading.push(s.span);
+        let aside = Aside {
+            span,
+            gpu,
+            len,
+            mark,
+            names: s.names.clone(),
+            since: self.now,
+            signature: s.signature.clone(),
+            prebuild: s.prebuild,
+            stamp: s.stamp.clone(),
+            doubts: s.doubts,
+            sources: s.sources.clone(),
+            kind: s.kind,
+            proof,
+        };
+        for &a in &aside.names {
+            self.forget_aside(a);
+            self.aside_names.insert(a, aside_id);
+        }
+        self.asides.insert(aside_id, aside);
+        self.window.set_aside += 1;
+        self.window.set_aside_bytes += len;
+        true
+    }
+
+    /// The bottom level set aside `id` goes: its addresses name nothing,
+    /// its range is free once its clone's list is no longer recorded.
+    fn drop_aside(&mut self, id: u64) {
+        let Some(a) = self.asides.remove(&id) else {
+            return;
+        };
+        for n in &a.names {
+            if self.aside_names.get(n) == Some(&id) {
+                self.aside_names.remove(n);
+            }
+        }
+        self.aside_held.push((a.span, a.mark));
+    }
+
+    /// Which bottom levels set aside to let go of for a free range of
+    /// `len` bytes of aside memory: in one buffer, a run of free ranges and
+    /// ranges of ones set aside whose clone's list is no longer recorded
+    /// (free at once when let go of, [`Planner::give_read`]), side by side,
+    /// of `len` bytes at least; of all such runs, the one whose newest is
+    /// the oldest (then the fewest). None if there is no such run (each
+    /// buffer cut by ranges not free so soon: clones on a list still
+    /// recorded, ranges let go of and not free yet, ones being brought
+    /// back): then none goes.
+    fn aside_room(&self, len: u64) -> Option<Vec<u64>> {
+        let mut best: Option<((u64, usize), Vec<u64>)> = None;
+        for (i, c) in self.aside.chunks.iter().enumerate() {
+            // (offset, bytes, the one set aside there and its frame, or
+            // none for a free range)
+            let mut parts: Vec<(u64, u64, Option<(u64, u64)>)> = c.free.iter().map(|(&at, &n)| (at, n, None)).collect();
+            parts.extend(
+                self.asides
+                    .iter()
+                    .filter(|(_, x)| x.span.chunk == i && x.mark.state() != RECORDED)
+                    .map(|(&a, x)| (x.span.offset, x.span.len, Some((x.since, a)))),
+            );
+            parts.sort_unstable_by_key(|p| p.0);
+            for first in 0..parts.len() {
+                let (mut end, mut bytes, mut newest, mut ids) = (parts[first].0, 0, 0, Vec::new());
+                for &(at, n, x) in &parts[first..] {
+                    if at != end {
+                        break;
+                    }
+                    end = at + n;
+                    bytes += n;
+                    if let Some((since, a)) = x {
+                        newest = newest.max(since);
+                        ids.push(a);
+                    }
+                    if bytes >= len {
+                        break;
+                    }
+                }
+                if bytes < len || ids.is_empty() {
+                    continue;
+                }
+                let cost = (newest, ids.len());
+                if best.as_ref().is_none_or(|(b, _)| cost < *b) {
+                    best = Some((cost, ids));
+                }
+            }
+        }
+        best.map(|(_, ids)| ids)
+    }
+
+    /// `address` names something else now (or the title's build there was
+    /// refused): it no longer names what was set aside; that goes once no
+    /// address names it.
+    fn forget_aside(&mut self, address: u64) {
+        let Some(id) = self.aside_names.remove(&address) else {
+            return;
+        };
+        let Some(a) = self.asides.get_mut(&id) else {
+            return;
+        };
+        a.names.retain(|&n| n != address);
+        if a.names.is_empty() {
+            self.drop_aside(id);
+            self.window.aside_replaced += 1;
+        }
+    }
+
+    /// [`Planner::aside_cap`]: before a top level whose instance descs are
+    /// `instances` is planned (on the list of `mark`), the bottom levels
+    /// set aside that they name are brought back into the pool, at most
+    /// [`REBUILD_MOST`]: a clone of the clone, recorded in the list's steps
+    /// before its builds ([`Batch::back`]: after the clones setting aside,
+    /// which run in its prelude), a structure as the one set aside was (its
+    /// signature, sizes, stamp and geometry sources: the same bytes), named
+    /// at its addresses, so the top level names it. The list holds it until
+    /// its reset ([`Hold`]), and so its aside range
+    /// ([`Planner::settle_bringing`], [`Planner::aside_read`]): the list
+    /// may run again. What the top level names already is marked used
+    /// first, so the room made is not taken from it. One whose clone was
+    /// recorded on another list not submitted yet waits for a later top
+    /// level; one whose clone's list was discarded goes; one the pool has
+    /// no room for ([`Planner::room_found`]: never by shedding a top level)
+    /// stays set aside, and so does any no smaller after it.
+    fn bring_back(&mut self, backend: &mut dyn Backend, instances: &[u8], batch: &mut Batch, mark: &Arc<Mark>) {
+        let mut wanted = Vec::new();
+        let mut named = Vec::new();
+        for desc in instances.chunks_exact(INSTANCE) {
+            let title = u64::from_le_bytes(desc[INSTANCE_ADDRESS..INSTANCE].try_into().unwrap());
+            if title == 0 {
+                continue;
+            }
+            if let Some(&id) = self.names.get(&title) {
+                named.push(id);
+            } else if let Some(&id) = self.aside_names.get(&title)
+                && !wanted.contains(&id)
+                && wanted.len() < REBUILD_MOST
+            {
+                wanted.push(id);
+            }
+        }
+        if wanted.is_empty() {
+            return;
+        }
+        let now = self.now;
+        let mut no_room: Option<u64> = None;
+        for id in named {
+            if let Some(s) = self.structures.get_mut(&id) {
+                s.used = s.used.max(now);
+            }
+        }
+        for aside_id in wanted {
+            // (one let go of for room as another came back)
+            let Some(a) = self.asides.get(&aside_id) else {
+                continue;
+            };
+            match a.mark.state() {
+                DISCARDED => {
+                    self.drop_aside(aside_id);
+                    self.window.aside_lost += 1;
+                    continue;
+                }
+                RECORDED if a.mark.recording != mark.recording => {
+                    self.window.back_waiting += 1;
+                    continue;
+                }
+                _ => {}
+            }
+            // (one no smaller than one the pool had no room for finds none)
+            if no_room.is_some_and(|n| a.len >= n) {
+                self.window.back_no_room += 1;
+                continue;
+            }
+            // Still the title's structure: the title memory it was built
+            // from holds the same bytes (and the card writes none of it).
+            // Else the title has something else there now that it did not
+            // build again: it goes, its addresses name nothing ("evicted").
+            let proof = a.proof.clone();
+            if !self.proven(backend, &proof) {
+                self.drop_aside(aside_id);
+                self.window.back_changed += 1;
+                continue;
+            }
+            // Out of the way of the room made for it, put back if none is.
+            // Room as a build finds it but for the cap's last resorts: no
+            // top level is shed and nothing stale let go of for it
+            // ([`Planner::room_found`]).
+            let a = self.asides.remove(&aside_id).unwrap();
+            let span = match self.room_found(backend, a.len, false) {
+                Ok(span) => span,
+                Err(_) => {
+                    no_room = Some(no_room.map_or(a.len, |n| n.min(a.len)));
+                    self.asides.insert(aside_id, a);
+                    self.window.back_no_room += 1;
+                    continue;
+                }
+            };
+            let id = self.next;
+            self.next += 1;
+            let gpu = self.pool.gpu(span);
+            self.structures.insert(
+                id,
+                Structure {
+                    span,
+                    gpu,
+                    top: false,
+                    signature: a.signature.clone(),
+                    prebuild: a.prebuild,
+                    names: Vec::new(),
+                    used: now,
+                    built: now,
+                    builds: 1,
+                    valid: true,
+                    refs: Vec::new(),
+                    users: Vec::new(),
+                    mark: mark.clone(),
+                    orphan: false,
+                    layout: 0,
+                    shape: (0, 0),
+                    stamp: a.stamp.clone(),
+                    doubts: a.doubts,
+                    sources: a.sources.clone(),
+                    record: None,
+                    kind: a.kind,
+                    proof: Some(a.proof.clone()),
+                },
+            );
+            for &n in &a.names {
+                if self.aside_names.get(&n) == Some(&aside_id) {
+                    self.aside_names.remove(&n);
+                }
+                self.name(n, id);
+            }
+            batch.back.push(CompactCopy { dest: gpu, source: a.gpu, len: a.len, built: (id, 1), from: (aside_id, 0) });
+            // The list runs the clone at each of its submissions until its
+            // reset: it holds the structure brought back (not built or
+            // updated in place, its range not given out) and so the aside
+            // range it reads ([`Planner::aside_read`]).
+            *self.pins.entry(id).or_insert(0) += 1;
+            batch.holds.push(Hold { ids: vec![id], sink: self.sink.clone() });
+            self.bringing.push(Bringing { aside_id, aside: a, id, mark: mark.clone(), frame: now });
+        }
+    }
+
+    /// The bottom levels being brought back ([`Planner::bringing`]) whose
+    /// list was submitted are brought back: their aside range is read by
+    /// that list until its reset ([`Planner::aside_read`]). Those whose
+    /// list was discarded (reset without a submission: the clone never
+    /// ran, the structure brought back is nothing, its range written by
+    /// nothing) are set aside again, as they were: the addresses of theirs
+    /// that still name what was brought back name what is set aside again,
+    /// and that structure goes. Unless their own clone's list was
+    /// discarded too (the same list): then they are lost, their addresses
+    /// name nothing ("evicted", as they were before).
+    fn settle_bringing(&mut self) {
+        for b in std::mem::take(&mut self.bringing) {
+            match b.mark.state() {
+                RECORDED => self.bringing.push(b),
+                SUBMITTED => {
+                    self.aside_read.push((b.frame, b.aside.span, b.id));
+                    self.window.brought_back += 1;
+                    self.window.back_compacted += u64::from(b.aside.kind & Kind::COMPACTED != 0);
+                }
+                _ => {
+                    let mut a = b.aside;
+                    let names: Vec<u64> = a.names.iter().copied().filter(|n| self.names.get(n) == Some(&b.id)).collect();
+                    for &n in &names {
+                        self.unname(n);
+                        if self.gone.len() < 1 << 17 {
+                            self.gone.insert(n, EVICTED as u8);
+                        }
+                    }
+                    if a.mark.state() == DISCARDED {
+                        self.aside_held.push((a.span, a.mark));
+                        self.window.aside_lost += 1;
+                        continue;
+                    }
+                    if names.is_empty() {
+                        self.aside_held.push((a.span, a.mark));
+                        self.window.aside_replaced += 1;
+                        continue;
+                    }
+                    for &n in &names {
+                        self.aside_names.insert(n, b.aside_id);
+                    }
+                    a.names = names;
+                    self.asides.insert(b.aside_id, a);
+                    self.window.back_undone += 1;
+                }
+            }
+        }
+    }
+
+    /// Whether the title memory a bottom level set aside was built from
+    /// (`proof`, [`Structure::proof`]) holds the same bytes now, and the
+    /// card writes none of it: what the title's address names is still
+    /// that structure. Its reads are counted apart from the builds'.
+    fn proven(&mut self, backend: &mut dyn Backend, proof: &[Region]) -> bool {
+        let started = Instant::now();
+        let mut bytes = Vec::new();
+        let same = proof.iter().all(|r| {
+            if backend.card_written(r.address, r.len) {
+                return false;
+            }
+            bytes.clear();
+            bytes.resize(r.len as usize, 0);
+            self.window.back_proof_read += r.len;
+            backend.read(r.address, &mut bytes) && hash(&bytes) == r.hash
+        });
+        self.window.back_proof_us += started.elapsed().as_micros() as u64;
+        same
+    }
+
+    /// With [`Planner::aside_cap`], a bottom level's [`Kind`] and, if none
+    /// of [`Kind::DYNAMIC`] holds, its [`Structure::proof`]: `regions` (what
+    /// the CPU read for its build) and, read now, its vertices the card
+    /// reads in place (`hosts` say which) and its transforms. `geometries`
+    /// the title's, `flags` its build's.
+    fn kind_of(
+        &mut self,
+        backend: &mut dyn Backend,
+        flags: u32,
+        geometries: &[TitleGeometry],
+        hosts: &[HostGeometry],
+        regions: &[Region],
+    ) -> (u8, Option<Arc<[Region]>>) {
+        let mut kind = 0;
+        if flags & ALLOW_UPDATE != 0 {
+            kind |= Kind::UPDATABLE;
+        }
+        // Title memory the card reads for it, which the CPU did not.
+        let mut in_place = Vec::new();
+        for (g, h) in geometries.iter().zip(hosts) {
+            if h.card.is_some() {
+                kind |= Kind::CARD_INDICES;
+            }
+            let Ok((stride, _)) = stride_of(g.vertex_stride) else {
+                kind |= Kind::UNREAD;
+                continue;
+            };
+            let last = u64::from(g.vertex_count.saturating_sub(1)) * stride;
+            let vertices = match g.vertex_format {
+                R32G32B32_FLOAT => (g.vertex_buffer, last + 12),
+                // (read on the CPU: in `regions`)
+                _ => (g.vertex_buffer.saturating_sub(BLOCK), BLOCK + last + 8),
+            };
+            if backend.card_written(vertices.0, vertices.1) {
+                kind |= Kind::CARD_WRITTEN;
+            }
+            if g.vertex_format == R32G32B32_FLOAT {
+                in_place.push(vertices);
+            }
+            if g.transform != 0 {
+                if backend.card_written(g.transform, 48) {
+                    kind |= Kind::CARD_WRITTEN;
+                }
+                in_place.push((g.transform, 48));
+            }
+        }
+        if kind & Kind::DYNAMIC != 0 {
+            return (kind, None);
+        }
+        let mut proof = regions.to_vec();
+        for (address, len) in in_place {
+            if len > MOST_READ {
+                return (kind | Kind::UNREAD, None);
+            }
+            let mut bytes = vec![0u8; len as usize];
+            if !backend.read(address, &mut bytes) {
+                return (kind | Kind::UNREAD, None);
+            }
+            self.window.proof_read += len;
+            proof.push(Region::of(address, &bytes));
+        }
+        (kind, Some(proof.into()))
     }
 
     /// Lets go of the structures nothing built, named, asked for or gave
@@ -3820,14 +4670,24 @@ impl Planner {
                 .sum();
             let at = |row: usize| f32::from_le_bytes(desc[row * 16 + 12..row * 16 + 16].try_into().unwrap()).round() as i32;
             let t = [at(0), at(1), at(2)];
+            let mask = desc[INSTANCE_MASK];
+            let card = s.kind & (Kind::CARD_WRITTEN | Kind::CARD_INDICES) != 0;
+            let unseen = [mask & PROBE_NEAR_MASK == 0, mask & CACHE_GATHER_MASK == 0].map(u64::from);
             let one = ViewShape {
                 triangles,
-                masks: desc[INSTANCE_MASK],
-                masks_all: desc[INSTANCE_MASK],
+                masks: mask,
+                masks_all: mask,
                 flags: desc[INSTANCE_FLAGS],
                 lo: t,
                 hi: t,
                 any: true,
+                instances: 1,
+                card: u64::from(card),
+                card_triangles: if card { triangles } else { 0 },
+                card_masks: if card { mask } else { 0 },
+                card_masks_all: if card { mask } else { 0 },
+                unseen,
+                card_unseen: if card { unseen } else { [0; 2] },
             };
             shape.add(&one);
         }
@@ -3850,6 +4710,10 @@ impl Planner {
                     s.used = frame;
                     counts[0] += 1;
                     refs.insert(id);
+                    if self.hide_card && s.kind & (Kind::CARD_WRITTEN | Kind::CARD_INDICES) != 0 && desc[INSTANCE_MASK] != 0 {
+                        desc[INSTANCE_MASK] = 0;
+                        self.window.hidden += 1;
+                    }
                     s.gpu
                 }
                 other => {
@@ -4031,9 +4895,15 @@ impl Planner {
         self.frame(frame);
         let mut batch = Batch::default();
         self.compact_ready(backend, &mut batch, mark);
+        self.planning = Some(mark.clone());
         let mut written = Vec::new();
         for b in builds {
             let dest = b.dest;
+            if self.aside_cap.is_some()
+                && let Given::Top(instances) = &b.given
+            {
+                self.bring_back(backend, instances, &mut batch, mark);
+            }
             if let Err(why) = self.plan_one(backend, b, &mut batch, &mut written, mark) {
                 self.window.refuse(why);
                 // What the title now holds at the dest is nothing of ours
@@ -4042,6 +4912,9 @@ impl Planner {
                 self.unname_for(dest, why as usize);
             }
         }
+        self.planning = None;
+        self.reading.clear();
+        batch.aside = std::mem::take(&mut self.setting_aside);
         batch
     }
 
@@ -4088,6 +4961,8 @@ impl Planner {
         let mut stamp = None;
         let mut sources = None;
         let mut transforms = Vec::new();
+        // ([`Planner::aside_cap`]: its [`Kind`] and proof)
+        let mut kind = (0, None);
         let (mut inputs, top, signature) = match b.given {
             Given::Bottom(geometries) => {
                 if geometries.is_empty() {
@@ -4109,6 +4984,9 @@ impl Planner {
                     let s = self.sources_of(backend, &geometries, &host);
                     transforms = record::transform_regions(&geometries, &s);
                     sources = Some(s);
+                }
+                if self.aside_cap.is_some() {
+                    kind = self.kind_of(backend, flags, &geometries, &host, &regions);
                 }
                 if self.skip_refits && flags & ALLOW_UPDATE != 0 {
                     let card_indices: Vec<(u64, u64)> = geometries
@@ -4236,6 +5114,8 @@ impl Planner {
         s.doubts = s.doubts.max(doubts);
         if !top {
             s.sources = sources;
+            // (an update: of a structure the title refits, never set aside)
+            (s.kind, s.proof) = kind;
         }
         if !regions.is_empty() || seen.is_some() {
             batch.checks.push(Check { id, build, regions, beside, stamp: seen, skipped: false });
@@ -4414,10 +5294,16 @@ impl Planner {
     }
 
     /// A reservation not committed: its range is free at once (no list
-    /// was given anything that uses it).
+    /// was given anything that uses it), unless a clone of the batch
+    /// setting a bottom level aside reads some of it
+    /// ([`Planner::unread`]).
     fn abort(&mut self, reserved: Reserved) {
         if let Some(s) = reserved.span {
-            self.pool.give(s);
+            let read = self.reading.iter().any(|r| r.chunk == s.chunk && r.offset < s.offset + s.len && s.offset < r.offset + r.len);
+            match self.planning.clone() {
+                Some(mark) if read => self.unread.push((s, mark)),
+                _ => self.pool.give(s),
+            }
         }
     }
 
@@ -4450,6 +5336,8 @@ impl Planner {
                 doubts: 0,
                 sources: None,
                 record: None,
+                kind: 0,
+                proof: None,
             },
         );
         self.name(dest, id);
@@ -4576,6 +5464,9 @@ impl Planner {
                 // records them as it would the source's.
                 sources: s.sources.clone(),
                 record: None,
+                // (the same build, compacted)
+                kind: if self.aside_cap.is_some() { s.kind | Kind::COMPACTED } else { 0 },
+                proof: s.proof.clone(),
             };
             let source = s.gpu;
             self.structures.insert(id, copy);
@@ -4723,6 +5614,12 @@ impl Planner {
             c.refused[Refusal::Cap as usize],
             self.evict_after.map_or("off".to_string(), |n| n.to_string()),
         );
+        // (`VICTORY_HOST_RT_REBUILD`: on the line only with it, which
+        // changes nothing without it)
+        let pool = match self.aside_cap {
+            Some(cap) => pool + &self.aside_line(&c, cap),
+            None => pool,
+        };
         let cost = if self.georecord { cost + &self.record_line(&c.records) } else { cost };
         let view_names = VIEW_NAMES.join(", ");
         format!(
@@ -4785,6 +5682,46 @@ impl Planner {
 }
 
 impl Planner {
+    /// The host rt line's part of the bottom levels set aside
+    /// ([`Planner::aside_cap`], `cap` bytes) over the window `c`.
+    fn aside_line(&self, c: &Counters, cap: u64) -> String {
+        let mib = |b: u64| b as f64 / (1 << 20) as f64;
+        let held: u64 = self.asides.values().map(|a| a.len).sum();
+        let unread: u64 = self.unread.iter().map(|(s, _)| s.len).sum();
+        format!(
+            "; set aside as evicted by age {} ({:.1} MiB), evicted and not set aside: no aside room {}, not whole {}, as something else than a build of the title's may change them (updatable, vertices or transforms the card writes, indices our skinned pass takes, title memory not all read) {}/{}/{}/{}; let go of from aside memory for room {}, as the title built where they were named {}, as their clone's list was discarded {}; brought back into the pool as a top level named them {} (their lists submitted; compacted copies {}), waiting for their clone's list {}, no room in the pool {} (not refusals at the cap, no top level shed for them), not brought back as the title memory they were built from changed {} ({:.1} MiB read to tell in {:.1} ms; {:.1} MiB read at builds for it), their list discarded and set aside again {}, being brought back {}; set aside now {} ({:.1} MiB, named at {} addresses) in {:.1} MiB made of {:.0} MiB, {:.1} MiB let go of and not yet free; pool ranges clones still read {:.1} MiB (VICTORY_HOST_RT_REBUILD {:.0})",
+            c.set_aside,
+            mib(c.set_aside_bytes),
+            c.aside_no_room,
+            c.aside_unfit,
+            c.aside_dynamic[0],
+            c.aside_dynamic[1],
+            c.aside_dynamic[2],
+            c.aside_dynamic[3],
+            c.aside_dropped,
+            c.aside_replaced,
+            c.aside_lost,
+            c.brought_back,
+            c.back_compacted,
+            c.back_waiting,
+            c.back_no_room,
+            c.back_changed,
+            mib(c.back_proof_read),
+            c.back_proof_us as f64 / 1000.0,
+            mib(c.proof_read),
+            c.back_undone,
+            self.bringing.len(),
+            self.asides.len(),
+            mib(held),
+            self.aside_names.len(),
+            mib(self.aside.made),
+            mib(cap),
+            mib(self.aside_held.iter().map(|(s, _)| s.len).sum::<u64>() + self.aside_read.iter().map(|h| h.1.len).sum::<u64>()),
+            mib(unread),
+            mib(cap),
+        )
+    }
+
     /// The line of the top levels that wait ([`Planner::waits`]) and of what
     /// binds left to their list's submission were given from them, with the
     /// binds given none there by why. Its counts are of the window
@@ -4822,7 +5759,8 @@ impl Planner {
         let view = |k: usize, name: &str| {
             let (s, builds) = (&c.shapes[k], c.views[k][0].max(1));
             format!(
-                "{name} {} masks {:#04x} (all {:#04x}) flags {:#04x} box {}/{}/{} {}/{}/{}",
+                "{name} {} masks {:#04x} (all {:#04x}) flags {:#04x} box {}/{}/{} {}/{}/{} instances {} unseen {}/{} \
+                 card-changed {} triangles {} masks {:#04x} (all {:#04x}) unseen {}/{}",
                 s.triangles / builds,
                 s.masks,
                 s.masks_all,
@@ -4833,10 +5771,20 @@ impl Planner {
                 s.hi[0],
                 s.hi[1],
                 s.hi[2],
+                s.instances / builds,
+                s.unseen[0] / builds,
+                s.unseen[1] / builds,
+                s.card / builds,
+                s.card_triangles / builds,
+                s.card_masks,
+                s.card_masks_all,
+                s.card_unseen[0] / builds,
+                s.card_unseen[1] / builds,
             )
         };
         format!(
-            "host rt view shapes: what the top levels built at the probe tracer's views' addresses hold (per view: triangles of the bottom levels their instances were given, a build; the instance masks seen, or'd (and'd), and flags, or'd; the box of the instances' translations, min x/y/z max x/y/z): {}; {}; {}",
+            "host rt view shapes: instances hidden (VICTORY_HOST_RT_HIDE=card) {}; what the top levels built at the probe tracer's views' addresses hold (per view: triangles of the bottom levels their instances were given, a build; the instance masks seen, or'd (and'd), and flags, or'd; the box of the instances' translations, min x/y/z max x/y/z; the instances a build, and of them those no ray of the probe tracer's near loops (mask {PROBE_NEAR_MASK:#04x}) / of the irradiance cache gather (mask {CACHE_GATHER_MASK:#04x}) can hit; of them the instances whose bottom level the card changes (skinned peds, hair; with VICTORY_HOST_RT_REBUILD), a build: their count, triangles, masks or'd (and'd), and those no such ray can hit): {}; {}; {}",
+            c.hidden,
             view(0, "near"),
             view(1, "field"),
             view(2, "far"),
@@ -5032,6 +5980,32 @@ fn state() -> std::sync::MutexGuard<'static, Option<State>> {
                  build is refused (the host rt line counts them)"
             );
         }
+        planner.aside_cap = rebuild();
+        if let Some(cap) = planner.aside_cap {
+            tracing::info!(
+                mib = cap >> 20,
+                most = REBUILD_MOST,
+                evict = planner.evict_after.is_some(),
+                "VICTORY_HOST_RT_REBUILD: a bottom level evicted by its age at the cap (VICTORY_HOST_RT_EVICT) is \
+                 set aside first, cloned into aside memory of this many MiB apart from the pool, and brought back as it \
+                 was (cloned again) when a top level of the title names it again (the host rt line counts them)"
+            );
+        }
+        planner.hide_card = hide_card();
+        if planner.hide_card {
+            if planner.aside_cap.is_none() {
+                tracing::warn!(
+                    "VICTORY_HOST_RT_HIDE=card needs VICTORY_HOST_RT_REBUILD (which sorts bottom levels by kind): nothing \
+                     is hidden"
+                );
+            } else {
+                tracing::warn!(
+                    "VICTORY_HOST_RT_HIDE=card (diagnostic): every instance whose bottom level the card changes (skinned \
+                     peds, hair) is given mask 0: the characters neither cast nor take any traced light, shadows included \
+                     (the view shapes line counts them)"
+                );
+            }
+        }
         planner.georecord = georecord();
         if planner.georecord {
             tracing::info!(
@@ -5184,6 +6158,17 @@ pub(crate) fn host_tlas(
         list.host_rt_fill(Fill { address, gpu, len, stretch, ordered, view, pending, frame });
     }
     Ok((gpu, taken))
+}
+
+/// At the first submission of a list, in its prelude `prelude` (open):
+/// the clones setting bottom levels aside that its batches planned
+/// ([`Batch::aside`], `(dest, source)`), between UAV barriers: after the
+/// builds of the lists submitted before (where each source was last
+/// built), before the list's own steps (which may take the ranges they
+/// read). Never at a later run of the list
+/// (`crate::host::HostList::host_rt_aside`).
+pub(crate) fn aside_at_submission(prelude: &windows::Win32::Graphics::Direct3D12::ID3D12GraphicsCommandList, asides: &[(u64, u64)]) {
+    device::clone_asides(prelude, asides);
 }
 
 /// At the submission of `list` (the recording `recording`), in its prelude
@@ -5513,6 +6498,34 @@ mod device {
     /// The empty top level's instance descs ([`empty`]).
     fn empty_instances(dev: &Device) -> u64 {
         dev.empty.as_ref().and_then(Option::as_ref).map_or(0, |(_, _, instances, _)| *instances)
+    }
+
+    /// The clones setting bottom levels aside, `(dest, source)`, on the
+    /// prelude `list` (open), between UAV barriers ([`super::aside_at_submission`]).
+    pub(super) fn clone_asides(list: &ID3D12GraphicsCommandList, asides: &[(u64, u64)]) {
+        if asides.is_empty() {
+            return;
+        }
+        let Ok(list4) = list.cast::<ID3D12GraphicsCommandList4>() else {
+            // (never seen: the planning list, of the same device, had it)
+            tracing::error!(asides = asides.len(), "host rt: a prelude without ray tracing commands, bottom levels not set aside");
+            return;
+        };
+        // What the lists submitted before built (where each was last built).
+        uav_barrier(list);
+        for &(dest, source) in asides {
+            // SAFETY: an open list; both are structure memory in the
+            // structure state (aside memory is made as the pool's is), the
+            // source a bottom level whose last build was on a list submitted
+            // before this one and whose range no list before it was given,
+            // the dest a range of aside memory no other list writes or reads
+            // before this one is submitted, as large as the source's
+            // prebuild result (all a clone writes).
+            unsafe { list4.CopyRaytracingAccelerationStructure(dest, source, D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE_CLONE) };
+        }
+        // Before the list's own steps (which may take the sources' ranges
+        // or bring the clones back).
+        uav_barrier(list);
     }
 
     /// Fills the stand-ins of `resolved` on the prelude `list` (open): a
@@ -6034,7 +7047,7 @@ mod device {
                 }
             });
         }
-        if batch.ops.is_empty() && batch.copies.is_empty() {
+        if batch.ops.is_empty() && batch.copies.is_empty() && batch.aside.is_empty() && batch.back.is_empty() {
             return false;
         }
         // Every op reserved its scratch: the list has a buffer this large.
@@ -6052,8 +7065,21 @@ mod device {
         let l = &host_list.list;
         #[cfg(feature = "diagnostics")]
         host_list.note_op(|| format!("host rt: {} builds, {} compacting copies", batch.ops.len(), batch.copies.len()));
+        #[cfg(feature = "diagnostics")]
+        if !batch.aside.is_empty() || !batch.back.is_empty() {
+            host_list.note_op(|| {
+                format!("host rt: {} bottom levels set aside (in the prelude), {} brought back", batch.aside.len(), batch.back.len())
+            });
+        }
         // What the list wrote before (the skinning's vertices), first.
         uav_barrier(l);
+        // The bottom levels set aside ([`super::Planner::set_aside`]): in
+        // the list's prelude at its first submission only
+        // (`crate::host::HostList::host_rt_aside`, [`aside_at_submission`]),
+        // before anything of the list, which may take their pool ranges.
+        for c in &batch.aside {
+            host_list.host_rt_aside(c.dest, c.source);
+        }
         // The compacting copies ([`super::Planner::compact_ready`]): their
         // sources were built in lists that have run, their ranges were
         // free; read by builds after them (a barrier).
@@ -6069,7 +7095,24 @@ mod device {
                 )
             };
         }
-        if !batch.copies.is_empty() {
+        // The bottom levels brought back ([`super::Planner::bring_back`]):
+        // from clones made in lists submitted before or in this list's
+        // prelude, into ranges free after the barrier above; read by the
+        // top levels after them.
+        for c in &batch.back {
+            // SAFETY: an open list; both are structure memory in the
+            // structure state, the source a clone and the dest the
+            // structure brought back, both held until the list is reset
+            // (it may run again), the dest as large as the source.
+            unsafe {
+                list4.CopyRaytracingAccelerationStructure(
+                    c.dest,
+                    c.source,
+                    D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE_CLONE,
+                )
+            };
+        }
+        if !batch.copies.is_empty() || !batch.back.is_empty() {
             uav_barrier(l);
         }
         // The card indices passes of the batch's builds, before them: the
@@ -7438,6 +8481,415 @@ mod tests {
         assert!(line.contains("(VICTORY_HOST_RT_COMPACT 1); ranges given back by their last use 0 (0.0 MiB) (VICTORY_HOST_RT_POOL first); evicted by age 0"), "{line}");
     }
 
+    /// `VICTORY_HOST_RT_REBUILD`: a bottom level evicted by its age at the
+    /// cap is set aside (a clone of it, ahead of the build that takes its
+    /// range); a top level that names it again brings it back (a clone of
+    /// the clone, ahead of the top level, which names it): the same
+    /// structure, its sizes and signature, nothing read of title memory.
+    /// Off: nothing set aside, nothing on the line, the instance masked.
+    #[test]
+    fn bottom_levels_evicted_at_the_cap_are_set_aside_and_brought_back() {
+        for on in [false, true] {
+            let mut fake = Fake::new();
+            let mut p = Planner::new(CHUNK + (13 << 20));
+            p.evict_after = Some(EVICT_FRAMES);
+            p.aside_cap = on.then_some(ASIDE_MIB << 20);
+            let big = |dest| bottom(dest, 0xa, vec![tri(57, 6, 900_000, 10)]);
+            let (x, y, t) = (0x4000_0000u64, 0x4100_0000u64, 0x7000_0000u64);
+            assert_eq!(p.plan(&mut fake, vec![big(x)], 1).ops.len(), 1);
+            let (xid, xgpu) = (p.names[&x], p.named(x).unwrap().gpu);
+            let (xsig, xpre) = (p.named(x).unwrap().signature.clone(), p.named(x).unwrap().prebuild);
+            assert_eq!(p.plan(&mut fake, vec![top(t, &[instance(x)])], 10).ops.len(), 1);
+            // x named by nothing for its frames: evicted for y.
+            let later = 10 + EVICT_FRAMES + 2 * KEEP_FRAMES;
+            let evicted = p.plan(&mut fake, vec![big(y)], later);
+            assert_eq!(evicted.ops.len(), 1);
+            assert!(p.named(x).is_none());
+            assert_eq!(p.window.aged_out, 1);
+            // The title names x again (it never built it again).
+            let again = later + EVICT_FRAMES + 2 * KEEP_FRAMES;
+            let (read, prebuilds) = (p.window.read, fake.prebuilds.len());
+            let built = p.plan(&mut fake, vec![top(t, &[instance(x)])], again);
+            check_planner(&p, "named again");
+            assert_eq!(built.ops.len(), 1);
+            let HostInputs::Top { instances, .. } = &built.ops[0].inputs else { panic!("not a top level") };
+            if !on {
+                // As before: x names nothing, the instance is masked.
+                assert!(evicted.aside.is_empty() && built.aside.is_empty() && built.back.is_empty());
+                assert_eq!((p.window.set_aside, p.window.unknown_by[EVICTED]), (0, 1));
+                assert_eq!(address_at(instances), 0);
+                assert!(p.named(x).is_none() && p.asides.is_empty() && p.aside.made == 0);
+                assert!(!p.line().contains("set aside"));
+                continue;
+            }
+            // Set aside: a clone of x's build, before y's build takes its
+            // range (the same range: nothing of it left to carve).
+            assert_eq!(evicted.aside.len(), 1);
+            let out = evicted.aside[0];
+            assert_eq!((out.source, out.from, out.len), (xgpu, (xid, 1), xpre.result.next_multiple_of(ALIGN)));
+            assert_eq!(evicted.ops[0].dest, xgpu);
+            assert!(p.unread.is_empty());
+            // Brought back before the top level (y, named by nothing lately,
+            // set aside for its room in turn), from x's clone.
+            assert_eq!((built.aside.len(), built.back.len()), (1, 1));
+            let back = built.back[0];
+            assert_eq!((back.source, back.from, back.len), (out.dest, (out.built.0, 0), out.len));
+            let restored = p.named(x).unwrap();
+            assert!(restored.valid && restored.signature == xsig && restored.prebuild == xpre);
+            assert_eq!((restored.gpu, back.built), (back.dest, (p.names[&x], 1)));
+            assert_eq!(address_at(instances), back.dest);
+            // Nothing read of title memory for it, nothing built but the
+            // top level.
+            assert_eq!((p.window.read, fake.prebuilds.len()), (read, prebuilds + 1));
+            // (brought back: counted once its list is submitted, at the next
+            // frame here)
+            assert_eq!((p.window.set_aside, p.window.brought_back, p.window.aged_out), (2, 0, 2));
+            assert_eq!((p.window.unknown_by[EVICTED], p.window.refused[Refusal::Cap as usize]), (0, 0));
+            assert!(p.named(y).is_none() && p.aside_names.contains_key(&y) && !p.aside_names.contains_key(&x));
+            // The list holds what it brought back until its reset (it may
+            // run again, cloning again): not built in place, its range
+            // given to nothing, nor x's clone's range.
+            let xid2 = p.names[&x];
+            assert!(p.pinned(xid2) && p.bringing.len() == 1 && p.aside_held.is_empty());
+            p.frame(again + 1);
+            assert_eq!(p.window.brought_back, 1);
+            assert_eq!((p.bringing.len(), p.aside_read.len()), (0, 1));
+            assert_eq!((p.aside.gpu(p.aside_read[0].1), p.aside_read[0].2), (out.dest, xid2));
+            p.frame(again + 1 + KEEP_FRAMES);
+            assert_eq!(p.aside_read.len(), 1);
+            check_planner(&p, "read until the reset");
+            drop(built);
+            p.frame(again + 1 + KEEP_FRAMES);
+            assert!(p.aside_read.is_empty() && !p.pinned(xid2));
+            // The title's build at y refused: what was set aside there goes.
+            p.refuse(y, Refusal::Unreadable, again + 1 + KEEP_FRAMES);
+            assert!(p.asides.is_empty() && p.aside_names.is_empty());
+            assert_eq!(p.window.aside_replaced, 1);
+            let line = p.line();
+            assert!(line.contains("; set aside as evicted by age 2 (28.6 MiB), evicted and not set aside: no aside room 0, not whole 0, as something else than a build of the title's may change them (updatable, vertices or transforms the card writes, indices our skinned pass takes, title memory not all read) 0/0/0/0; let go of from aside memory for room 0, as the title built where they were named 1, as their clone's list was discarded 0; brought back into the pool as a top level named them 1 (their lists submitted; compacted copies 0), waiting for their clone's list 0, no room in the pool 0 (not refusals at the cap, no top level shed for them), not brought back as the title memory they were built from changed 0 (1.7 MiB read to tell in "), "{line}");
+            // (x's indices and vertices read again to prove it; its
+            // vertices, 120 bytes, read at its build for that)
+            assert!(line.contains(" ms; 0.0 MiB read at builds for it), their list discarded and set aside again 0, being brought back 0; set aside now 0 (0.0 MiB, named at 0 addresses) in 32.0 MiB made of 64 MiB"), "{line}");
+            assert!(line.ends_with("(VICTORY_HOST_RT_REBUILD 64)") || line.contains("(VICTORY_HOST_RT_REBUILD 64);"), "{line}");
+        }
+    }
+
+    /// `VICTORY_HOST_RT_REBUILD`: a bottom level that something else than a
+    /// build of the title's may change is never set aside, only evicted as
+    /// before (the instance that names it again masked): one built to take
+    /// updates (the title refits it), one whose vertices or transform the
+    /// card writes (the title's skinning), one whose indices our skinned
+    /// pass takes on the card, one built from title memory the CPU cannot
+    /// read (nothing proves it). Each counted on the line by why.
+    #[test]
+    fn bottom_levels_the_title_or_the_card_may_change_are_never_set_aside() {
+        let (x, y, t) = (0x4000_0000u64, 0x4100_0000u64, 0x7000_0000u64);
+        // (why, as [`Counters::aside_dynamic`] counts it)
+        for why in 0..5usize {
+            let mut fake = Fake::new();
+            let mut p = Planner::new(CHUNK + (13 << 20));
+            p.evict_after = Some(EVICT_FRAMES);
+            p.aside_cap = Some(ASIDE_MIB << 20);
+            // Every bottom level 14 MiB: two do not fit.
+            fake.bulk = 14 << 20;
+            let mut g = tri(57, 6, 3, 10);
+            let mut flags = 0xa;
+            match why {
+                0 => flags = 0xb,
+                1 => fake.card_wrote.push((VB + 24, 4)),
+                2 => {
+                    (p.skinned, fake.card_pass) = (true, true);
+                    fake.card_wrote.push((IB, 6));
+                }
+                3 => g.vertex_buffer = 0x2000_0000,
+                // A transform the card writes.
+                _ => {
+                    g.transform = 0x30_0000;
+                    fake.card_wrote.push((0x30_0010, 4));
+                }
+            }
+            assert_eq!(p.plan(&mut fake, vec![bottom(x, flags, vec![g])], 1).ops.len(), 1, "{why}");
+            assert!(p.named(x).unwrap().kind & Kind::DYNAMIC != 0, "{why}");
+            assert!(p.named(x).unwrap().proof.is_none(), "{why}");
+            assert_eq!(p.plan(&mut fake, vec![top(t, &[instance(x)])], 10).ops.len(), 1);
+            let later = 10 + EVICT_FRAMES + 2 * KEEP_FRAMES;
+            let evicted = p.plan(&mut fake, vec![bottom(y, 0xa, vec![tri(57, 6, 3, 10)])], later);
+            assert_eq!(evicted.ops.len(), 1, "{why}");
+            assert!(evicted.aside.is_empty() && p.asides.is_empty() && p.aside.made == 0, "{why}");
+            assert_eq!((p.window.aged_out, p.window.set_aside), (1, 0), "{why}");
+            let mut counted = [0; 4];
+            counted[[0, 1, 2, 3, 1][why]] = 1;
+            assert_eq!(p.window.aside_dynamic, counted, "{why}");
+            // Named again: masked, as before.
+            let again = later + EVICT_FRAMES + 2 * KEEP_FRAMES;
+            let built = p.plan(&mut fake, vec![top(t, &[instance(x)])], again);
+            let HostInputs::Top { instances, .. } = &built.ops[0].inputs else { panic!("not a top level") };
+            assert!(built.back.is_empty() && address_at(instances) == 0, "{why}");
+            assert_eq!((p.window.unknown_by[EVICTED], p.window.brought_back), (1, 0), "{why}");
+            check_planner(&p, &format!("{why}"));
+        }
+    }
+
+    /// `VICTORY_HOST_RT_REBUILD`: a bottom level set aside comes back only
+    /// while the title memory it was built from holds the same bytes (its
+    /// indices the CPU read, its vertices the card reads in place): the
+    /// title wrote other bytes there and named it again without building
+    /// it again, so what the title holds there is no longer known; it goes,
+    /// the instance masked as evicted. One whose bytes are the same comes
+    /// back, a compacted copy counted as such.
+    #[test]
+    fn a_bottom_level_set_aside_comes_back_only_as_the_title_memory_it_was_built_from() {
+        let (x, y, t) = (0x4000_0000u64, 0x4100_0000u64, 0x7000_0000u64);
+        // (other bytes over its vertices, or over its indices)
+        for changed in [None, Some((VB, 120)), Some((IB, 6))] {
+            let mut fake = Fake::new();
+            let mut p = Planner::new(CHUNK + (13 << 20));
+            p.evict_after = Some(EVICT_FRAMES);
+            p.aside_cap = Some(ASIDE_MIB << 20);
+            fake.bulk = 14 << 20;
+            let g = tri(57, 6, 3, 10);
+            assert_eq!(p.plan(&mut fake, vec![bottom(x, 0xa, vec![g])], 1).ops.len(), 1);
+            let proof = p.named(x).unwrap().proof.clone().unwrap();
+            // Its indices (read for the build) and its vertices (read for
+            // the proof only).
+            assert_eq!(proof.iter().map(|r| (r.address, r.len)).collect::<Vec<_>>(), [(IB, 6), (VB, 120)]);
+            assert_eq!(p.window.proof_read, 120);
+            assert_eq!(p.plan(&mut fake, vec![top(t, &[instance(x)])], 10).ops.len(), 1);
+            let later = 10 + EVICT_FRAMES + 2 * KEEP_FRAMES;
+            let evicted = p.plan(&mut fake, vec![bottom(y, 0xa, vec![tri(57, 6, 3, 10)])], later);
+            assert_eq!((evicted.aside.len(), p.window.set_aside), (1, 1));
+            if let Some((at, len)) = changed {
+                fake.put(at, vec![7; len]);
+            }
+            let again = later + EVICT_FRAMES + 2 * KEEP_FRAMES;
+            let built = p.plan(&mut fake, vec![top(t, &[instance(x)])], again);
+            let HostInputs::Top { instances, .. } = &built.ops[0].inputs else { panic!("not a top level") };
+            p.frame(again + 1);
+            assert!(p.window.back_proof_read != 0, "{changed:?}");
+            if changed.is_some() {
+                assert!(built.back.is_empty() && address_at(instances) == 0, "{changed:?}");
+                assert_eq!((p.window.back_changed, p.window.brought_back, p.window.unknown_by[EVICTED]), (1, 0, 1));
+                assert!(!p.aside_names.contains_key(&x) && p.named(x).is_none());
+            } else {
+                assert_eq!(built.back.len(), 1);
+                assert_eq!(address_at(instances), built.back[0].dest);
+                assert_eq!((p.window.back_changed, p.window.brought_back, p.window.back_compacted), (0, 1, 0));
+                assert!(p.named(x).unwrap().proof.as_ref().is_some_and(|q| **q == *proof));
+            }
+            check_planner(&p, &format!("{changed:?}"));
+        }
+    }
+
+    /// `VICTORY_HOST_RT_REBUILD` across lists: a bottom level set aside on a
+    /// list not submitted is brought back by no other list until it is
+    /// (the clone runs when that list does), and what is free of the range
+    /// the clone reads is given to no other list before that either; once
+    /// it is submitted, the next top level brings it back. One the pool has
+    /// no room for stays set aside, and nothing is done at the cap for it.
+    /// One brought back on a list discarded is set aside again; one whose
+    /// clone's list is discarded goes when named. The aside range a list
+    /// read to bring one back stays until that list is reset.
+    #[test]
+    fn a_bottom_level_set_aside_comes_back_only_after_its_clone() {
+        let mut fake = Fake::new();
+        let mut p = Planner::new(CHUNK + (13 << 20));
+        p.evict_after = Some(EVICT_FRAMES);
+        p.aside_cap = Some(ASIDE_MIB << 20);
+        let (x, y, z, t) = (0x4000_0000u64, 0x4100_0000u64, 0x4200_0000u64, 0x7000_0000u64);
+        // 15 MB, 10 MB and 4 MB built.
+        let (gx, gy, gz) = (tri(57, 6, 900_000, 10), tri(57, 6, 600_000, 10), tri(57, 6, 240_000, 10));
+        let (bx, r1) = recorded(&mut p, &mut fake, vec![bottom(x, 0xa, vec![gx])], 1, 1);
+        submitted(&p, &mut fake, &bx, &r1);
+        let xid = p.names[&x];
+        let xspan = p.named(x).unwrap().span;
+        let (bt, r2) = recorded(&mut p, &mut fake, vec![top(t, &[instance(x)])], 10, 2);
+        submitted(&p, &mut fake, &bt, &r2);
+        // y on list 3 (not submitted): x set aside there, y takes the
+        // first 10 MB of its range; the rest the clone reads.
+        let later = 10 + EVICT_FRAMES + 2 * KEEP_FRAMES;
+        let (by, r3) = recorded(&mut p, &mut fake, vec![bottom(y, 0xa, vec![gy])], later, 3);
+        assert_eq!((by.ops.len(), by.aside.len()), (1, 1));
+        assert_eq!(by.aside[0].from, (xid, 1));
+        let ylen = p.named(y).unwrap().span.len;
+        let rest = Span { chunk: xspan.chunk, offset: xspan.offset + ylen, len: xspan.len - ylen };
+        assert_eq!(p.unread.iter().map(|u| u.0).collect::<Vec<_>>(), [rest]);
+        check_planner(&p, "set aside");
+        // Another list names x: it waits, the instance is masked.
+        let (bt4, _r4) = recorded(&mut p, &mut fake, vec![top(t, &[instance(x)])], later + 1, 4);
+        assert!(bt4.back.is_empty());
+        assert_eq!((p.window.back_waiting, p.window.brought_back, p.window.unknown_by[EVICTED]), (1, 0, 1));
+        // Another list's build finds no room in what the clone reads.
+        let (bz, _r5) = recorded(&mut p, &mut fake, vec![bottom(z, 0xa, vec![gz])], later + 2, 5);
+        assert!(bz.ops.is_empty());
+        assert_eq!(p.window.refused[Refusal::Cap as usize], 1);
+        check_planner(&p, "unread");
+        // List 3 submitted: the range is free again (its prelude cloned x,
+        // once: a later run of list 3 clones nothing, so its own build of
+        // y in x's range, or a later list's, cannot be read as x).
+        submitted(&p, &mut fake, &by, &r3);
+        let free = p.pool.free();
+        p.frame(later + 2);
+        assert!(p.unread.is_empty());
+        assert_eq!(p.pool.free(), free + rest.len);
+        // A top level on list 8 names x while the pool has no room for it
+        // (y not old enough to be evicted): x stays set aside, and nothing
+        // is done at the cap for it: no top level shed, nothing stale let
+        // go of, no refusal.
+        let (cap, unshed, shed) = (p.window.refused[Refusal::Cap as usize], p.window.unshed, p.window.shed_asked);
+        let (bt8, r8) = recorded(&mut p, &mut fake, vec![top(t, &[instance(x)])], later + 3, 8);
+        assert!(bt8.back.is_empty() && bt8.ops.len() == 1);
+        assert_eq!(p.window.back_no_room, 1);
+        assert_eq!((p.window.refused[Refusal::Cap as usize], p.window.unshed, p.window.shed_asked), (cap, unshed, shed));
+        assert!(p.aside_names.contains_key(&x));
+        submitted(&p, &mut fake, &bt8, &r8);
+        // Then a top level on list 6 brings x back (y set aside for it).
+        let at = later + 2 + EVICT_FRAMES + 2 * KEEP_FRAMES;
+        let (bt6, r6) = recorded(&mut p, &mut fake, vec![top(t, &[instance(x)])], at, 6);
+        assert_eq!((bt6.aside.len(), bt6.back.len()), (1, 1));
+        assert_eq!(bt6.back[0].from, (by.aside[0].built.0, 0));
+        let x6 = p.names[&x];
+        assert!(p.named(x).is_some_and(|s| s.valid && s.mark.recording == 6));
+        // (counted once list 6 is submitted)
+        assert_eq!((p.window.brought_back, p.bringing.len()), (0, 1));
+        check_planner(&p, "brought back");
+        // List 6 discarded: x is set aside again as it was (its clone,
+        // made on list 3, is whole), what was brought back goes; y, set
+        // aside there (its clone never ran), goes when a top level names it.
+        drop(r6);
+        drop(bt6);
+        p.frame(at + 1);
+        assert!(p.named(x).is_none() && !p.structures.contains_key(&x6));
+        assert_eq!(p.aside_names.get(&x), Some(&by.aside[0].built.0));
+        assert_eq!((p.window.back_undone, p.window.brought_back, p.window.aside_lost), (1, 0, 0));
+        check_planner(&p, "set aside again");
+        // Once the range list 6 took is free again (its hold gone,
+        // KEEP_FRAMES on), list 7 brings x back, and y is lost.
+        let at = at + 1 + KEEP_FRAMES;
+        let (bt7, r7) = recorded(&mut p, &mut fake, vec![top(t, &[instance(x), instance(y)])], at, 7);
+        assert_eq!(bt7.back.len(), 1);
+        assert_eq!(bt7.back[0].from, (by.aside[0].built.0, 0));
+        assert_eq!(p.window.aside_lost, 1);
+        assert!(p.named(x).is_some_and(|s| s.valid && s.mark.recording == 7));
+        check_planner(&p, "brought back again");
+        submitted(&p, &mut fake, &bt7, &r7);
+        p.frame(at + 1);
+        assert_eq!((p.window.brought_back, p.bringing.len()), (1, 0));
+        assert!(p.asides.is_empty() && p.aside_names.is_empty());
+        // Submitted, list 7 may run again until its reset, cloning x's
+        // clone again: that range stays as it is until then (and
+        // KEEP_FRAMES on), and x is not built in place.
+        let x7 = p.names[&x];
+        assert!(p.pinned(x7) && p.aside_read.len() == 1);
+        p.frame(at + 1 + KEEP_FRAMES);
+        assert_eq!(p.aside_read.len(), 1);
+        drop(bt7);
+        p.frame(at + 1 + KEEP_FRAMES);
+        assert!(p.aside_read.is_empty() && !p.pinned(x7));
+        check_planner(&p, "discarded");
+    }
+
+    /// `VICTORY_HOST_RT_REBUILD`: aside memory stays under its cap; the
+    /// oldest set aside go for room (their addresses name nothing then),
+    /// and one larger than a quarter of the cap is not set aside.
+    #[test]
+    fn the_oldest_set_aside_go_for_room() {
+        let mut fake = Fake::new();
+        let mut p = Planner::new(CHUNK + (13 << 20));
+        p.evict_after = Some(EVICT_FRAMES);
+        // Four of them (16 MiB buffers).
+        p.aside_cap = Some(ASIDE_MIB << 20);
+        let big = |dest| bottom(dest, 0xa, vec![tri(57, 6, 900_000, 10)]);
+        let xs: Vec<u64> = (0..6).map(|k| 0x4000_0000 + (k << 24)).collect();
+        let step = EVICT_FRAMES + 2 * KEEP_FRAMES;
+        for (k, &x) in xs.iter().enumerate() {
+            let built = p.plan(&mut fake, vec![big(x)], 1 + k as u64 * step);
+            assert_eq!(built.ops.len(), 1);
+            assert_eq!(built.aside.len(), usize::from(k > 0));
+            check_planner(&p, &format!("{k}"));
+        }
+        assert_eq!((p.window.set_aside, p.window.aside_dropped, p.aside.made), (5, 1, ASIDE_MIB << 20));
+        assert!(!p.aside_names.contains_key(&xs[0]) && p.aside_names.contains_key(&xs[1]));
+        // The first went: masked as evicted; the second comes back.
+        let t = 0x7000_0000;
+        let built = p.plan(&mut fake, vec![top(t, &[instance(xs[0]), instance(xs[1])])], 1 + 6 * step);
+        assert_eq!(built.back.len(), 1);
+        // (counted as its list is submitted: at once here, seen at the frame)
+        p.frame(1 + 6 * step);
+        assert_eq!((p.window.brought_back, p.window.unknown_by[EVICTED]), (1, 1));
+        check_planner(&p, "back");
+        // Past a quarter of the cap: only evicted.
+        let mut p = Planner::new(CHUNK + (13 << 20));
+        p.evict_after = Some(EVICT_FRAMES);
+        p.aside_cap = Some(32 << 20);
+        p.plan(&mut fake, vec![big(xs[0])], 1);
+        assert!(p.plan(&mut fake, vec![big(xs[1])], 1 + step).aside.is_empty());
+        assert_eq!((p.window.aged_out, p.window.set_aside, p.window.aside_no_room, p.aside.made), (1, 0, 1, 0));
+    }
+
+    /// `VICTORY_HOST_RT_REBUILD`: with aside memory full, ones set aside go
+    /// for room only where letting them go makes a free range of the room
+    /// asked for (ones whose clone's list is still recorded stay, and cut
+    /// the buffer): the fewest, of the oldest such run; where none does,
+    /// none goes and the new one is not set aside.
+    #[test]
+    fn set_aside_ones_go_for_room_only_where_that_makes_room() {
+        let mut fake = Fake::new();
+        let mut p = Planner::new(512 << 20);
+        // One 16 MiB buffer: at most 4 MiB each.
+        p.aside_cap = Some(16 << 20);
+        let sized = |mib: f64| tri(57, 6, ((mib * (1 << 20) as f64 - 1000.0) / 50.0).ceil() as u32 * 3, 10);
+        let xs: Vec<u64> = (0..7).map(|k| 0x4000_0000 + (k << 24)).collect();
+        let mibs = [3.0, 3.0, 3.0, 3.0, 3.0, 3.5, 3.9];
+        for (&x, &m) in xs.iter().zip(&mibs) {
+            assert_eq!(p.plan(&mut fake, vec![bottom(x, 0xa, vec![sized(m)])], 1).ops.len(), 1);
+        }
+        // Set aside on a list submitted (`done`) or still recorded: as
+        // [`Planner::evict_unused`] does, but for which.
+        let mut list = 100;
+        let mut set = |p: &mut Planner, fake: &mut Fake, x: u64, done: bool| {
+            list += 1;
+            let mark = Mark::new(list);
+            p.planning = Some(mark.clone());
+            let id = p.names[&x];
+            let set = p.set_aside(fake, id);
+            (p.planning, p.setting_aside, p.reading) = (None, Vec::new(), Vec::new());
+            if done {
+                mark.state.store(SUBMITTED, Ordering::Release);
+            }
+            set
+        };
+        // a, c and e submitted, b and d not: 15 MiB, side by side, 1 MiB
+        // free after e.
+        for (k, done) in [true, false, true, false, true].into_iter().enumerate() {
+            assert!(set(&mut p, &mut fake, xs[k], done), "{k}");
+        }
+        assert_eq!((p.aside.made, p.window.aside_dropped), (16 << 20, 0));
+        // 3.5 MiB: only e goes (with the free MiB after it): not a and c
+        // first, which make no such range between b and d.
+        assert!(set(&mut p, &mut fake, xs[5], false));
+        assert_eq!((p.window.set_aside, p.window.aside_dropped, p.window.aside_no_room), (6, 1, 0));
+        for (k, &x) in xs[..6].iter().enumerate() {
+            assert_eq!(p.aside_names.contains_key(&x), k != 4, "{k}");
+        }
+        // 3.9 MiB: no run of free and droppable ranges makes it (a and c
+        // are 3 MiB each between ranges still recorded): none goes.
+        assert!(!set(&mut p, &mut fake, xs[6], false));
+        assert_eq!((p.window.set_aside, p.window.aside_dropped, p.window.aside_no_room), (6, 1, 1));
+        assert!(p.aside_names.contains_key(&xs[0]) && p.aside_names.contains_key(&xs[2]));
+    }
+
+    #[test]
+    fn rebuild_switch_reads_one_on_or_mib() {
+        assert_eq!(rebuild_from(None), None);
+        assert_eq!(rebuild_from(Some("0")), None);
+        assert_eq!(rebuild_from(Some("off")), None);
+        assert_eq!(rebuild_from(Some("yes")), None);
+        assert_eq!(rebuild_from(Some("1000")), None);
+        assert_eq!(rebuild_from(Some("1")), Some(64 << 20));
+        assert_eq!(rebuild_from(Some(" on ")), Some(64 << 20));
+        assert_eq!(rebuild_from(Some("128")), Some(128 << 20));
+    }
+
     /// `VICTORY_HOST_RT_EVICT`: at the cap a bottom level no top level named
     /// for its frames goes, its memory given at once, before the build is
     /// refused; not one a list that traces it holds.
@@ -8455,8 +9907,95 @@ mod tests {
         assert_eq!((s.lo, s.hi), ([-5, -20, 3], [10, 7, 31]));
         assert_eq!(p.window.shapes[0], ViewShape::default());
         let line = p.shapes_line();
-        assert!(line.ends_with("; far 3 masks 0x03 (all 0x01) flags 0x05 box -5/-20/3 10/7/31"), "{line}");
-        assert!(line.contains("): near 0 masks 0x00 (all 0x00) flags 0x00 box 0/0/0 0/0/0; field 0 "), "{line}");
+        // (0x01 is outside both masks, 0x03 outside the gather's 0x58 only)
+        assert_eq!((s.instances, s.unseen, s.card), (2, [1, 2], 0));
+        assert!(
+            line.ends_with(
+                "; far 3 masks 0x03 (all 0x01) flags 0x05 box -5/-20/3 10/7/31 instances 2 unseen 1/2 card-changed 0 \
+                 triangles 0 masks 0x00 (all 0x00) unseen 0/0"
+            ),
+            "{line}"
+        );
+        assert!(line.contains("): near 0 masks 0x00 (all 0x00) flags 0x00 box 0/0/0 0/0/0 instances 0 "), "{line}");
+    }
+
+    /// `VICTORY_HOST_RT_HIDE=card` (diagnostic): only the instances whose
+    /// bottom level the card changes get mask 0 (counted), and only with
+    /// `VICTORY_HOST_RT_REBUILD`, which sorts them; the others keep theirs.
+    #[test]
+    fn hiding_the_characters_masks_only_their_instances() {
+        assert!(hide_card_from(Some("card")) && hide_card_from(Some(" card ")));
+        for v in [None, Some(""), Some("0"), Some("off"), Some("1"), Some("peds")] {
+            assert!(!hide_card_from(v), "{v:?}");
+        }
+        for (rebuild, hide) in [(true, true), (true, false), (false, true)] {
+            let mut fake = Fake::new();
+            let mut p = Planner::new(512 << 20);
+            p.aside_cap = rebuild.then_some(ASIDE_MIB << 20);
+            p.hide_card = hide;
+            let (x, y, t) = (0x4000_0000, 0x4100_0000, 0x7000_0000);
+            fake.card_wrote.push((VB + 24, 4));
+            p.plan(&mut fake, vec![bottom(x, 0xa, vec![tri(57, 6, 6, 4)])], 1);
+            fake.card_wrote.clear();
+            p.plan(&mut fake, vec![bottom(y, 0xa, vec![tri(57, 6, 3, 3)])], 1);
+            let masked = |blas: u64, mask: u8| {
+                let mut d = instance(blas);
+                d[INSTANCE_MASK] = mask;
+                d
+            };
+            let built = p.plan(&mut fake, vec![top(t, &[masked(x, 0x12), masked(y, 0x40), masked(x, 0x00)])], 2);
+            let HostInputs::Top { instances, .. } = &built.ops[0].inputs else { panic!("not a top level") };
+            let masks: Vec<u8> = instances.chunks_exact(INSTANCE).map(|d| d[INSTANCE_MASK]).collect();
+            let hidden = rebuild && hide;
+            assert_eq!(masks, if hidden { vec![0, 0x40, 0] } else { vec![0x12, 0x40, 0] }, "{rebuild} {hide}");
+            assert_eq!(p.window.hidden, u64::from(hidden), "{rebuild} {hide}");
+            assert!(p.shapes_line().starts_with(&format!("host rt view shapes: instances hidden (VICTORY_HOST_RT_HIDE=card) {}; ", u64::from(hidden))));
+        }
+    }
+
+    /// The view shapes line tells the instances whose bottom level the card
+    /// changes (skinned peds and hair: `VICTORY_HOST_RT_REBUILD` sorts
+    /// them by kind) from the others, with their masks and how many of them
+    /// the probe tracer's near rays (0xda) and the cache gather's (0x58)
+    /// cannot hit; without the switch nothing is of that kind.
+    #[test]
+    fn a_views_card_changed_instances_are_told_with_their_masks() {
+        for rebuild in [true, false] {
+            let mut fake = Fake::new();
+            let mut p = Planner::new(512 << 20);
+            p.aside_cap = rebuild.then_some(ASIDE_MIB << 20);
+            let (x, y, t) = (0x4000_0000, 0x4100_0000, 0x7000_0000);
+            // x's vertices the card writes (a skinned ped), y's it does not.
+            fake.card_wrote.push((VB + 24, 4));
+            p.plan(&mut fake, vec![bottom(x, 0xa, vec![tri(57, 6, 6, 4)])], 1);
+            fake.card_wrote.clear();
+            p.plan(&mut fake, vec![bottom(y, 0xa, vec![tri(57, 6, 3, 3)])], 1);
+            assert_eq!(p.named(x).unwrap().kind & Kind::CARD_WRITTEN != 0, rebuild);
+            p.note_view(t, 0);
+            let masked = |blas: u64, mask: u8| {
+                let mut d = instance(blas);
+                d[INSTANCE_MASK] = mask;
+                d
+            };
+            // Two peds: one only the probe rays see (0x02), one both (0x10);
+            // a static wall both see (0x40).
+            let descs = [masked(x, 0x02), masked(x, 0x10), masked(y, 0x40)];
+            p.plan(&mut fake, vec![top(t, &descs)], 2);
+            let s = p.window.shapes[0];
+            assert_eq!((s.instances, s.unseen), (3, [0, 1]), "{rebuild}");
+            let line = p.shapes_line();
+            if rebuild {
+                assert_eq!((s.card, s.card_triangles, s.card_masks, s.card_masks_all, s.card_unseen), (2, 4, 0x12, 0x00, [0, 1]));
+                assert!(
+                    line.contains(
+                        "instances 3 unseen 0/1 card-changed 2 triangles 4 masks 0x12 (all 0x00) unseen 0/1; field "
+                    ),
+                    "{line}"
+                );
+            } else {
+                assert_eq!((s.card, s.card_triangles, s.card_masks, s.card_unseen), (0, 0, 0, [0, 0]));
+            }
+        }
     }
 
     /// `VICTORY_HOST_RT_RECORD_ORDER`: by the record alone only for `1`.
@@ -9282,14 +10821,29 @@ mod tests {
         read: Option<Vec<(u64, u64)>>,
         /// Its bytes: what overlaps them is written over.
         len: u64,
+        /// The build whose bytes it holds: its own, or for a copy (a
+        /// compaction, a bottom level set aside or brought back) its
+        /// source's.
+        of: (u64, u64),
     }
 
     /// The card as the lists submitted so far leave it: the ops run in
-    /// submission order, each list's prelude before its own.
+    /// submission order, each list's prelude before its own. And per
+    /// bottom level set aside (its [`Aside`] id) the build whose bytes its
+    /// clone took.
     #[derive(Default)]
     struct Card {
         at: HashMap<u64, OnCard>,
         serial: u64,
+        aside: HashMap<u64, (u64, u64)>,
+    }
+
+    /// What a copy before a batch's builds is ([`Batch`]).
+    #[derive(Clone, Copy, Debug)]
+    enum Copied {
+        Aside,
+        Compacted,
+        Back,
     }
 
     impl Card {
@@ -9315,17 +10869,20 @@ mod tests {
                 // order to keep: its lists name both)
                 HostInputs::Bottom(_) => Some(Vec::new()),
             };
-            self.at.insert(op.dest, OnCard { id: built.0, build: built.1, serial: self.serial, read, len });
+            self.at.insert(op.dest, OnCard { id: built.0, build: built.1, serial: self.serial, read, len, of: built });
         }
 
-        /// A compacting copy runs: whole if its source holds the build it
-        /// was planned for, built whole.
-        fn copy(&mut self, c: &CompactCopy) {
-            let whole = self.at.get(&c.source).is_some_and(|s| (s.id, s.build) == c.from && s.read.is_some());
+        /// A compacting copy (or a clone setting a bottom level aside or
+        /// bringing it back) runs: whole if its source holds the build it
+        /// was planned for, built whole. The build whose bytes it holds.
+        fn copy(&mut self, c: &CompactCopy) -> Option<(u64, u64)> {
+            let of = self.at.get(&c.source).filter(|s| (s.id, s.build) == c.from && s.read.is_some()).map(|s| s.of);
             self.clear(c.dest, c.len);
             self.serial += 1;
-            let read = whole.then(Vec::new);
-            self.at.insert(c.dest, OnCard { id: c.built.0, build: c.built.1, serial: self.serial, read, len: c.len });
+            let read = of.map(|_| Vec::new());
+            let of_ = of.unwrap_or(c.built);
+            self.at.insert(c.dest, OnCard { id: c.built.0, build: c.built.1, serial: self.serial, read, len: c.len, of: of_ });
+            of
         }
 
         /// A stand-in at `gpu` filled in a prelude: a clone of what is at
@@ -9335,7 +10892,7 @@ mod tests {
             self.serial += 1;
             let clone = match source {
                 Some(s) => self.at.get(&s).cloned(),
-                None => Some(OnCard { id: 0, build: 0, serial: self.serial, read: Some(Vec::new()), len }),
+                None => Some(OnCard { id: 0, build: 0, serial: self.serial, read: Some(Vec::new()), len, of: (0, 0) }),
             };
             match clone {
                 Some(c) => self.at.insert(gpu, OnCard { len, ..c }),
@@ -9403,9 +10960,9 @@ mod tests {
 
     enum Step {
         /// Builds: each op with its structure's id, build and bytes, the
-        /// compacting copies before them, what the list's submission step
+        /// copies before them (by kind), what the list's submission step
         /// holds, and the reads it does again there.
-        Built(Vec<(Op, (u64, u64), u64)>, Vec<CompactCopy>, Recording, Vec<Check>),
+        Built(Vec<(Op, (u64, u64), u64)>, Vec<(CompactCopy, Copied)>, Recording, Vec<Check>),
         /// A spliced dispatch tracing the top level at this host address:
         /// that build of a structure, or a stand-in.
         Trace(u64, Option<(u64, u64)>),
@@ -9444,12 +11001,35 @@ mod tests {
         let mut spans: Vec<Span> = p.structures.values().map(|s| s.span).collect();
         spans.extend(p.held.iter().map(|h| h.1));
         spans.extend(p.stand_ins.values().map(|s| s.1));
+        // (ranges a clone setting a bottom level aside still reads)
+        spans.extend(p.unread.iter().map(|h| h.0));
         for (i, c) in p.pool.chunks.iter().enumerate() {
             spans.extend(c.free.iter().map(|(&offset, &len)| Span { chunk: i, offset, len }));
         }
         spans.sort_by_key(|s| (s.chunk, s.offset));
         for w in spans.windows(2) {
             assert!(w[0].chunk != w[1].chunk || w[0].offset + w[0].len <= w[1].offset, "{at}: {:?} and {:?}", w[0], w[1]);
+        }
+        // Aside memory alike: what is set aside, let go of and free.
+        let mut spans: Vec<Span> = p.asides.values().map(|a| a.span).collect();
+        spans.extend(p.aside_held.iter().map(|h| h.0));
+        spans.extend(p.aside_read.iter().map(|h| h.1));
+        spans.extend(p.bringing.iter().map(|b| b.aside.span));
+        for (i, c) in p.aside.chunks.iter().enumerate() {
+            spans.extend(c.free.iter().map(|(&offset, &len)| Span { chunk: i, offset, len }));
+        }
+        spans.sort_by_key(|s| (s.chunk, s.offset));
+        for w in spans.windows(2) {
+            assert!(w[0].chunk != w[1].chunk || w[0].offset + w[0].len <= w[1].offset, "{at}: aside {:?} and {:?}", w[0], w[1]);
+        }
+        assert!(p.aside.made <= p.aside_cap.unwrap_or(0), "{at}: aside memory past its cap");
+        for (a, id) in &p.aside_names {
+            assert!(p.asides.get(id).is_some_and(|x| x.names.contains(a)) && !p.names.contains_key(a), "{at}: {a:#x}");
+        }
+        // What is being brought back is named as the structure brought
+        // back, which its list holds.
+        for b in &p.bringing {
+            assert!(p.pinned(b.id) && !p.asides.contains_key(&b.aside_id), "{at}: {}", b.id);
         }
         // Record memory alike: a live record's range is neither free nor
         // another's, live or let go of.
@@ -9498,7 +11078,7 @@ mod tests {
     /// given up).
     #[test]
     fn what_a_tracer_is_given_is_built_whole_on_the_card() {
-        let (given, reached, _, _, shed) = tracers_on_the_card(false, false);
+        let (given, reached, _, _, shed) = tracers_on_the_card(false, false, false);
         // At the cap past the orphan budget: newest top levels a view asked
         // for given up (left invalid) without the switch, spared with it.
         assert!(shed.iter().all(|&n| n > 50), "{shed:?}");
@@ -9516,7 +11096,7 @@ mod tests {
     /// build the card holds, and what names it waits for that build's list.
     #[test]
     fn what_a_tracer_is_given_is_built_whole_with_refits_left_out() {
-        let (given, reached, left_out, _, _) = tracers_on_the_card(true, false);
+        let (given, reached, left_out, _, _) = tracers_on_the_card(true, false, false);
         assert!(given[..3].iter().all(|&n| n > 1000) && reached.iter().all(|&n| n > 100), "{given:?} {reached:?}");
         assert!(given[3] > 300 && given[4] > 100, "{given:?}");
         // Left out, found changed at the submission after all, recorded
@@ -9538,7 +11118,7 @@ mod tests {
     /// ([`records_intact`]).
     #[test]
     fn what_a_tracer_is_given_is_built_whole_with_compaction_and_eviction() {
-        let (given, reached, _, pool, shed) = tracers_on_the_card(false, true);
+        let (given, reached, _, pool, shed) = tracers_on_the_card(false, true, false);
         // At the cap past the orphan budget: newest top levels a view asked
         // for given up (left invalid) without the switch, spared with it.
         assert!(shed.iter().all(|&n| n > 50), "{shed:?}");
@@ -9547,7 +11127,28 @@ mod tests {
         // Compacted, copies let go of (their list reset), evicted by age,
         // ranges given back by their last use; records given beside a top
         // level found whole when their list was reset, records built.
-        assert!(pool.iter().all(|&n| n > 100), "{pool:?}");
+        assert!(pool[..6].iter().all(|&n| n > 100), "{pool:?}");
+        assert_eq!(pool[6..], [0; 4], "{pool:?}");
+    }
+
+    /// The same with `VICTORY_HOST_RT_REBUILD` (aside memory for five
+    /// bottom levels at the cap): every bottom level evicted by its age is
+    /// set aside if it can be, and brought back when a top level names it
+    /// again. Each clone that sets one aside holds that very build when it
+    /// runs, and each that brings one back holds the build it was set
+    /// aside as ([`Card::copy`]: nothing written over either range since);
+    /// what a tracer is given was built whole, as above. Lists submitted
+    /// run again before their reset ([`rerun`]): the clones setting aside
+    /// ran in their prelude once, and each bring-back run again finds its
+    /// source and dest as they were.
+    #[test]
+    fn what_a_tracer_is_given_is_built_whole_with_bottom_levels_set_aside() {
+        let (given, reached, _, pool, shed) = tracers_on_the_card(false, true, true);
+        assert!(shed.iter().all(|&n| n > 50), "{shed:?}");
+        assert!(given[..3].iter().all(|&n| n > 1000) && reached.iter().all(|&n| n > 100), "{given:?} {reached:?}");
+        assert!(pool[..6].iter().all(|&n| n > 100), "{pool:?}");
+        // Set aside, brought back, and lists run again.
+        assert!(pool[6..8].iter().all(|&n| n > 100) && pool[9] > 100, "{pool:?}");
     }
 
     /// [`what_a_tracer_is_given_is_built_whole_on_the_card`]'s frames, with
@@ -9556,9 +11157,11 @@ mod tests {
     /// those of them whose check failed at their submission, and those
     /// recorded as they read other bytes; and the pool's counts (and the
     /// records checked whole at their list's reset, and built).
-    fn tracers_on_the_card(skip: bool, pool: bool) -> ([u64; 5], [u64; 5], [u64; 3], [u64; 6], [u64; 3]) {
+    fn tracers_on_the_card(skip: bool, pool: bool, aside: bool) -> ([u64; 5], [u64; 5], [u64; 3], [u64; 10], [u64; 3]) {
         let mut left_out = [0u64; 3];
-        let mut pooled = [0u64; 6];
+        // (and with `aside`: set aside, brought back, let go of for room,
+        // and lists run again)
+        let mut pooled = [0u64; 10];
         // At the cap past the orphan budget: newest top levels of an address
         // asked for lately given up (without [`Planner::spare`]), sheds that
         // spared them (with it), and top levels left invalid by a shed.
@@ -9597,6 +11200,10 @@ mod tests {
                 // With geometry records (`VICTORY_HOST_RT_GEORECORD`): each
                 // record given stays whole while its list may read it.
                 p.georecord = true;
+            }
+            if aside {
+                // (at the cap a bottom level takes 3 MiB: four fit)
+                p.aside_cap = Some(14 << 20);
             }
             let mut card = Card::default();
             let mut lists: Vec<Listed> = Vec::new();
@@ -9675,7 +11282,17 @@ mod tests {
                             log.extend(
                                 ops.iter().filter(|(op, _, _)| matches!(op.inputs, HostInputs::Top { .. })).map(|o| (o.1, frame)),
                             );
-                            let copies = batch.copies.clone();
+                            // Set aside (run in the list's prelude at its
+                            // first submission, [`submit`]), then compacted,
+                            // then brought back, as the device records them.
+                            let copies: Vec<(CompactCopy, Copied)> = batch
+                                .aside
+                                .iter()
+                                .map(|c| (*c, Copied::Aside))
+                                .chain(batch.copies.iter().map(|c| (*c, Copied::Compacted)))
+                                .chain(batch.back.iter().map(|c| (*c, Copied::Back)))
+                                .collect();
+                            assert!(aside || (batch.aside.is_empty() && batch.back.is_empty()), "{at}");
                             lists[l].holds.append(&mut batch.holds);
                             let recording = Recording::new(mark, &mut batch, p.sink.clone());
                             let checks = if skip { std::mem::take(&mut batch.checks) } else { Vec::new() };
@@ -9743,11 +11360,18 @@ mod tests {
                                 submit_after(&mut p, &mut fake, &mut card, &mut lists, l, frame, &at, &log, &mut given);
                             }
                         }
-                        // A submitted list is reset.
+                        // A submitted list is reset; with `aside`, one time
+                        // in three it runs again first, as a submission
+                        // may name a list not reset since ([`rerun`]).
                         _ => {
                             if let Some(l) = lists.iter().position(|l| l.submitted.is_some()) {
-                                records_intact(&fake, &lists[l], &at, &mut pooled[4]);
-                                lists.remove(l);
+                                if aside && rng.below(3) == 0 {
+                                    rerun(&mut p, &mut card, &lists[l], frame, &at);
+                                    pooled[9] += 1;
+                                } else {
+                                    records_intact(&fake, &lists[l], &at, &mut pooled[4]);
+                                    lists.remove(l);
+                                }
                             }
                         }
                     }
@@ -9790,6 +11414,9 @@ mod tests {
                 for (n, m) in pooled.iter_mut().zip([w.compacted, w.compact_gone, w.aged_out, w.early]) {
                     *n += m;
                 }
+                pooled[6] += w.set_aside;
+                pooled[7] += w.brought_back;
+                pooled[8] += w.aside_dropped;
             }
         }
         (given, reached, left_out, pooled, shed)
@@ -9837,6 +11464,17 @@ mod tests {
                 recording.submitted();
             }
         }
+        // The prelude: first the clones setting bottom levels aside, each a
+        // clone of the build it was planned for, whole (the build whose
+        // bytes it holds noted), before anything of the list.
+        for s in &l.steps {
+            if let Step::Built(_, copies, _, _) = s {
+                for (c, _) in copies.iter().filter(|(_, kind)| matches!(kind, Copied::Aside)) {
+                    let of = card.copy(c).unwrap_or_else(|| panic!("{at}: set aside from {:#x}, not {:?} there", c.source, c.from));
+                    card.aside.insert(c.built.0, of);
+                }
+            }
+        }
         let earlier = same_stand_in(&l.fills);
         for ((f, _), dispatched) in l.fills.iter().zip(&earlier).zip(&l.dispatched).filter(|((_, first), _)| first.is_none()) {
             let (r, hold) = p.resolve(f, l.recording);
@@ -9871,8 +11509,17 @@ mod tests {
         for s in &l.steps {
             match s {
                 Step::Built(ops, copies, _, _) => {
-                    for c in copies {
-                        card.copy(c);
+                    for (c, kind) in copies.iter().filter(|(_, kind)| !matches!(kind, Copied::Aside)) {
+                        let of = card.copy(c);
+                        // Brought back: a clone of the clone set aside,
+                        // whole, those very bytes.
+                        match kind {
+                            Copied::Compacted | Copied::Aside => {}
+                            Copied::Back => {
+                                assert!(of.is_some(), "{at}: brought back from {:#x}, not the clone {:?} there", c.source, c.from);
+                                assert_eq!(of, card.aside.get(&c.from.0).copied(), "{at}: brought back other bytes");
+                            }
+                        }
                     }
                     for (op, built, len) in ops {
                         card.run(op, *built, *len);
@@ -9891,6 +11538,37 @@ mod tests {
         }
         records_intact(fake, l, at, &mut 0);
         l.submitted = Some(frame);
+        check_planner(p, at);
+    }
+
+    /// The submitted list `l` runs again in frame `frame` (a submission
+    /// names it again before its reset): its prelude clones nothing this
+    /// time (the clones setting aside ran in its first one only,
+    /// `crate::host::HostList::host_rt_aside`); its own steps run again.
+    /// Its builds and compacting copies write what they wrote (title memory
+    /// as it was, sources the list holds: not modelled again here). Each
+    /// bottom level brought back is cloned again: its source must still
+    /// hold the clone set aside, whole, and its dest the structure brought
+    /// back (else the rerun would write a range given out since).
+    fn rerun(p: &mut Planner, card: &mut Card, l: &Listed, frame: u64, at: &str) {
+        p.frame(frame);
+        for s in &l.steps {
+            let Step::Built(_, copies, _, _) = s else {
+                continue;
+            };
+            for (c, _) in copies.iter().filter(|(_, kind)| matches!(kind, Copied::Back)) {
+                let source = card.at.get(&c.source).filter(|s| s.read.is_some() && (s.id, s.build) == c.from);
+                let of = source.map(|s| s.of);
+                assert!(of.is_some(), "{at}: run again, brought back from {:#x}, not the clone {:?} there", c.source, c.from);
+                assert_eq!(of, card.aside.get(&c.from.0).copied(), "{at}: run again, brought back other bytes");
+                let dest = card.at.get(&c.dest);
+                assert!(
+                    dest.is_some_and(|d| (d.id, d.build) == c.built && Some(d.of) == of),
+                    "{at}: run again, brought back into {:#x}, which holds {dest:?} now",
+                    c.dest
+                );
+            }
+        }
         check_planner(p, at);
     }
 

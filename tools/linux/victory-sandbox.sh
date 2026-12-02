@@ -270,6 +270,7 @@ args+=(
     --setenv VICTORY_HOST_RT_GATHERS "${VICTORY_HOST_RT_GATHERS-primary,alpha}"
     --setenv VICTORY_HOST_RT_REFLECT "${VICTORY_HOST_RT_REFLECT-shadows,rays-lane}"
     --setenv VICTORY_HOST_RT_GEORECORD "${VICTORY_HOST_RT_GEORECORD-1}"
+    --setenv VICTORY_HOST_RT_REBUILD "${VICTORY_HOST_RT_REBUILD-1}"
     --setenv VICTORY_HOST_RT_LAMPS "${VICTORY_HOST_RT_LAMPS-shadows,laser}"
     --setenv VICTORY_HOST_RT_SUN "${VICTORY_HOST_RT_SUN-trace}"
     --setenv VICTORY_HOST_RT_WALKS "${VICTORY_HOST_RT_WALKS-upsample,leak,leakup}"

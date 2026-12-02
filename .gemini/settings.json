@@ -1,0 +1,34 @@
+{
+  "hooks": {
+    "AfterAgent": [
+      {
+        "hooks": [
+          {
+            "command": "command -v orc >/dev/null 2>&1 && orc hook stop --agent gemini-cli || true",
+            "timeout": 30,
+            "type": "command"
+          }
+        ]
+      }
+    ],
+    "SessionStart": [
+      {
+        "hooks": [
+          {
+            "command": "command -v orc >/dev/null 2>&1 && orc hook session-start --agent gemini-cli || true",
+            "timeout": 30,
+            "type": "command"
+          }
+        ]
+      }
+    ]
+  },
+  "mcpServers": {
+    "open-recomp": {
+      "args": [
+        "mcp"
+      ],
+      "command": "orc"
+    }
+  }
+}

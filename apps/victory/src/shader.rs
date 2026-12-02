@@ -27,6 +27,14 @@ impl Source<'_> {
         }
     }
 
+    /// The container's byte offset in its file.
+    pub(crate) fn offset(&self) -> u64 {
+        match self {
+            Source::Raw { offset, .. } => *offset as u64,
+            Source::Packed(r) => r.offset as u64,
+        }
+    }
+
     pub(crate) fn label(&self) -> String {
         match self {
             Source::Raw { offset, .. } => format!("@{offset:#x}"),
@@ -71,7 +79,8 @@ struct Totals {
     files_with_shaders: usize,
 }
 
-pub fn run(paths: Vec<PathBuf>, verbose: bool, disasm: bool) -> Result<()> {
+/// `at`: only the containers at these offsets (empty: all).
+pub fn run(paths: Vec<PathBuf>, verbose: bool, disasm: bool, at: &[u64]) -> Result<()> {
     let paths = crate::default_paths(paths)?;
     let mut t = Totals::default();
     for root in &paths {
@@ -92,6 +101,9 @@ pub fn run(paths: Vec<PathBuf>, verbose: bool, disasm: bool) -> Result<()> {
             };
             let mut found_here = 0;
             for source in sources(&data) {
+                if !at.is_empty() && !at.contains(&source.offset()) {
+                    continue;
+                }
                 let Some(bytes) = source.bytes() else {
                     eprintln!("corrupt record {}{}", path.display(), source.label());
                     continue;

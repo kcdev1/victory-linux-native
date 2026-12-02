@@ -99,6 +99,9 @@ pub(crate) struct Lowered {
     /// one the program's code starts in.
     #[cfg(test)]
     pub depth_blocks: Option<(usize, usize)>,
+    /// Test builds: the iteration limit of each loop back edge, in order.
+    #[cfg(test)]
+    pub loop_limits: Vec<u32>,
     /// Test builds: the bits of every f32 constant the module holds.
     #[cfg(test)]
     pub floats: Vec<u32>,
@@ -379,14 +382,25 @@ struct Lower<'a> {
     counters: HashMap<usize, (V, Vec<(V, usize)>)>,
     /// The block a loop stopped by [`LOOP_LIMIT`] leaves the program from.
     abort: Option<usize>,
+    /// Trips per entry of the loops whose count the code fixes, by header
+    /// (`super::trips`): they run it whole, past the stage's cap.
+    trips: HashMap<usize, u32>,
+    /// Test builds: the limit of each back edge counted, in order.
+    #[cfg(test)]
+    loop_limits: Vec<u32>,
 }
 
 /// Iterations after which a loop is left (per entry into it), unless
-/// [`super::loop_limit`] says otherwise. The console runs a loop as long as
+/// [`super::loop_limit`] says otherwise; by default each stage has a lower
+/// cap (`Lower::count_iteration`). The console runs a loop as long as
 /// its data says; data the host has not mirrored yet (a null view reads
 /// zeros) can make that four billion iterations, which hangs the host GPU
-/// until the driver resets it. A lane that reaches the limit leaves the
-/// program as killed (a pixel discards).
+/// until the driver resets it. A lane that reaches the limit on a
+/// conditional back edge leaves the loop as if its exit were taken, with
+/// what it has so far; on an unconditional one it leaves the program as
+/// killed (a pixel discards). A loop whose trip count the code fixes
+/// (`super::trips`) and is not nested runs it whole instead, below
+/// [`super::trips::TRIP_CEILING`].
 // shortcut: a genuine loop of more iterations than this is cut short too.
 pub(super) const LOOP_LIMIT: u32 = 1 << 20;
 
@@ -2366,6 +2380,9 @@ impl<'a> Lower<'a> {
             code_table: None,
             counters: HashMap::new(),
             abort: None,
+            trips: HashMap::new(),
+            #[cfg(test)]
+            loop_limits: Vec::new(),
         }
     }
 
@@ -2945,6 +2962,22 @@ impl<'a> Lower<'a> {
                 self.counters.insert(b, (phi, Vec::new()));
             }
         }
+        // Loops of known count, when the lanes' exits branch back to their
+        // header from their latch alone (as the code's do).
+        let back_to = |l: &Self, b: usize, h: usize| match l.x.st.exits[b] {
+            LaneExit::Jump(t) => t == h,
+            LaneExit::Branch { taken, not_taken, .. } => taken == h || not_taken == h,
+            LaneExit::End | LaneExit::Indirect => false,
+        } && l.rpo[h] <= l.rpo[b];
+        let known = super::trips::known_trips(p);
+        for (h, t) in known {
+            let only = order
+                .iter()
+                .all(|&b| b == t.latch || !back_to(&self, b, h));
+            if only && self.counters.contains_key(&h) && back_to(&self, t.latch, h) {
+                self.trips.insert(h, t.count);
+            }
+        }
         self.cur = self.s.entry;
         self.find_sections();
         self.inputs()?;
@@ -3035,6 +3068,8 @@ impl<'a> Lower<'a> {
             op_blocks: std::mem::take(&mut self.s.op_blocks),
             #[cfg(test)]
             depth_blocks: self.depth_blocks,
+            #[cfg(test)]
+            loop_limits: std::mem::take(&mut self.loop_limits),
             #[cfg(test)]
             floats: self.s.m.float_consts(),
             #[cfg(test)]
@@ -12888,12 +12923,31 @@ impl<'a> Lower<'a> {
         // 14-25 frames in, in a minimap or shadow mesh draw; with every
         // loop cut at 64 it ran 90 frames. Raise them again once shaders
         // stop reading data that is not there yet.)
+        // Not for a loop whose count the code fixes (a counter from a
+        // constant, constant steps, a compare with a constant:
+        // `super::trips`): no data can make it longer, and cut short it
+        // leaves with part of its work (PS_IntegrateEnvBRDF
+        // a467d848ace5810d: loops of 256, 256 and 512 trips cut at 128 made
+        // the lighting table about half as bright). Its limit is one past
+        // its count, at most `trips::TRIP_CEILING`; a count of the ceiling or
+        // more, or a nested loop (the limits would multiply), keeps the cap.
+        // A limit the switch names holds for every loop.
+        let known = self.trips.get(&to).copied();
         let limit = match super::loop_limit() {
-            LOOP_LIMIT if self.s.pixel => 1 << 7,
-            LOOP_LIMIT if self.s.mesh.is_some() || self.s.threads.is_none() => 1 << 8,
-            LOOP_LIMIT => 1 << 12,
+            LOOP_LIMIT => {
+                let cap: u32 = if self.s.pixel {
+                    1 << 7
+                } else if self.s.mesh.is_some() || self.s.threads.is_none() {
+                    1 << 8
+                } else {
+                    1 << 12
+                };
+                known.map_or(cap, |n| cap.max(n + 1))
+            }
             named => named,
         };
+        #[cfg(test)]
+        self.loop_limits.push(limit);
         let limit = self.s.m.i32(limit);
         self.counters
             .get_mut(&to)
@@ -14994,6 +15048,117 @@ mod tests {
         assert_eq!(stores(&off), 4);
         assert_eq!(stores(&on), 4);
         assert!(on.dxil.len() > off.dxil.len(), "{} {}", on.dxil.len(), off.dxil.len());
+    }
+
+    /// A pixel program running `body` (a loop: its words index from 1, the
+    /// word after `s_mov_b32 s2, 0`) and exporting 1.0, with one root
+    /// constant in s0.
+    fn pixel_loop(body: &[u32]) -> Lowered {
+        use super::super::container::SigElement;
+        let mut words = vec![0xBE82_0380u32]; // s_mov_b32 s2, 0
+        words.extend(body);
+        words.extend([
+            0x7E00_02F2u32, // v_mov_b32 v0, 1.0
+            0xF800_180F, 0x0000_0000, // exp mrt0 v0, v0, v0, v0 done vm
+            S_ENDPGM,
+        ]);
+        let native = NativeProgram {
+            stage: HwStage::Ps,
+            wave64: false,
+            vgprs: 1,
+            layout: vec![RootParam {
+                root: RootType::Constants,
+                table_offset_dwords: 0,
+                sgprs: 1,
+                base_register: 0,
+                user_data: 0,
+                slot: 0,
+            }],
+            used: vec![],
+            io: StageIo::Ps {
+                inputs: vec![],
+                input_addr: 0,
+                db_shader_control: 0,
+                patches: vec![],
+            },
+            code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+        };
+        let target = SigElement {
+            name: "SV_Target".into(),
+            index: 0,
+            kind: 16,
+            comp: 9,
+            interp: 0,
+            row: Some(0),
+            col: 0,
+            cols: 4,
+            usage: 15,
+            half: false,
+        };
+        let p = ir::build(&native.code, false, 1).unwrap();
+        let st = structure::structure(&p).unwrap();
+        let res = resource::track(&p, &native.layout, native.stage, Some(&st)).unwrap();
+        let io = io::raise(&p, &native).unwrap();
+        lower(&Parts {
+            native: &native,
+            p: &p,
+            st: &st,
+            io: &io,
+            res: &res,
+            inputs: vec![],
+            outputs: vec![target],
+            prims: vec![],
+            mesh_stride: 0,
+        })
+        .unwrap()
+    }
+
+    /// `s_add_i32 s2, s2, 1`.
+    const S2_PLUS_1: u32 = 0x8102_8102;
+    /// `s_cbranch_scc0` back to word 1 from word `at`.
+    const fn back_scc0(at: u32) -> u32 {
+        0xBF84_0000 | (1u32.wrapping_sub(at + 1) & 0xFFFF)
+    }
+
+    /// PS_IntegrateEnvBRDF's first loop (a467d848ace5810d at 0x80): s2
+    /// from 0, four steps of 1, `s_cmpk_eq_i32 s2, 0x400`, back on scc0.
+    /// Its 256 trips run whole: the limit is 257, not the pixel cap of
+    /// 128 (at which it took 512 of its 1024 samples).
+    #[test]
+    fn a_pixel_loop_of_known_count_runs_it_whole() {
+        let l = pixel_loop(&[
+            S2_PLUS_1,
+            S2_PLUS_1,
+            S2_PLUS_1,
+            S2_PLUS_1,
+            0xB182_0400, // s_cmpk_eq_i32 s2, 0x400
+            back_scc0(6),
+        ]);
+        assert_eq!(l.loop_limits, [257]);
+        // Unrolled by two (the third loop): 512 trips.
+        let l = pixel_loop(&[S2_PLUS_1, S2_PLUS_1, 0xB182_0400, back_scc0(4)]);
+        assert_eq!(l.loop_limits, [513]);
+        // A count below the cap keeps the cap.
+        let l = pixel_loop(&[S2_PLUS_1, 0xB182_0010, back_scc0(3)]); // s_cmpk_eq_i32 s2, 16
+        assert_eq!(l.loop_limits, [128]);
+    }
+
+    /// Loops the data drives keep the pixel cap of 128: one compared with
+    /// a root constant, one stepped by it.
+    #[test]
+    fn a_pixel_loop_the_data_drives_keeps_the_cap() {
+        let l = pixel_loop(&[
+            S2_PLUS_1,
+            0xBF06_0002, // s_cmp_eq_u32 s2, s0
+            back_scc0(3),
+        ]);
+        assert_eq!(l.loop_limits, [128]);
+        let l = pixel_loop(&[
+            0x8102_0002, // s_add_i32 s2, s2, s0
+            0xB182_0400, // s_cmpk_eq_i32 s2, 0x400
+            back_scc0(3),
+        ]);
+        assert_eq!(l.loop_limits, [128]);
     }
 
     /// `first` (one instruction's words, which leaves its result in s20 or
