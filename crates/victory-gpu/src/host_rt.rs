@@ -132,6 +132,53 @@
 //! or miss (the irradiance cache's shadow trace, [`Fill::ordered`]) is
 //! given them whatever their instance order, from stand-ins of its own.
 //!
+//! Which top level that is must not hang on WHEN the submitting thread
+//! reaches a list's steps. With the thread settling every flight some five
+//! times a frame (`VICTORY_MERGE_UNDER_WRITES` unset), the title records
+//! its next frame's build at an address before this frame's build list was
+//! submitted (ra: "became previous" 8% of builds against 80%, 0 pictures
+//! traced of 1,526; tools/others-study-2026-12-01/rt-run-a/
+//! report-empty-tlas-*.md). Before, the build so passed was let go of on
+//! the spot, and a previous top level existed only if a look happened to
+//! fall between a build's submission and the next build's record. Now a
+//! top level built at an address a dispatch asked for, not submitted yet
+//! when the title builds the next one there, is kept as it was
+//! ([`Planner::waits`], at most [`WAIT_MOST`] an address and no older than
+//! a previous one may be), and the newest of them whose builds and its
+//! bottom levels' are all submitted becomes the address's previous top
+//! level at whichever look comes first after that, whatever the address
+//! names by then ([`Planner::promote`]). A bind left to the submission
+//! finds there the build named at its record, submitted since, and is
+//! given it as its own ([`AtSubmission::Own`]): the top level of the
+//! dispatch's own frame, so no instance order is asked.
+//!
+//! A dispatch recorded before its frame's build (c2, 2026-12-01: in the
+//! diner's cutscene the title records the probe tracer before the frame's
+//! top-level builds in 96 of 99 frames dumped, after them in the cell; it
+//! submits the build list first either way). The top level named at such a
+//! dispatch's record is the frame before's: given at the record it traced
+//! a frame late, and at the submission the frame's own build, submitted
+//! before the tracer's list, was refused for ordering its instances
+//! otherwise than the frame before's (none for 16 of 18 binds a window,
+//! "ordered otherwise: instance count", and no picture traced). Now a bind
+//! whose address names a top level built in an earlier frame is left to
+//! its list's submission even when that one is submitted, and there the
+//! build recorded at the address in the dispatch's frame after it,
+//! submitted with its bottom levels before the list, is the dispatch's
+//! own ([`AtSubmission::Frame`]): no instance order is asked, as for the
+//! one of the record. `VICTORY_HOST_RT_RECORD_ORDER=1` (or
+//! `VICTORY_HOST_RT_STRICT=1`) judges by the record alone, as before.
+//! `VICTORY_HOST_RT_STRICT=1` ([`strict`]) keeps the rules as they were.
+//! Which programs read the instance order: the probe tracer (views 0-2)
+//! and the cache's gather (5-7) write a hit's InstanceIndex to their
+//! records (`victory_shader::splice`), which the title's resolves look up
+//! in the instance buffer of their frame; no table of ours stands between,
+//! so for them a top level of another frame is still given only while it
+//! orders its instances alike. The shadow trace (3, 4) reads hit or miss.
+//! A line of its own every 5 s counts the waiting, what binds were given
+//! from it and its age, and the binds given none by why
+//! ([`Planner::wait_line`]).
+//!
 //! Room under the cap: a bottom level's new buffer of structure memory
 //! leaves an eighth of the cap, and bottom levels' scratch and uploads
 //! leave [`TOP_ROOM`] to top levels, which have buffers of their own
@@ -152,17 +199,96 @@
 //! by a live top level nor given out lately were let go. This machine
 //! lost the GPU twice to full VRAM.
 //!
-//! Every 5 s a line counts what was built, refit, unpacked, remapped and
-//! refused (by reason).
+//! Where the builds run: on the title's own list at the hooked call, in a
+//! flight like any other, and a settle (`crate::host`, every flight landed)
+//! waits for them with the rest. They stay there: a refit reads the
+//! vertices its list's skinning wrote just before it, and a top level runs
+//! before the prelude that clones it, both by the one queue's order. (c2
+//! against c0, the cell under `VICTORY_MERGE_UNDER_WRITES` unset: 5.6
+//! settles a frame against 5.0, their wait 68 ms against 41, the card busy
+//! 82 ms against 57: the wait grew by what the card had more to do, which
+//! no counter splits into builds, traces and the resolves that run again
+//! once rays hit.) What can go is the work itself:
+//!
+//! Refits that read nothing changed are left out
+//! (`VICTORY_HOST_RT_REFIT`, [`Planner::unchanged`]). The title refits its
+//! skinned structures every frame (c2, the cell: 1,824 refits and 7,909
+//! geometries unpacked per 5 s, about 47 a frame), and each went into new
+//! memory, the structure before it kept for the top levels and lists that
+//! held it (1,928 a window named by nothing; 81 MiB of a 371 MiB pool free
+//! or let go of and not yet free; with 93 MiB of scratch that left no room
+//! for a new buffer under the cap: "naming nothing: cap 2240"). With the
+//! launcher's `VICTORY_RT_LEAVE_OUT=skinning` nothing writes the vertices
+//! those refits read. A bottom level built to take updates therefore keeps
+//! what it was made from ([`Stamp`]): the geometries, the title memory the
+//! CPU read, and the title memory the card read from its own copy, by
+//! hash, taken only where the card never wrote that memory on its side
+//! (`crate::shadow::card_ever_wrote`: with skinning running the vertices
+//! are shader-written, no stamp is taken and every refit is recorded as
+//! before) and confirmed when the build's list is submitted (the same
+//! bytes there, read again in order with the list's steps, no shader
+//! writing). A refit of the same geometries that reads those very bytes
+//! again records nothing: no unpack, no upload, no op, no new memory, the
+//! top levels over the structure still valid. Its reads are done once more
+//! at its own list's submission, where the stamp must be confirmed by
+//! then (the title records a frame's refits before the frame before is
+//! submitted, so the refit does not wait for that at its record); other
+//! bytes there, or a stamp not confirmed, make the structure doubtful, as
+//! a failed read of a build does (it should have been refit), and after
+//! one such a structure's refits are left out only against a stamp
+//! confirmed already, after two never ([`Structure::doubts`]).
+//! `VICTORY_HOST_RT_REFIT=always` records every refit, as before.
+//!
+//! Skinned geometry (`VICTORY_HOST_RT_SKINNED=1`, [`CardIndices`]). With
+//! the title's skinning running (t1, 2026-12-01, `VICTORY_RT_LEAVE_OUT=0`)
+//! no picture was traced: the field view was given none in every dispatch.
+//! The skinned peds' vertices (format 6, the 12 MiB pool) are read on the
+//! card in place and were never doubted; the hair's are not: its bottom
+//! levels (index 57 in the pool at 0xced4c0000+0x180000 that
+//! `CSGenerateHairIB` writes as an R16 UAV each frame, vertices 6 at
+//! 0xced640000+0x6c0000 from `CSGenerateHairVB`; rtph1 frame 1024's
+//! listing) had their indices copied on the CPU, at the submission shaders
+//! were writing them ("late gpu-written", about 5 a frame), each was
+//! doubtful and the field's top level naming them invalid ("tlas
+//! invalidated", one a frame). With the switch, R16 and R32 indices the
+//! card writes are taken from its copy by a pass of ours on the card
+//! (`victory_shader::emit::ours::rt_indices_cs`) recorded right before the
+//! batch's builds, at the hooked call in the title's list (after the
+//! title's generation, in the list's order), into a buffer of the list's
+//! counted with its scratch; every index is checked against the vertex
+//! count there, a triangle with one past it written with no area and
+//! counted on the card. The CPU reads none of them, so nothing is checked
+//! again or doubted for them; the structure is built anew where the title
+//! refits it (the card's indices are not compared with the build's).
+//! Packed vertices (16) and meshlet indices (53) the card writes are read on
+//! the CPU as before, counted: no pass of ours unpacks them on the card
+//! (none in t1's steady windows: "unpacked vertex16 0").
+//!
+//! Build scratch is a buffer a title list (c2: 93 MiB in about eleven);
+//! with `VICTORY_HOST_RT_SCRATCH=shared` the lists take it from one buffer
+//! (off unless set: not yet run on a card). Each batch of builds begins
+//! with a barrier over all the card was given before it, so a batch never
+//! runs beside another's use of the scratch.
+//!
+//! Every 5 s a line counts what was built, refit, left out, unpacked,
+//! remapped and refused (by reason), and what of the pool is free.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicU64, Ordering};
+
+/// Geometry records of host top levels (`VICTORY_HOST_RT_GEORECORD=1`).
+#[path = "host_rt_record.rs"]
+mod record;
+pub(crate) use record::{RecordFill, georecord, georecord_for};
+use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 /// `D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAGS`.
 const ALLOW_UPDATE: u32 = 0x1;
+/// Asked of a host build only for a compaction of our own
+/// ([`Planner::compact`]).
+const ALLOW_COMPACTION: u32 = 0x2;
 const PREFER_FAST_TRACE: u32 = 0x4;
 const PREFER_FAST_BUILD: u32 = 0x8;
 const MINIMIZE_MEMORY: u32 = 0x10;
@@ -232,6 +358,13 @@ const STRETCH_FRAMES: u64 = 4;
 /// the cap for as long. A list that traces a structure holds it longer,
 /// until it is reset ([`Hold`]): it may be submitted later than that.
 const KEEP_FRAMES: u64 = 4;
+/// Top levels kept at one address past the title's next build there while
+/// their own builds are not submitted ([`Planner::waits`]): the submitting
+/// thread runs a frame's build list about a frame after its record (ra:
+/// its steps at operation 2,665-7,369 of the next frame, whose builds are
+/// recorded at 5,185-9,583), so one waits in the usual frame; a second is
+/// the margin, and a build passed three times is let go of as before.
+const WAIT_MOST: usize = 2;
 /// A stand-in for binds resolved at submission ([`Taken::Deferred`]) is
 /// this many bytes at least.
 const STAND_IN_LEAST: u64 = 64 << 10;
@@ -242,6 +375,24 @@ const STAND_IN_LEAST: u64 = 64 << 10;
 const STALE_FRAMES: u64 = 120;
 /// A list's build scratch unused for this many frames is let go.
 const SCRATCH_IDLE_FRAMES: u64 = 240;
+/// Bottom levels built to be compacted ([`Planner::compact`]) whose
+/// compacted size is on its way at once at most: the slots of the buffer
+/// the card writes those sizes to, 8 bytes each.
+pub(crate) const COMPACT_SLOTS: u32 = 4096;
+/// Bytes of bottom levels (as built) copied compacted in one frame at
+/// most: until its list is submitted a compacted copy is memory beside its
+/// source, and the source goes [`KEEP_FRAMES`] after that (later while a
+/// previous top level keeps it).
+const COMPACT_FRAME_BYTES: u64 = 8 << 20;
+/// A compaction that saves less than this part of its source (1/16) is
+/// not done.
+const COMPACT_LEAST_SAVED: u64 = 16;
+/// [`evict_from`]'s frames when only asked for (`1`), and the fewest it
+/// takes: a bottom level evicted by its age gives its memory back at once
+/// ([`Planner::evict_unused`]), dated by its last use, so that use must be
+/// [`KEEP_FRAMES`] old and more.
+const EVICT_FRAMES: u64 = 30;
+const EVICT_LEAST: u64 = 2 * KEEP_FRAMES;
 /// `D3D12_RAYTRACING_INSTANCE_DESC`: 64 bytes, the bottom level's address
 /// at +56, InstanceID (24 bits) and InstanceMask (8) in the dword at +48.
 const INSTANCE: usize = 64;
@@ -314,6 +465,177 @@ fn bind_at_submission(text: Option<&str>) -> bool {
 pub(crate) fn at_submission() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| bind_at_submission(std::env::var("VICTORY_HOST_RT_BIND").ok().as_deref()))
+}
+
+/// Whether `VICTORY_HOST_RT_STRICT` (`text`) asks for the choice of a top
+/// level as it was before [`Planner::waits`]: `1`. A top level whose build
+/// is not submitted when the title builds the next one at its address is
+/// then let go of at once, and a bind left to the submission is given the
+/// build of its record only while the address still names it.
+fn strict_from(text: Option<&str>) -> bool {
+    text.map(str::trim) == Some("1")
+}
+
+/// [`strict_from`] from the environment.
+pub(crate) fn strict() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| strict_from(std::env::var("VICTORY_HOST_RT_STRICT").ok().as_deref()))
+}
+
+/// Whether a refit that reads nothing changed since the structure's last
+/// build is left out ([`Planner::unchanged`]; `VICTORY_HOST_RT_REFIT`,
+/// `text`: `changed`, the default, or `always`: every refit the title asks
+/// for is recorded, as before).
+fn refit_skip_from(text: Option<&str>) -> bool {
+    match text.map(str::trim) {
+        None | Some("" | "changed") => true,
+        Some("always") => false,
+        Some(other) => {
+            tracing::warn!(value = other, "VICTORY_HOST_RT_REFIT: unknown mode, unchanged refits are left out");
+            true
+        }
+    }
+}
+
+/// [`refit_skip_from`] from the environment.
+fn refit_skip() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| refit_skip_from(std::env::var("VICTORY_HOST_RT_REFIT").ok().as_deref()))
+}
+
+/// Whether the title's lists take their build scratch from one buffer
+/// (`VICTORY_HOST_RT_SCRATCH`, `text`: `shared`; unset or `list`: a buffer
+/// a list, as before).
+fn scratch_shared_from(text: Option<&str>) -> bool {
+    match text.map(str::trim) {
+        None | Some("" | "list") => false,
+        Some("shared") => true,
+        Some(other) => {
+            tracing::warn!(value = other, "VICTORY_HOST_RT_SCRATCH: unknown mode, each list keeps a build scratch of its own");
+            false
+        }
+    }
+}
+
+/// [`scratch_shared_from`], where `VICTORY_HOST_RT_SCRATCH` is unset
+/// shared with a tidy pool (`tidy`, [`tidy_from`]). One buffer for all
+/// lists is safe as the host has one queue (`crate::host`, decision 0007)
+/// and every batch of builds begins with a UAV barrier (`device::record`)
+/// over all the queue ran before it, other lists' builds among them, and
+/// ends with one, its ops in between taking the scratch as a ring with a
+/// barrier where it begins again ([`SCRATCH_RING`]): no two builds use it
+/// at once, whatever order the lists are submitted in. The card indices'
+/// buffer goes with it, its transitions the same on every list.
+fn scratch_shared_with(text: Option<&str>, tidy: bool) -> bool {
+    match text.map(str::trim) {
+        None | Some("") => tidy,
+        _ => scratch_shared_from(text),
+    }
+}
+
+/// [`scratch_shared_with`] from the environment.
+fn scratch_shared() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| scratch_shared_with(std::env::var("VICTORY_HOST_RT_SCRATCH").ok().as_deref(), tidy()))
+}
+
+/// Whether bottom levels the title never updates are compacted
+/// (`VICTORY_HOST_RT_COMPACT`, `text`: `1`; [`Planner::compact`]).
+fn compact_from(text: Option<&str>) -> bool {
+    text.map(str::trim) == Some("1")
+}
+
+/// [`compact_from`] from the environment.
+fn compact() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| compact_from(std::env::var("VICTORY_HOST_RT_COMPACT").ok().as_deref()))
+}
+
+/// Whether the pool hands out its ranges best fit, gives memory let go of
+/// back by its last use and shares the lists' build scratch
+/// (`VICTORY_HOST_RT_POOL`, `text`: `tidy`; unset or `first`: first fit,
+/// as before; [`Planner::tidy`]).
+fn tidy_from(text: Option<&str>) -> bool {
+    match text.map(str::trim) {
+        None | Some("" | "first") => false,
+        Some("tidy") => true,
+        Some(other) => {
+            tracing::warn!(value = other, "VICTORY_HOST_RT_POOL: unknown mode, the pool hands out first fit as before");
+            false
+        }
+    }
+}
+
+/// [`tidy_from`] from the environment.
+fn tidy() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| tidy_from(std::env::var("VICTORY_HOST_RT_POOL").ok().as_deref()))
+}
+
+/// The frames a bottom level no top level named may stay at the cap
+/// before it is evicted rather than a build refused
+/// (`VICTORY_HOST_RT_EVICT`, `text`: `1` or `on` [`EVICT_FRAMES`], or a
+/// number of frames, at least [`EVICT_LEAST`]; unset, `0` or `off`: none,
+/// as before; [`Planner::evict_unused`]).
+fn evict_from(text: Option<&str>) -> Option<u64> {
+    match text.map(str::trim) {
+        None | Some("" | "0" | "off") => None,
+        Some("1" | "on") => Some(EVICT_FRAMES),
+        Some(t) => match t.parse::<u64>() {
+            Ok(n) => Some(n.max(EVICT_LEAST)),
+            Err(_) => {
+                tracing::warn!(value = t, "VICTORY_HOST_RT_EVICT: not a number of frames, nothing is evicted by its age");
+                None
+            }
+        },
+    }
+}
+
+/// [`evict_from`] from the environment.
+fn evict_after() -> Option<u64> {
+    static ON: OnceLock<Option<u64>> = OnceLock::new();
+    *ON.get_or_init(|| evict_from(std::env::var("VICTORY_HOST_RT_EVICT").ok().as_deref()))
+}
+
+/// Whether `VICTORY_HOST_RT_RECORD_ORDER` (`text`) asks for a dispatch's
+/// own top level to be the one named at its record whatever frame that was
+/// built in, as before [`AtSubmission::Frame`]: `1`.
+fn record_order_from(text: Option<&str>) -> bool {
+    text.map(str::trim) == Some("1")
+}
+
+/// [`record_order_from`] from the environment.
+pub(crate) fn record_order() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| record_order_from(std::env::var("VICTORY_HOST_RT_RECORD_ORDER").ok().as_deref()))
+}
+
+/// Whether `VICTORY_HOST_RT_SPARE` (`text`) asks for the newest top level
+/// and those that wait at an address a dispatch asked for lately to be
+/// spared at the cap, as its previous one is: `1` ([`Planner::spare`]).
+fn spare_from(text: Option<&str>) -> bool {
+    text.map(str::trim) == Some("1")
+}
+
+/// [`spare_from`] from the environment.
+fn spare() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| spare_from(std::env::var("VICTORY_HOST_RT_SPARE").ok().as_deref()))
+}
+
+/// Whether `VICTORY_HOST_RT_SKINNED` (`text`) asks for bottom levels whose
+/// indices the card writes to be built from the card's own copy: `1`
+/// ([`Planner::skinned`]).
+fn skinned_from(text: Option<&str>) -> bool {
+    text.map(str::trim) == Some("1")
+}
+
+/// [`skinned_from`] from the environment, with host structures on: the
+/// title's skinning passes must then run (`crate::pipeline::leave_out`
+/// keeps them).
+pub(crate) fn skinned() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| on() && skinned_from(std::env::var("VICTORY_HOST_RT_SKINNED").ok().as_deref()))
 }
 
 /// The cap in bytes from `VICTORY_HOST_RT_MB` (MiB, default 512).
@@ -426,9 +748,14 @@ pub(crate) enum Refusal {
     /// on a list not submitted yet (later in this submission, a later one
     /// or none), so it was built from what their memory held before.
     Order,
+    /// At the submission: a refit left out ([`Planner::unchanged`]) whose
+    /// structure's last build was not confirmed before it to have read what
+    /// the refit reads (that build's list found other bytes at its own
+    /// submission, or was not submitted first).
+    Unconfirmed,
 }
 
-const REFUSALS: [(Refusal, &str); 18] = [
+const REFUSALS: [(Refusal, &str); 19] = [
     (Refusal::Format, "format"),
     (Refusal::Boxes, "boxes"),
     (Refusal::Unmapped, "unmapped"),
@@ -447,6 +774,7 @@ const REFUSALS: [(Refusal, &str); 18] = [
     (Refusal::GpuWritten, "gpu-written"),
     (Refusal::Discarded, "discarded"),
     (Refusal::Order, "order"),
+    (Refusal::Unconfirmed, "unconfirmed"),
 ];
 
 /// Vertex format 16 as the title's builder reads it (program @0x802d0,
@@ -654,6 +982,20 @@ fn instance_layout(instances: &[u8]) -> u64 {
     hash(&key)
 }
 
+/// What [`instance_layout`] is made of, coarser: how many instances, and
+/// their ids and contributions hashed in order without the bottom levels'
+/// addresses. Only to say how two layouts differ ([`Planner::shift_kind`],
+/// counted): nothing is given or refused by it.
+fn instance_shape(instances: &[u8]) -> (u32, u64) {
+    let mut key = Vec::with_capacity(instances.len() / INSTANCE * 8);
+    for d in instances.chunks_exact(INSTANCE) {
+        let word = |at: usize| u32::from_le_bytes(d[at..at + 4].try_into().unwrap()) & 0xff_ffff;
+        key.extend_from_slice(&word(48).to_le_bytes());
+        key.extend_from_slice(&word(INSTANCE_CONTRIBUTION).to_le_bytes());
+    }
+    ((instances.len() / INSTANCE) as u32, hash(&key))
+}
+
 /// Title memory the CPU read for a structure at the record, by its hash.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Region {
@@ -671,12 +1013,34 @@ impl Region {
 /// A structure's reads, done again at the list's submission
 /// ([`run_checks`]): its id and which of its builds (`build`, counted per
 /// structure) they were for.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug)]
 pub(crate) struct Check {
     id: u64,
     build: u64,
     regions: Vec<Region>,
+    /// What the build's [`Stamp`] holds beside `regions` (the title memory
+    /// the card read for it, and the CPU's reads where the stamp has them
+    /// as one span): read again too once `regions` hold, and if these hold
+    /// as well the stamp is confirmed ([`Stamp::seen`]). Other bytes there,
+    /// or shaders writing, leave the build as it is (the card read its own
+    /// copy in the list's order).
+    beside: Vec<Region>,
+    /// The stamp this check confirms or not (a build's or update's; none
+    /// without one), or for a refit left out, the stamp it was left out
+    /// against, which must be confirmed by then ([`Refusal::Unconfirmed`]).
+    stamp: Option<Arc<AtomicU8>>,
+    /// The check of a refit left out ([`Planner::unchanged`]): `regions` is
+    /// all its structure's stamp holds, and a refusal says the structure
+    /// should have been refit after all.
+    skipped: bool,
 }
+
+/// [`Stamp::seen`]: its build's list not submitted yet; submitted, and
+/// everything the stamp holds read again there with the same bytes and no
+/// shader writing; submitted, and not so.
+const PENDING: u8 = 0;
+const HELD: u8 = 1;
+const FAILED: u8 = 2;
 
 /// A late refusal: `why` for the build `build` of the structure `id`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -684,6 +1048,8 @@ struct Note {
     id: u64,
     build: u64,
     why: Refusal,
+    /// Of a refit left out ([`Check::skipped`]).
+    skipped: bool,
 }
 
 /// What submissions tell the planner, taken at its next call
@@ -697,6 +1063,8 @@ pub(crate) struct Sink {
     us: AtomicU64,
     /// Structures a list that traced them no longer holds ([`Hold`]).
     unpins: Mutex<Vec<u64>>,
+    /// Stamps confirmed at their list's submission ([`HELD`]).
+    held: AtomicU64,
 }
 
 impl Sink {
@@ -719,7 +1087,11 @@ impl Sink {
 #[derive(Debug)]
 pub(crate) struct Mark {
     recording: u64,
-    state: std::sync::atomic::AtomicU8,
+    state: AtomicU8,
+    /// The number of the host submission that ran it (0 until it is
+    /// submitted; `crate::host::started`): it has run once
+    /// `crate::host::finished` reaches it ([`Backend::ran`]).
+    submission: std::sync::atomic::AtomicU64,
 }
 
 const RECORDED: u8 = 0;
@@ -728,7 +1100,7 @@ const DISCARDED: u8 = 2;
 
 impl Mark {
     pub(crate) fn new(recording: u64) -> Arc<Mark> {
-        Arc::new(Mark { recording, state: std::sync::atomic::AtomicU8::new(RECORDED) })
+        Arc::new(Mark { recording, state: AtomicU8::new(RECORDED), submission: Default::default() })
     }
 
     fn state(&self) -> u8 {
@@ -763,7 +1135,17 @@ pub(crate) struct Recording {
 
 impl Recording {
     pub(crate) fn new(mark: Arc<Mark>, batch: &mut Batch, sink: Arc<Sink>) -> Recording {
-        Recording { mark, builds: std::mem::take(&mut batch.built), tops: std::mem::take(&mut batch.tops), sink }
+        let mut builds = std::mem::take(&mut batch.built);
+        // The compacted copies are the list's builds too: discarded, they
+        // are nothing.
+        builds.extend(batch.copies.iter().map(|c| c.built));
+        Recording { mark, builds, tops: std::mem::take(&mut batch.tops), sink }
+    }
+
+    /// The list is submitted as the host submission `number`
+    /// ([`Mark::submission`]); before [`Recording::submitted`].
+    pub(crate) fn submission(&self, number: u64) {
+        self.mark.submission.store(number, Ordering::Release);
     }
 
     /// The list is submitted: its builds run before every list submitted
@@ -782,7 +1164,7 @@ impl Recording {
             .tops
             .iter()
             .filter(|(_, _, refs)| refs.iter().any(|m| !m.before(recording)))
-            .map(|&(id, build, _)| Note { id, build, why: Refusal::Order })
+            .map(|&(id, build, _)| Note { id, build, why: Refusal::Order, skipped: false })
             .collect();
         self.sink.note(notes);
         let _ = self.mark.state.compare_exchange(RECORDED, SUBMITTED, Ordering::AcqRel, Ordering::Acquire);
@@ -792,7 +1174,7 @@ impl Recording {
 impl Drop for Recording {
     fn drop(&mut self) {
         if self.mark.state.compare_exchange(RECORDED, DISCARDED, Ordering::AcqRel, Ordering::Acquire).is_ok() {
-            let notes = self.builds.iter().map(|&(id, build)| Note { id, build, why: Refusal::Discarded }).collect();
+            let notes = self.builds.iter().map(|&(id, build)| Note { id, build, why: Refusal::Discarded, skipped: false }).collect();
             self.sink.note(notes);
         }
     }
@@ -804,6 +1186,12 @@ impl Drop for Recording {
 pub(crate) struct Hold {
     ids: Vec<u64>,
     sink: Arc<Sink>,
+}
+
+impl std::fmt::Debug for Hold {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Hold").field("ids", &self.ids).finish()
+    }
 }
 
 impl Drop for Hold {
@@ -836,8 +1224,10 @@ pub(crate) enum Taken {
 /// stretched, whether the program reads which instance it hit (the probe
 /// tracer: a top level given must order its instances as the title's
 /// build of the dispatch's frame; the shadow trace reads only hit or
-/// miss), the dispatch's view (for the probes' line), and the top level
-/// named at the address when it was recorded ([`Pending`]).
+/// miss), the dispatch's view (for the probes' line), the top level
+/// named at the address when it was recorded ([`Pending`]), and the frame
+/// it was recorded in (a build recorded there later in that frame is the
+/// dispatch's own, [`AtSubmission::Frame`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Fill {
     pub(crate) address: u64,
@@ -847,19 +1237,25 @@ pub(crate) struct Fill {
     pub(crate) ordered: bool,
     pub(crate) view: usize,
     pub(crate) pending: Option<Pending>,
+    pub(crate) frame: u64,
 }
 
 /// The title's top-level build named at an address when a dispatch left
 /// to its list's submission was recorded ([`Planner::pending`]): the
-/// structure's id, its build count then and its [`instance_layout`]. At
-/// the submission the address may name a newer build (the title's next
-/// frame recorded before the tracer's list was submitted): that one is
-/// not the dispatch's own ([`Resolved::replaced`]).
+/// structure's id, its build count then, its [`instance_layout`], its
+/// [`instance_shape`] and the frame that build was recorded in. At the
+/// submission the address may name a newer build: the title's next frame
+/// recorded before the tracer's list was submitted, which is not the
+/// dispatch's own ([`Resolved::replaced`]); or, the one at the record
+/// built in an earlier frame than the dispatch, the dispatch's own frame's
+/// recorded after it ([`AtSubmission::Frame`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Pending {
     pub(crate) id: u64,
     pub(crate) builds: u64,
     pub(crate) layout: u64,
+    pub(crate) shape: (u32, u64),
+    pub(crate) built: u64,
 }
 
 /// What a [`Fill`] was given at its list's submission
@@ -867,13 +1263,24 @@ pub(crate) struct Pending {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum AtSubmission {
     /// The top level named at the address at the record (the same build),
-    /// its builds and its bottom levels' submitted before the list.
+    /// its builds and its bottom levels' submitted before the list. Named
+    /// there still, or (unless [`strict`]) passed by the title's next build
+    /// there and kept until its own were submitted ([`Planner::waits`]):
+    /// [`Resolved::replaced`] tells them apart.
     Own,
     /// A newer build named at the address since the record, submitted
     /// before the list as [`AtSubmission::Own`] is, whose instances are
     /// ordered as the one at the record (or the program does not read
     /// them, [`Fill::ordered`]).
     Newer,
+    /// The build recorded at the address in the dispatch's own frame after
+    /// the dispatch (the one named at its record was an earlier frame's),
+    /// submitted with its bottom levels before the list: the title submits
+    /// its build list before the tracer's whichever it records first, so
+    /// this is the top level the console's dispatch walks and the one its
+    /// frame's instance tables index. No instance order is asked. Not with
+    /// [`record_order`] or [`strict`].
+    Frame,
     /// The address's previous one (as [`Taken::Previous`] and
     /// [`Taken::Stretched`]).
     Previous,
@@ -950,11 +1357,29 @@ fn run_checks(checks: &[Check], sink: &Sink, read: &mut dyn FnMut(u64, &mut [u8]
     let started = Instant::now();
     let mut notes = Vec::new();
     for c in checks {
-        match late(&c.regions, read, written) {
+        // A build's stamp to confirm, or the stamp a refit was left out
+        // against.
+        let (own, against) = if c.skipped { (None, c.stamp.as_ref()) } else { (c.stamp.as_ref(), None) };
+        let read_again = match against {
+            Some(stamp) if stamp.load(Ordering::Acquire) != HELD => Err(Refusal::Unconfirmed),
+            _ => late(&c.regions, read, written),
+        };
+        match read_again {
             Ok(n) => {
                 sink.bytes.fetch_add(n, Ordering::Relaxed);
+                if let Some(stamp) = own {
+                    let beside = late(&c.beside, read, written);
+                    sink.bytes.fetch_add(beside.unwrap_or(0), Ordering::Relaxed);
+                    sink.held.fetch_add(u64::from(beside.is_ok()), Ordering::Relaxed);
+                    stamp.store(if beside.is_ok() { HELD } else { FAILED }, Ordering::Release);
+                }
             }
-            Err(why) => notes.push(Note { id: c.id, build: c.build, why }),
+            Err(why) => {
+                notes.push(Note { id: c.id, build: c.build, why, skipped: c.skipped });
+                if let Some(stamp) = own {
+                    stamp.store(FAILED, Ordering::Release);
+                }
+            }
         }
     }
     sink.checks.fetch_add(checks.len() as u64, Ordering::Relaxed);
@@ -974,6 +1399,38 @@ pub(crate) struct HostGeometry {
     pub(crate) index_buffer: u64,
     pub(crate) vertex_buffer: u64,
     pub(crate) vertex_stride: u64,
+    /// Indices the card writes, checked on the card from its own copy
+    /// ([`CardIndices`]): `index_buffer` is then their place in the list's
+    /// buffer of checked indices, not an address.
+    pub(crate) card: Option<CardIndices>,
+}
+
+/// A geometry's indices that the card writes (the title's hair index pool,
+/// `CSGenerateHairIB`), with `VICTORY_HOST_RT_SKINNED=1`
+/// ([`Planner::skinned`]): the title's R16 or R32 indices in the card's
+/// own copy of title memory, read by a pass of ours on the card
+/// (`victory_shader::emit::ours::rt_indices_cs`) in order with the list's
+/// steps, right before the build, and written as R32 indices, each checked
+/// against the vertex count as the CPU checks those it copies (a triangle
+/// with one at or past it is written with no area and counted). The CPU
+/// reads none of them: no late check doubts the structure for what the card
+/// wrote there, which is its source by design.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct CardIndices {
+    /// The host GPU address the pass reads from (4-byte aligned), and the
+    /// bytes from there to the first index (0 or 2).
+    pub(crate) from: u64,
+    pub(crate) skew: u32,
+    pub(crate) wide: bool,
+    pub(crate) triangles: u32,
+    pub(crate) vertices: u32,
+}
+
+impl CardIndices {
+    /// The bytes of checked indices it makes.
+    fn out_len(&self) -> u64 {
+        u64::from(self.triangles) * 12
+    }
 }
 
 /// What must not change between a geometry's build and an update of it:
@@ -1030,6 +1487,22 @@ pub(crate) struct Op {
     /// A UAV barrier first: it reads or writes what an earlier op of the
     /// batch wrote.
     pub(crate) barrier: bool,
+    /// The slot its compacted size is written to after the batch
+    /// ([`Planner::compact`]), if it is to be compacted.
+    pub(crate) postbuild: Option<u32>,
+}
+
+/// A compacting copy of a bottom level recorded at a batch's start, before
+/// its builds ([`Planner::compact_ready`]): host GPU addresses, the
+/// copy's bytes, the copy's structure id and build (1), and the source's
+/// id and build it copies.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct CompactCopy {
+    pub(crate) dest: u64,
+    pub(crate) source: u64,
+    pub(crate) len: u64,
+    pub(crate) built: (u64, u64),
+    pub(crate) from: (u64, u64),
 }
 
 /// The ops of one hooked call, in its order, the scratch they need, and
@@ -1046,6 +1519,19 @@ pub(crate) struct Batch {
     pub(crate) built: Vec<(u64, u64)>,
     /// Of them the top levels, with their bottom levels' marks.
     pub(crate) tops: Vec<(u64, u64, Vec<Arc<Mark>>)>,
+    /// The card indices passes the batch's builds read ([`CardIndices`]),
+    /// each with its place in the list's buffer of checked indices, and the
+    /// end of the furthest: run before the batch's first build.
+    pub(crate) cards: Vec<(CardIndices, u64)>,
+    pub(crate) cards_end: u64,
+    /// Compacting copies, recorded before the builds, and what holds their
+    /// sources until the list is reset ([`Hold`]).
+    pub(crate) copies: Vec<CompactCopy>,
+    pub(crate) holds: Vec<Hold>,
+    /// With geometry records: the served transforms of the batch's bottom
+    /// levels, read again at the list's submission
+    /// ([`record::late_transforms`]).
+    pub(crate) transforms: Vec<record::TransformCheck>,
 }
 
 /// What the planner asks of the device, for the list of the hooked call.
@@ -1060,6 +1546,10 @@ pub(crate) trait Backend {
     /// Reads title memory at `address` into `out` without faulting; false
     /// if a page of it is not there.
     fn read(&mut self, address: u64, out: &mut [u8]) -> bool;
+    /// Whether the card ever wrote some of title memory `[address, address
+    /// + len)` on its side, or may be writing it: title memory's bytes are
+    /// then not what a list reads there on the card ([`Stamp`]).
+    fn card_written(&mut self, address: u64, len: u64) -> bool;
     /// Upload memory holding `bytes` until the list is reset: its host GPU
     /// address, 256-byte aligned.
     fn upload(&mut self, bytes: &[u8]) -> Option<u64>;
@@ -1068,6 +1558,42 @@ pub(crate) trait Backend {
     /// Makes the list's build scratch `size` bytes; the one it had is kept
     /// until the list is reset. False if it cannot be made.
     fn grow_scratch(&mut self, size: u64) -> bool;
+    /// Whether the card indices pass can run on this list ([`CardIndices`]).
+    fn card_pass(&self) -> bool {
+        false
+    }
+    /// The size of the list's buffer of checked indices now (0: none yet).
+    fn cards_size(&self) -> u64 {
+        0
+    }
+    /// Makes the list's buffer of checked indices `size` bytes, as
+    /// [`Backend::grow_scratch`] does its scratch.
+    fn grow_cards(&mut self, _size: u64) -> bool {
+        false
+    }
+    /// Whether the card can write compacted sizes for the planner to read
+    /// ([`COMPACT_SLOTS`] slots).
+    fn posts(&mut self) -> bool {
+        false
+    }
+    /// The compacted size the card wrote in `slot` (0: none).
+    fn compacted(&mut self, _slot: u32) -> u64 {
+        0
+    }
+    /// Whether what was recorded under `mark` (submitted) has run on the
+    /// card.
+    fn ran(&self, _mark: &Mark) -> bool {
+        false
+    }
+    /// A new buffer of record memory ([`record`]), `size` bytes the CPU
+    /// writes and shaders read: its GPU address.
+    fn record_chunk(&mut self, _size: u64) -> Option<u64> {
+        None
+    }
+    /// Writes `bytes` at `gpu` in record memory; false if it is not there.
+    fn record_write(&mut self, _gpu: u64, _bytes: &[u8]) -> bool {
+        false
+    }
 }
 
 /// A range of a pool buffer.
@@ -1090,16 +1616,38 @@ struct Chunk {
 /// handed out in 256-byte multiples, first fit. A top level takes from
 /// top levels' buffers first, then from any; a bottom level only from
 /// bottom levels'.
+/// With `best` ([`Planner::tidy`]), best fit: the smallest free range that
+/// holds it, of all the buffers it may take from (the lowest such): large
+/// free ranges stay whole for large structures.
 #[derive(Default)]
 struct Pool {
     chunks: Vec<Chunk>,
     made: u64,
+    best: bool,
 }
 
 impl Pool {
     fn take(&mut self, len: u64, top: bool) -> Option<Span> {
         let passes: &[bool] = if top { &[true, false] } else { &[false] };
         for &tops in passes {
+            if self.best {
+                let found = self
+                    .chunks
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, c)| c.tops == tops)
+                    .flat_map(|(i, c)| c.free.iter().filter(|&(_, &n)| n >= len).map(move |(&at, &n)| (n, i, at)))
+                    .min();
+                let Some((n, i, at)) = found else {
+                    continue;
+                };
+                let free = &mut self.chunks[i].free;
+                free.remove(&at);
+                if n > len {
+                    free.insert(at + len, n - len);
+                }
+                return Some(Span { chunk: i, offset: at, len });
+            }
             for (i, c) in self.chunks.iter_mut().enumerate().filter(|(_, c)| c.tops == tops) {
                 let Some((&at, &n)) = c.free.iter().find(|&(_, &n)| n >= len) else {
                     continue;
@@ -1145,6 +1693,51 @@ impl Pool {
     }
 }
 
+/// What a bottom level's last build or update was made from, as title
+/// memory tells it: the title's geometries as given, the title memory the
+/// CPU read for them (`spans`: packed vertices and their block, indices)
+/// and the title memory the card read from its own copy (`card`: format 6
+/// vertices, transforms), each by its hash at the record, as few ranges as
+/// they make ([`near_ranges`]: a meshlet buffer's header, table and indices
+/// are one, and so are a structure's geometries where they lie side by
+/// side). Taken only for a structure that may be updated and only where
+/// the card never wrote that memory on its side (`Backend::card_written`):
+/// its copy then holds what title memory held when the list was submitted.
+/// `seen` says so once the list was submitted ([`HELD`]: everything read
+/// again there held the same bytes, [`Check::beside`]; the submission sets
+/// it, any thread reads it): the structure on the card is a build of
+/// exactly these bytes, and a refit that reads the same bytes again would
+/// leave it as it is ([`Planner::unchanged`]).
+#[derive(Clone, Debug)]
+struct Stamp {
+    geometries: Vec<TitleGeometry>,
+    spans: Vec<Region>,
+    card: Vec<Region>,
+    seen: Arc<AtomicU8>,
+}
+
+/// Ranges a [`Stamp`] reads as one where they lie this close: fewer reads
+/// and fewer looks for shaders' writes, a few bytes more hashed.
+const SPAN_GAP: u64 = 64;
+
+/// `ranges` (address, length) in address order, those that overlap or lie
+/// at most [`SPAN_GAP`] bytes apart as one while that stays under
+/// [`MOST_READ`]. (What lies between two of them is on a page one of them
+/// is on.)
+fn near_ranges(mut ranges: Vec<(u64, u64)>) -> Vec<(u64, u64)> {
+    ranges.sort_unstable();
+    let mut out: Vec<(u64, u64)> = Vec::with_capacity(ranges.len());
+    for (address, len) in ranges {
+        match out.last_mut() {
+            Some((at, n)) if address <= *at + *n + SPAN_GAP && (address + len).max(*at + *n) - *at <= MOST_READ => {
+                *n = (address + len).max(*at + *n) - *at;
+            }
+            _ => out.push((address, len)),
+        }
+    }
+    out
+}
+
 /// A host structure.
 struct Structure {
     span: Span,
@@ -1180,6 +1773,21 @@ struct Structure {
     orphan: bool,
     /// A top level's [`instance_layout`] (0 for a bottom level).
     layout: u64,
+    /// A top level's [`instance_shape`].
+    shape: (u32, u64),
+    /// What its last build or update read, if title memory tells
+    /// ([`Stamp`]; none for a top level).
+    stamp: Option<Stamp>,
+    /// Refits of it (or of what its address named before it) left out and
+    /// found wrong at their submission ([`Check::skipped`]): after one, a
+    /// refit is left out only against a stamp confirmed already; after
+    /// two, none is.
+    doubts: u8,
+    /// A bottom level's geometries as geometry records hold them
+    /// ([`record`]; with [`Planner::georecord`]).
+    sources: Option<Arc<[victory_shader::georecord::Geometry]>>,
+    /// A top level's geometry record ([`record`]).
+    record: Option<record::RecordAt>,
 }
 
 impl Structure {
@@ -1198,6 +1806,34 @@ pub(crate) struct Counters {
     /// built with other flags, or its geometry changed, or nothing was
     /// held for it.
     pub(crate) refit_rebuilt: u64,
+    /// Refits left out: nothing they read changed since the structure's
+    /// last build ([`Planner::unchanged`]); their geometries (not unpacked,
+    /// nothing uploaded); the refits looked at and found to read other
+    /// bytes than the last build (recorded, with the others); the title
+    /// memory read to tell, and for the stamps, and the time it took.
+    pub(crate) refit_skipped: u64,
+    /// Of them, those left out before their structure's last build was
+    /// confirmed (its list not submitted yet): their own check asks for it.
+    pub(crate) skipped_ahead: u64,
+    pub(crate) skipped_geometries: u64,
+    pub(crate) refit_moved: u64,
+    /// Refits of the geometries their structure was built from, recorded
+    /// as that build is not to be gone by: its reads found other at its
+    /// list's submission, the structure doubtful or its list reset, or a
+    /// refit of it left out before was wrong ([`Structure::doubts`]).
+    pub(crate) refit_unsure: u64,
+    pub(crate) stamp_read: u64,
+    pub(crate) stamp_us: u64,
+    /// Updatable bottom levels built or updated with no stamp, by why: the
+    /// card wrote title memory they read on its side, or a page of it was
+    /// not there.
+    pub(crate) unstamped_written: u64,
+    pub(crate) unstamped_unreadable: u64,
+    /// Refits left out whose check at their list's submission failed (the
+    /// structure doubtful until its next build), and stamps confirmed
+    /// there.
+    pub(crate) skips_late: u64,
+    pub(crate) stamps_held: u64,
     pub(crate) tlas: u64,
     pub(crate) bytes: u64,
     pub(crate) remapped: u64,
@@ -1244,6 +1880,17 @@ pub(crate) struct Counters {
     /// Refusals at the cap that gave up no previous or newest top level:
     /// what they keep named by nothing was under [`Planner::orphan_budget`].
     pub(crate) unshed: u64,
+    /// What [`Planner::shed`] gave up ([`SHED_KINDS`]: a previous top
+    /// level, one that waited, the newest), of the newest those of an
+    /// address a dispatch asked for within [`PREVIOUS_FRAMES`], the
+    /// structures let go of as only they kept them, and the top levels that
+    /// left invalid (named or about to be given); and the sheds that gave
+    /// up nothing as all were spared ([`Planner::spare`]).
+    pub(crate) shed_by: [u64; 3],
+    pub(crate) shed_asked: u64,
+    pub(crate) shed_freed: u64,
+    pub(crate) shed_invalidated: u64,
+    pub(crate) spared: u64,
     /// Previous top levels given past [`PREVIOUS_FRAMES`] ([`Taken::Stretched`]).
     pub(crate) stretched: u64,
     /// Previous top levels not given: the title's newest build at the
@@ -1253,6 +1900,11 @@ pub(crate) struct Counters {
     /// stand-ins made for them and their bytes, and binds that found no
     /// room for one (given as at the record).
     pub(crate) deferred: u64,
+    /// Of `deferred`: binds whose top level named there was submitted (it
+    /// would have been given at the record) but built in an earlier frame
+    /// than the dispatch's, left to the submission for the frame's own
+    /// build ([`AtSubmission::Frame`]).
+    pub(crate) deferred_earlier: u64,
     pub(crate) stand_ins: u64,
     pub(crate) stand_in_bytes: u64,
     pub(crate) stand_in_refused: u64,
@@ -1267,6 +1919,43 @@ pub(crate) struct Counters {
     pub(crate) none: u64,
     pub(crate) later: u64,
     pub(crate) replaced: u64,
+    /// Top levels kept past the next build at their address while their
+    /// own builds were not submitted ([`Planner::waits`]); of them, those
+    /// that became the address's previous top level once submitted; and
+    /// those given up, by why ([`WAIT_GONE`]).
+    pub(crate) wait_kept: u64,
+    pub(crate) wait_promoted: u64,
+    pub(crate) wait_gone: [u64; WAIT_GONE.len()],
+    /// Binds at their list's submission given the address's newest
+    /// submitted top level where the one named there was not given
+    /// (counted in `own` or `previous` too); of them, those for which it is
+    /// the build of their record, named there no more; and its age then,
+    /// in frames since its build: the sum and the most.
+    pub(crate) fell_back: u64,
+    pub(crate) fell_back_own: u64,
+    pub(crate) fell_back_age: u64,
+    pub(crate) fell_back_oldest: u64,
+    /// Binds given at their list's submission the build of the dispatch's
+    /// own frame recorded after it ([`AtSubmission::Frame`], counted in
+    /// `newer` too); of them, those for which it was the address's newest
+    /// submitted top level and not the one named there (in `fell_back`
+    /// too), and those of a program that reads which instance it hit whose
+    /// build orders its instances otherwise than the one at the record
+    /// (given none before).
+    pub(crate) frames_own: u64,
+    pub(crate) frames_own_fell_back: u64,
+    pub(crate) frames_own_shifted: u64,
+    /// Of `none`: by why ([`Miss`], in its order); and of those ordered
+    /// otherwise, the binds whose own build was still on a list not
+    /// submitted ([`Resolved::later`]: the title's build comes after the
+    /// tracer in submission order, and only a top level of another frame
+    /// could be given).
+    pub(crate) none_by: [u64; MISSES.len()],
+    pub(crate) shifted_later: u64,
+    /// Of the binds given none at their submission as a top level orders
+    /// its instances otherwise than the build at the record: by how
+    /// ([`SHIFTS`]).
+    pub(crate) shifted_by: [u64; SHIFTS.len()],
     /// Per spliced view (`victory_shader::splice::VIEWS`, as `Fill::view`)
     /// whose address a dispatch asked for: the top levels built there,
     /// those of them empty, and their instances: all, those given a host
@@ -1274,18 +1963,162 @@ pub(crate) struct Counters {
     /// those with a null address ([`Planner::remap`]). A view whose builds
     /// give no instance a host bottom level commits no hit.
     pub(crate) views: [[u64; VIEW_TOP_KINDS]; SPLICED_VIEWS],
+    /// Per spliced view, what the top levels built at its address hold
+    /// ([`ViewShape`]): to tell a view that commits no hit because the
+    /// title gives it next to nothing from one whose structure is whole.
+    pub(crate) shapes: [ViewShape; SPLICED_VIEWS],
+    /// `VICTORY_HOST_RT_SKINNED=1` ([`CardIndices`]): geometries whose
+    /// indices the card writes, built from its copy, their triangles, and
+    /// the bottom levels so built (of them refits built anew: the card's
+    /// indices are not compared); geometries whose indices the card writes
+    /// read on the CPU as before: no pass on this host, or past what one
+    /// pass takes; and geometries whose packed vertices (16) or meshlet
+    /// indices (53) the card writes, read on the CPU as before (no pass of
+    /// ours unpacks them on the card).
+    pub(crate) card_geometries: u64,
+    pub(crate) card_triangles: u64,
+    pub(crate) card_built: u64,
+    pub(crate) card_rebuilt: u64,
+    pub(crate) card_cpu: u64,
+    pub(crate) card_other: u64,
+    /// Bottom levels compacted ([`Planner::compact`]): copies that took
+    /// their source's place and the bytes they saved; copies recorded and
+    /// not in place yet are counted by the line; builds that asked for a
+    /// compacted size; sizes read that save too little; copies that found
+    /// no range (counted once each); compactions given up as their source
+    /// was built again, let go of or doubted first, or their list was
+    /// discarded; builds that found no slot for their size.
+    pub(crate) compacted: u64,
+    pub(crate) compact_saved: u64,
+    pub(crate) compact_asked: u64,
+    pub(crate) compact_small: u64,
+    pub(crate) compact_no_room: u64,
+    pub(crate) compact_gone: u64,
+    pub(crate) compact_no_slot: u64,
+    /// Ranges let go of given back earlier than [`KEEP_FRAMES`] after it as
+    /// their last use was that old ([`Planner::tidy`]), and their bytes.
+    pub(crate) early: u64,
+    pub(crate) early_bytes: u64,
+    /// Bottom levels evicted by their age at the cap
+    /// ([`Planner::evict_unused`]), their bytes, and the builds given room
+    /// by it.
+    pub(crate) aged_out: u64,
+    pub(crate) aged_out_bytes: u64,
+    pub(crate) aged_out_spared: u64,
+    /// Geometry records ([`record`]).
+    pub(crate) records: record::RecordCounts,
 }
+
+/// What the top levels built at a spliced view's address held, over a
+/// window ([`Counters::shapes`], from the title's instance descs before
+/// they are remapped): the triangles of the bottom levels their instances
+/// were given (counted once an instance), the instance masks and flags
+/// seen (or'd; and the masks and'd), and the box of the instances'
+/// translations (min, max: the fourth column of their transforms, to the
+/// nearest whole unit).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct ViewShape {
+    pub(crate) triangles: u64,
+    pub(crate) masks: u8,
+    pub(crate) masks_all: u8,
+    pub(crate) flags: u8,
+    pub(crate) lo: [i32; 3],
+    pub(crate) hi: [i32; 3],
+    pub(crate) any: bool,
+}
+
+impl ViewShape {
+    fn add(&mut self, other: &ViewShape) {
+        if !other.any {
+            return;
+        }
+        if !self.any {
+            *self = *other;
+            return;
+        }
+        self.triangles += other.triangles;
+        self.masks |= other.masks;
+        self.masks_all &= other.masks_all;
+        self.flags |= other.flags;
+        for k in 0..3 {
+            self.lo[k] = self.lo[k].min(other.lo[k]);
+            self.hi[k] = self.hi[k].max(other.hi[k]);
+        }
+    }
+}
+
+/// The instance flags' byte of a desc.
+const INSTANCE_FLAGS: usize = 55;
 
 /// The spliced programs' views, and what [`Counters::views`] counts of
 /// each.
 const SPLICED_VIEWS: usize = victory_shader::splice::VIEWS as usize;
+const _: () = assert!(SPLICED_VIEWS <= u64::BITS as usize, "Planner::views holds a bit per spliced view");
 const VIEW_TOP_KINDS: usize = 6;
+/// The spliced views' names on the "host rt:" line, by view (a name for
+/// each of [`SPLICED_VIEWS`]: `victory_shader::splice::PROGRAMS` in turn).
+const VIEW_NAMES: [&str; SPLICED_VIEWS] = [
+    "t356 near",
+    "t355 field",
+    "t357 far",
+    "shadow t356",
+    "shadow t355",
+    "gather t356",
+    "gather t355",
+    "gather t357",
+    "primary gather t356",
+    "primary gather t355",
+    "primary gather t357",
+    "alpha gather t356",
+    "alpha gather t355",
+    "reflect shadows t355",
+    "reflect shadows t354",
+    "lamp shadows t353",
+    "laser t354",
+    "sun t356",
+    "sun t355",
+    // (views 19-23: programs spliced on other branches,
+    // `victory_shader::splice::VIEWS_ELSEWHERE`)
+    "none 19",
+    "none 20",
+    "none 21",
+    "none 22",
+    "none 23",
+    "walks upsample t356",
+    "walks upsample t355",
+    "walks leak t357",
+    "walks leak t356",
+    "walks leak t355",
+    "walks leakup t357",
+    "walks leakup t356",
+    "walks leakup t355",
+];
 
 /// [`Counters::unknown_by`]: after the refusals, let go of at the cap,
 /// never built here.
 const EVICTED: usize = REFUSALS.len();
 const NEVER_SEEN: usize = REFUSALS.len() + 1;
 const GONE_KINDS: usize = REFUSALS.len() + 2;
+
+/// [`Counters::wait_gone`]: found invalid or discarded; a third build at
+/// the address before its own were submitted ([`WAIT_MOST`]); too old to be
+/// a previous top level; given up at the cap ([`Planner::shed`]); a newer
+/// build of the address submitted first.
+const WAIT_GONE: [&str; 5] = ["invalid or discarded", "a third build there first", "too old", "at the cap", "a newer one submitted first"];
+const WAIT_INVALID: usize = 0;
+const WAIT_MANY: usize = 1;
+const WAIT_OLD: usize = 2;
+const WAIT_CAP: usize = 3;
+const WAIT_PASSED: usize = 4;
+
+/// [`Counters::none_by`], in [`Miss`]'s order.
+const MISSES: [&str; 5] = ["never built", "not submitted", "retired", "invalid", "ordered otherwise"];
+
+/// [`Counters::shifted_by`] ([`Planner::shift_kind`]): another number of
+/// instances; as many, an id or a contribution other; ids and contributions
+/// alike in order, bottom levels' addresses alone other; no build at the
+/// record to tell by.
+const SHIFTS: [&str; 4] = ["instance count", "an id or contribution", "bottom levels' addresses alone", "no build at the record"];
 
 impl Counters {
     fn refuse(&mut self, why: Refusal) {
@@ -1327,6 +2160,20 @@ struct Reserved {
     wrap: bool,
 }
 
+/// A bottom level built to be compacted ([`Planner::compact`]): its id,
+/// the build, its range and the slot the card writes its compacted size
+/// to after the build (on the list of `mark`); the size once read.
+struct Compaction {
+    id: u64,
+    build: u64,
+    span: Span,
+    slot: u32,
+    mark: Arc<Mark>,
+    size: Option<u64>,
+    /// Counted as finding no range already.
+    no_room: bool,
+}
+
 /// An address's previous top level ([`Planner::promote`]): the last top
 /// level built there whose build and its bottom levels' builds were
 /// submitted, while one built since is not (yet); and what it keeps, as it
@@ -1362,6 +2209,30 @@ pub(crate) struct Planner {
     /// frame goes into new memory instead of leaving it invalid (the
     /// title may build a top level before the updates of what it names).
     fresh: HashMap<u64, Good>,
+    /// Per address a dispatch asked for, the top levels that were its
+    /// newest ([`Planner::fresh`]) when the title built the next one there,
+    /// their own builds or their bottom levels' not all submitted yet
+    /// (oldest first, at most [`WAIT_MOST`]): kept as they were, as `fresh`
+    /// keeps the newest, each newer than the address's previous top level.
+    /// The newest of them all submitted becomes the previous one
+    /// ([`Planner::promote`]); the others go when found invalid or
+    /// discarded, passed by a newer one submitted, or too old to be given.
+    /// Empty with [`Planner::strict`].
+    waits: HashMap<u64, Vec<Good>>,
+    /// [`strict`]: nothing waits (a top level passed by the next build at
+    /// its address before its own was submitted is let go of at once), and
+    /// a bind is given the build of its record only while the address
+    /// names it.
+    pub(crate) strict: bool,
+    /// [`record_order`]: a dispatch's own top level is the one named at its
+    /// record whatever frame it was built in; none is left to the
+    /// submission for its frame's build, and [`AtSubmission::Frame`] is
+    /// not given.
+    pub(crate) record_order: bool,
+    /// [`spare`]: at the cap, [`Planner::shed`] spares the newest top level
+    /// and those that wait at an address a dispatch asked for within
+    /// [`PREVIOUS_FRAMES`], as it spares the previous one there.
+    pub(crate) spare: bool,
     /// Title addresses whose top level may become their previous one once
     /// its builds are submitted ([`Planner::promote`]).
     pending: HashSet<u64>,
@@ -1370,8 +2241,9 @@ pub(crate) struct Planner {
     /// no spliced dispatch traces needs none).
     asked: HashMap<u64, u64>,
     /// The spliced views (bits by `Fill::view`) that asked for each
-    /// address ([`Counters::views`]).
-    views: HashMap<u64, u8>,
+    /// address ([`Counters::views`]): a bit for each of [`SPLICED_VIEWS`]
+    /// (64 at most; it was a byte while the views were 8).
+    views: HashMap<u64, u64>,
     /// Title addresses of bottom levels let go of, by why
     /// ([`Counters::unknown_by`]), to name why an instance finds none.
     gone: HashMap<u64, u8>,
@@ -1403,6 +2275,68 @@ pub(crate) struct Planner {
     /// What the submissions' checks of this planner's builds report.
     pub(crate) sink: Arc<Sink>,
     pub(crate) window: Counters,
+    /// [`refit_skip`]: a refit that reads nothing changed since its
+    /// structure's last build is left out ([`Planner::unchanged`]). Off as
+    /// made: every refit is recorded.
+    pub(crate) skip_refits: bool,
+    /// The lists' build scratch buffers alive (for the line), and whether
+    /// the lists share one ([`scratch_shared`]).
+    pub(crate) scratch_buffers: u64,
+    pub(crate) scratch_shared: bool,
+    /// [`skinned`]: a bottom level's R16 or R32 indices in memory the card
+    /// writes are taken from the card's copy by a pass of ours
+    /// ([`CardIndices`]), not read on the CPU and doubted at the
+    /// submission. Off as made: read on the CPU, as before.
+    pub(crate) skinned: bool,
+    /// What the card counted of the passes so far: triangles written with
+    /// no area for an index at or past the vertex count (set by the device
+    /// before each line).
+    pub(crate) card_past: u64,
+    /// Card index geometries planned: each one's key is its own, so an
+    /// update never takes another's indices for its own.
+    card_keys: u64,
+    /// [`compact`]: a bottom level the title builds without ALLOW_UPDATE
+    /// into memory of its own is built to be compacted, its compacted size
+    /// written by the card after the build; once that list has run, a
+    /// compacting copy into a range of that size is recorded at the start
+    /// of the next batch ([`Planner::compact_ready`]), and once the copy's
+    /// list is submitted the copy takes the source's names
+    /// ([`Planner::switch_copies`]): only top levels planned after that
+    /// name it, and they run after it (one queue). The source is let go of
+    /// then, as any structure: held by the copy's list until it is reset,
+    /// by tracing lists and previous top levels while they hold it, and
+    /// [`KEEP_FRAMES`] at least. Off as made.
+    pub(crate) compact: bool,
+    compactions: Vec<Compaction>,
+    /// Copies recorded and not in place yet: the copy's id, the source's id
+    /// and build.
+    copies: Vec<(u64, u64, u64)>,
+    /// Slots free for compacted sizes, and how many were handed out.
+    slots: Vec<u32>,
+    slots_made: u32,
+    /// The frame and the bytes (as built) copied compacted in it
+    /// ([`COMPACT_FRAME_BYTES`]).
+    compact_frame: (u64, u64),
+    /// [`tidy`]: the pool hands out best fit ([`Pool::best`]) and a range
+    /// let go of is dated by its structure's last use
+    /// ([`Planner::retire`]). Off as made.
+    pub(crate) tidy: bool,
+    /// [`evict_after`]: at the cap, bottom levels no top level named for
+    /// this many frames go before a build is refused
+    /// ([`Planner::evict_unused`]). None as made.
+    pub(crate) evict_after: Option<u64>,
+    /// [`georecord`]: each top level built gets a geometry record
+    /// ([`record`]). Off as made.
+    pub(crate) georecord: bool,
+    /// Record memory, and records let go of (as `held`: since when, the
+    /// record, its top level), each kept whole until its range is free
+    /// again: a list that bound it before it was let go of may still read
+    /// it, so late transforms go into it too ([`Planner::transforms_late`]).
+    records: Pool,
+    records_held: Vec<(u64, record::RecordAt, u64)>,
+    /// Device memory of stand-in records ([`record::RecordFill`]), counted
+    /// under the cap with the structures'.
+    stand_in_records: u64,
 }
 
 impl Planner {
@@ -1415,6 +2349,10 @@ impl Planner {
             keeps: HashMap::new(),
             goods: HashMap::new(),
             fresh: HashMap::new(),
+            waits: HashMap::new(),
+            strict: false,
+            record_order: false,
+            spare: false,
             pending: HashSet::new(),
             asked: HashMap::new(),
             views: HashMap::new(),
@@ -1430,7 +2368,32 @@ impl Planner {
             staged: Vec::new(),
             sink: Arc::default(),
             window: Counters::default(),
+            skip_refits: false,
+            scratch_buffers: 0,
+            scratch_shared: false,
+            skinned: false,
+            card_past: 0,
+            card_keys: 0,
+            compact: false,
+            compactions: Vec::new(),
+            copies: Vec::new(),
+            slots: Vec::new(),
+            slots_made: 0,
+            compact_frame: (0, 0),
+            tidy: false,
+            evict_after: None,
+            georecord: false,
+            records: Pool::default(),
+            records_held: Vec::new(),
+            stand_in_records: 0,
         }
+    }
+
+    /// [`Planner::tidy`] on or off.
+    pub(crate) fn set_tidy(&mut self, on: bool) {
+        self.tidy = on;
+        self.pool.best = on;
+        self.records.best = on;
     }
 
     /// Uploads that may still be read: those of the last [`KEEP_FRAMES`].
@@ -1440,7 +2403,7 @@ impl Planner {
 
     /// Room past what is made, under the cap.
     fn headroom(&self) -> u64 {
-        self.cap.saturating_sub(self.pool.made + self.scratch + self.staged())
+        self.cap.saturating_sub(self.pool.made + self.records.made + self.stand_in_records + self.scratch + self.staged())
     }
 
     /// The room a top level's (`top`) or a bottom level's scratch and
@@ -1458,7 +2421,18 @@ impl Planner {
         self.now = self.now.max(frame);
         let now = self.now;
         self.drain();
-        let pins = &self.pins;
+        self.switch_copies();
+        self.give_held();
+        self.staged.retain(|&(f, _)| f + KEEP_FRAMES > now);
+        self.promote();
+        self.age();
+    }
+
+    /// Ranges let go of [`KEEP_FRAMES`] frames ago or more that no list
+    /// that traces their structure holds are free again, record memory's
+    /// ([`Planner::release_records`]) by the same rule.
+    fn give_held(&mut self) {
+        let (pins, now) = (&self.pins, self.now);
         let (done, kept) = std::mem::take(&mut self.held)
             .into_iter()
             .partition(|&(f, _, id)| f + KEEP_FRAMES <= now && !pins.contains_key(&id));
@@ -1466,9 +2440,7 @@ impl Planner {
         for (_, s, _) in done {
             self.pool.give(s);
         }
-        self.staged.retain(|&(f, _)| f + KEEP_FRAMES > now);
-        self.promote();
-        self.age();
+        self.release_records(now);
     }
 
     /// Frames since the previous top level `g` was built, if it is there.
@@ -1493,7 +2465,55 @@ impl Planner {
             self.drop_good(address);
             self.window.aged += 1;
         }
+        let keepable = |g: &Good| self.keepable(g);
+        let old: Vec<(u64, u64)> =
+            self.waits.iter().flat_map(|(&a, q)| q.iter().filter(|g| !keepable(g)).map(move |g| (a, g.id))).collect();
+        for (address, id) in old {
+            self.drop_wait(address, id, WAIT_OLD);
+        }
         self.drop_stale_stand_ins();
+    }
+
+    /// The top level `id` waits at `address` no more, for `why`
+    /// ([`WAIT_GONE`]): what it kept and nothing names goes.
+    fn drop_wait(&mut self, address: u64, id: u64, why: usize) {
+        let Some(queue) = self.waits.get_mut(&address) else {
+            return;
+        };
+        let Some(at) = queue.iter().position(|g| g.id == id) else {
+            return;
+        };
+        let gone = queue.remove(at);
+        if queue.is_empty() {
+            self.waits.remove(&address);
+        }
+        self.window.wait_gone[why] += 1;
+        self.unkeep(&gone.ids);
+    }
+
+    /// The title built another top level at `address`: `old`, the newest
+    /// there until now ([`Planner::fresh`]), was not all submitted yet (it
+    /// would be the previous one). It waits, kept as it was
+    /// ([`Planner::waits`]), if it may still become the previous one: valid,
+    /// on no list reset without a submission, newer than the previous one
+    /// the address has; the oldest waiting past [`WAIT_MOST`] goes. With
+    /// [`Planner::strict`], or else, it is kept no longer (as before).
+    fn passed(&mut self, address: u64, old: Good) {
+        let may = !self.strict
+            && self.structures.get(&old.id).is_some_and(|s| s.top && s.valid && s.mark.state() != DISCARDED)
+            && self.goods.get(&address).is_none_or(|g| g.id < old.id)
+            && self.waits.get(&address).is_none_or(|q| q.iter().all(|g| g.id < old.id));
+        if !may {
+            self.unkeep(&old.ids);
+            return;
+        }
+        let queue = self.waits.entry(address).or_default();
+        queue.push(old);
+        let over = (queue.len() > WAIT_MOST).then(|| queue[0].id);
+        self.window.wait_kept += 1;
+        if let Some(oldest) = over {
+            self.drop_wait(address, oldest, WAIT_MANY);
+        }
     }
 
     /// Whether a list that traces it holds the structure `id`.
@@ -1540,7 +2560,79 @@ impl Planner {
     /// submissions' reports are taken (a submission notes its late
     /// refusals before its mark says submitted, [`Recording::submitted`]),
     /// so none that was found doubtful at its submission is taken.
+    /// Then those that wait ([`Planner::promote_waiting`]): an address's
+    /// previous top level is the newest built there whose builds are all
+    /// submitted, whatever the address names by now.
     fn promote(&mut self) {
+        self.promote_named();
+        self.promote_waiting();
+    }
+
+    /// Of the top levels that wait at each address ([`Planner::waits`]),
+    /// the newest whose builds and its bottom levels' were all submitted
+    /// (and none found doubtful there: the marks are read before the
+    /// submissions' reports are taken, as in [`Planner::promote`]) becomes
+    /// the address's previous top level, unless that one is newer already;
+    /// the previous one before it is given up. Those found invalid or
+    /// discarded, and those older than the address's previous top level,
+    /// wait no more.
+    fn promote_waiting(&mut self) {
+        if self.waits.is_empty() {
+            return;
+        }
+        let structures = &self.structures;
+        let submitted = |g: &Good| {
+            g.ids.iter().all(|i| structures.get(i).is_some_and(|s| s.mark.state() == SUBMITTED))
+        };
+        // Per address, newest first.
+        let mut ready: Vec<(u64, u64)> = Vec::new();
+        for (&address, queue) in &self.waits {
+            ready.extend(queue.iter().rev().filter(|g| submitted(g)).map(|g| (address, g.id)));
+        }
+        self.drain();
+        let mut done = HashSet::new();
+        for (address, id) in ready {
+            if done.contains(&address) {
+                continue;
+            }
+            let Some(g) = self.waits.get(&address).and_then(|q| q.iter().find(|g| g.id == id)) else {
+                continue;
+            };
+            if !self.all_submitted(&g.ids) || self.goods.get(&address).is_some_and(|good| good.id >= id) {
+                continue;
+            }
+            // Its keep passes to the previous top level it now is.
+            let queue = self.waits.get_mut(&address).unwrap();
+            let at = queue.iter().position(|g| g.id == id).unwrap();
+            let g = queue.remove(at);
+            let since = self.now;
+            if let Some(old) = self.goods.insert(address, Good { id, ids: g.ids, since }) {
+                self.unkeep(&old.ids);
+            }
+            self.window.promoted += 1;
+            self.window.wait_promoted += 1;
+            done.insert(address);
+        }
+        let mut gone = Vec::new();
+        for (&address, queue) in &self.waits {
+            let good = self.goods.get(&address).map(|g| g.id);
+            for g in queue {
+                let whole = self.structures.get(&g.id).is_some_and(|s| s.valid && s.mark.state() != DISCARDED);
+                if !whole {
+                    gone.push((address, g.id, WAIT_INVALID));
+                } else if good.is_some_and(|good| good > g.id) {
+                    gone.push((address, g.id, WAIT_PASSED));
+                }
+            }
+        }
+        for (address, id, why) in gone {
+            self.drop_wait(address, id, why);
+        }
+        self.waits.retain(|_, q| !q.is_empty());
+    }
+
+    /// [`Planner::promote`] for the top levels the addresses name.
+    fn promote_named(&mut self) {
         if self.pending.is_empty() {
             return;
         }
@@ -1648,10 +2740,22 @@ impl Planner {
     /// At the cap: the oldest previous top level that keeps structures
     /// named by nothing is given up (they go [`KEEP_FRAMES`] on), but not
     /// one of an address a dispatch asked for within [`PREVIOUS_FRAMES`]
-    /// (the views' own); with none, the oldest newest one that keeps such
-    /// structures.
+    /// (the views' own); with none, the oldest that waits to become one
+    /// ([`Planner::waits`]) and keeps such structures; with none, the oldest
+    /// newest one that keeps such structures. With [`Planner::spare`] the
+    /// ones that wait and the newest are spared at such an address too:
+    /// the newest there is the one the views' dispatches name at their
+    /// record, and the one waiting the one their binds left to the
+    /// submission are given there; given up, the bottom levels kept only
+    /// for it go and leave it invalid, and those binds are given none
+    /// (m89x, Series X, the opening and the early diner: 9-598 builds a
+    /// window refused at the cap, 1-27 top levels given up, 1-22 left
+    /// invalid, and every switch back to the stand-in for a probe view
+    /// given none; the light the stand-in's in about half the pictures).
+    /// What is given up and what that leaves invalid is counted
+    /// ([`Planner::shed_line`]).
     fn shed(&mut self) {
-        let (structures, asked, now) = (&self.structures, &self.asked, self.now);
+        let (structures, asked, now, spare) = (&self.structures, &self.asked, self.now, self.spare);
         let costly = |g: &Good| g.ids.iter().any(|i| structures.get(i).is_some_and(|s| s.orphan));
         let spared = |a: &u64| asked.get(a).is_some_and(|&f| f + PREVIOUS_FRAMES >= now);
         let oldest = |m: &HashMap<u64, Good>, spare: bool| {
@@ -1660,12 +2764,35 @@ impl Planner {
                 .min_by_key(|(_, g)| g.since)
                 .map(|(&a, _)| a)
         };
+        let waiting = self
+            .waits
+            .iter()
+            .filter(|(a, _)| !(spare && spared(a)))
+            .flat_map(|(&a, q)| q.iter().filter(|g| costly(g)).map(move |g| (g.id, a)))
+            .min();
+        let (live, invalidated) = (self.structures.len(), self.window.invalidated);
         if let Some(address) = oldest(&self.goods, true) {
             self.drop_good(address);
-        } else if let Some(address) = oldest(&self.fresh, false) {
+            self.window.shed_by[0] += 1;
+        } else if let Some((id, address)) = waiting {
+            self.drop_wait(address, id, WAIT_CAP);
+            self.window.shed += 1;
+            self.window.shed_by[1] += 1;
+        } else if let Some(address) = oldest(&self.fresh, spare) {
+            self.window.shed_asked += u64::from(spared(&address));
             self.drop_fresh(address);
             self.window.shed += 1;
+            self.window.shed_by[2] += 1;
+        } else {
+            let spared_any = |m: &HashMap<u64, Good>| m.iter().any(|(a, g)| costly(g) && spared(a));
+            let waits_spared = self.waits.iter().any(|(a, q)| spared(a) && q.iter().any(|g| costly(g)));
+            if spare && (spared_any(&self.fresh) || waits_spared) {
+                self.window.spared += 1;
+            }
+            return;
         }
+        self.window.shed_freed += live.saturating_sub(self.structures.len()) as u64;
+        self.window.shed_invalidated += self.window.invalidated - invalidated;
     }
 
     /// The address's newest top level is no longer kept for it.
@@ -1682,6 +2809,12 @@ impl Planner {
         let notes = std::mem::take(&mut *self.sink.notes.lock().unwrap_or_else(|e| e.into_inner()));
         for n in notes {
             self.window.late[n.why as usize] += 1;
+            if n.skipped {
+                self.window.skips_late += 1;
+                if let Some(s) = self.structures.get_mut(&n.id) {
+                    s.doubts = s.doubts.saturating_add(1);
+                }
+            }
             let Some(s) = self.structures.get_mut(&n.id).filter(|s| s.builds == n.build && s.valid) else {
                 continue;
             };
@@ -1691,6 +2824,7 @@ impl Planner {
         self.window.checks += self.sink.checks.swap(0, Ordering::Relaxed);
         self.window.checked += self.sink.bytes.swap(0, Ordering::Relaxed);
         self.window.check_us += self.sink.us.swap(0, Ordering::Relaxed);
+        self.window.stamps_held += self.sink.held.swap(0, Ordering::Relaxed);
         let unpins = std::mem::take(&mut *self.sink.unpins.lock().unwrap_or_else(|e| e.into_inner()));
         for id in unpins {
             if let std::collections::hash_map::Entry::Occupied(mut n) = self.pins.entry(id) {
@@ -1788,10 +2922,16 @@ impl Planner {
         self.promote();
         self.drain();
         let current = self.current(address, recording);
-        if let (Err(Miss::NotSubmitted), Some(backend)) = (&current, defer) {
+        // Submitted, but an earlier frame's: this frame's build there may
+        // be recorded after the dispatch and submitted before its list.
+        let earlier = current.is_ok() && self.frames_build() && self.named_before(address, self.now);
+        if (earlier || matches!(current, Err(Miss::NotSubmitted)))
+            && let Some(backend) = defer
+        {
             if let Some((id, span)) = self.stand_in(backend, address, ordered) {
                 *self.pins.entry(id).or_insert(0) += 1;
                 self.window.deferred += 1;
+                self.window.deferred_earlier += u64::from(earlier);
                 return Ok((self.pool.gpu(span), Hold { ids: vec![id], sink: self.sink.clone() }, Taken::Deferred(span.len)));
             }
             self.window.stand_in_refused += 1;
@@ -1819,6 +2959,19 @@ impl Planner {
         Ok((s.gpu, Hold { ids, sink: self.sink.clone() }, taken))
     }
 
+    /// Whether a dispatch's own top level may be the build recorded at its
+    /// address in its frame after it ([`AtSubmission::Frame`]): not with
+    /// [`record_order`] or [`strict`].
+    fn frames_build(&self) -> bool {
+        !self.record_order && !self.strict
+    }
+
+    /// Whether the top level named at `address` was last built in a frame
+    /// before `frame`.
+    fn named_before(&self, address: u64, frame: u64) -> bool {
+        self.names.get(&address).and_then(|id| self.structures.get(id)).is_some_and(|s| s.top && s.built < frame)
+    }
+
     /// Whether the top level `id` orders its instances as the title's
     /// newest top-level build at `address` does ([`instance_layout`]): the
     /// same structure, or none built there since. A build there whose
@@ -1843,12 +2996,13 @@ impl Planner {
     }
 
     /// The bytes a stand-in for `address` needs: the largest of the top
-    /// level named there and its previous one, and a quarter more (the
-    /// title's next build may have more instances).
+    /// level named there, its previous one and those that wait to be it,
+    /// and a quarter more (the title's next build may have more instances).
     fn stand_in_need(&self, address: u64) -> u64 {
         let named = self.names.get(&address).and_then(|id| self.structures.get(id)).filter(|s| s.top);
         let good = self.goods.get(&address).and_then(|g| self.structures.get(&g.id));
-        let most = named.into_iter().chain(good).map(|s| s.span.len).max().unwrap_or(0);
+        let waiting = self.waits.get(&address).into_iter().flatten().filter_map(|g| self.structures.get(&g.id));
+        let most = named.into_iter().chain(good).chain(waiting).map(|s| s.span.len).max().unwrap_or(0);
         (most + most / 4).max(STAND_IN_LEAST).next_multiple_of(ALIGN)
     }
 
@@ -1857,7 +3011,7 @@ impl Planner {
     pub(crate) fn pending(&self, address: u64) -> Option<Pending> {
         let id = *self.names.get(&address)?;
         let s = self.structures.get(&id).filter(|s| s.top)?;
-        Some(Pending { id, builds: s.builds, layout: s.layout })
+        Some(Pending { id, builds: s.builds, layout: s.layout, shape: s.shape, built: s.built })
     }
 
     /// The stand-in of `address` for programs that read which instance
@@ -1925,11 +3079,20 @@ impl Planner {
     /// - else, the address naming another build since the record (the
     ///   title's next frame), that one as the build at the record would be
     ///   given, only while it orders its instances as the build at the
-    ///   record ([`AtSubmission::Newer`]);
+    ///   record ([`AtSubmission::Newer`]), or, built in the dispatch's
+    ///   frame where the build at the record was an earlier frame's, as
+    ///   the dispatch's own frame's build whatever its order
+    ///   ([`AtSubmission::Frame`]; so too for the previous one below);
     /// - else the previous one as [`Planner::bind_for`] gives it (its
-    ///   builds on lists other than `recording` too), only while it orders
-    ///   its instances as the build at the record (as the title's newest
-    ///   build there without one);
+    ///   builds on lists other than `recording` too): the newest built at
+    ///   the address whose builds are all submitted, whatever the address
+    ///   names now ([`Planner::promote`]). It is the build named there at
+    ///   the record itself when the title's next build passed that one
+    ///   before it was submitted and it was submitted since: the dispatch's
+    ///   own ([`AtSubmission::Own`], with [`Resolved::replaced`]; as the
+    ///   previous one with [`Planner::strict`]). Any other only while it
+    ///   orders its instances as the build at the record (as the title's
+    ///   newest build there without one);
     /// - else none, and why.
     ///
     /// The instance order is not asked for a program that reads only hit
@@ -1979,16 +3142,26 @@ impl Planner {
                 }
         };
         let fits = |structures: &HashMap<u64, Structure>, id: u64| structures.get(&id).is_some_and(|s| s.span.len <= len);
+        // The build of the dispatch's own frame, recorded after it: the
+        // one at the record was an earlier frame's.
+        let frames = self.frames_build();
+        let frames_own = |p: &Planner, id: u64| {
+            frames
+                && fill.pending.is_some_and(|b| b.built < fill.frame)
+                && p.structures.get(&id).is_some_and(|s| s.built == fill.frame)
+        };
         let own = named_ids.filter(|ids| {
             let s = &self.structures[&ids[0]];
             s.valid && s.mark.state() != DISCARDED && before(&self.structures, ids) && fits(&self.structures, ids[0])
         });
-        let mut shifted = false;
+        // The newer build named there, ordered otherwise.
+        let mut shifted = None;
         let own = match own {
             Some(ids) if !replaced => Some((ids, AtSubmission::Own)),
+            Some(ids) if frames_own(self, ids[0]) => Some((ids, AtSubmission::Frame)),
             Some(ids) if alike(self, ids[0]) => Some((ids, AtSubmission::Newer)),
-            Some(_) => {
-                shifted = true;
+            Some(ids) => {
+                shifted = Some(ids[0]);
                 None
             }
             None => None,
@@ -1997,25 +3170,46 @@ impl Planner {
             Some(given) => given,
             None => match self.good_ids(address, stretch) {
                 Some((ids, taken)) if before(&self.structures, &ids) && fits(&self.structures, ids[0]) => {
-                    if !alike(self, ids[0]) {
+                    // The build of the record, passed by the title's next
+                    // one there and submitted since: its own frame's.
+                    let same = fill.pending.is_some_and(|p| {
+                        p.id == ids[0] && self.structures.get(&p.id).is_some_and(|s| s.builds == p.builds)
+                    });
+                    let frame = !same && frames_own(self, ids[0]);
+                    if !same && !frame && !alike(self, ids[0]) {
                         self.window.shifted += 1;
+                        self.window.shifted_by[self.shift_kind(fill, ids[0])] += 1;
                         return self.resolved_none(Miss::Shifted, later, replaced);
                     }
                     if taken == Taken::Stretched {
                         self.window.stretched += 1;
                     }
-                    (ids, if taken == Taken::Stretched { AtSubmission::Stretched } else { AtSubmission::Previous })
+                    let age = self.structures.get(&ids[0]).map_or(0, |s| self.now.saturating_sub(s.built));
+                    let own = same && !self.strict;
+                    self.window.fell_back += 1;
+                    self.window.fell_back_own += u64::from(own);
+                    self.window.fell_back_age += age;
+                    self.window.fell_back_oldest = self.window.fell_back_oldest.max(age);
+                    self.window.frames_own_fell_back += u64::from(frame);
+                    let given = match taken {
+                        _ if own => AtSubmission::Own,
+                        _ if frame => AtSubmission::Frame,
+                        Taken::Stretched => AtSubmission::Stretched,
+                        _ => AtSubmission::Previous,
+                    };
+                    (ids, given)
                 }
                 _ => {
                     let why = match named {
-                        _ if shifted => Miss::Shifted,
+                        _ if shifted.is_some() => Miss::Shifted,
                         _ if unsubmitted => Miss::NotSubmitted,
                         Some(_) => Miss::Invalid,
                         None if self.tops_seen.contains(&address) => Miss::Retired,
                         None => Miss::NeverBuilt,
                     };
-                    if shifted {
+                    if let Some(id) = shifted {
                         self.window.shifted += 1;
+                        self.window.shifted_by[self.shift_kind(fill, id)] += 1;
                     }
                     return self.resolved_none(why, later, replaced);
                 }
@@ -2024,13 +3218,17 @@ impl Planner {
         for &i in &ids {
             *self.pins.entry(i).or_insert(0) += 1;
         }
+        if given == AtSubmission::Frame {
+            self.window.frames_own += 1;
+            self.window.frames_own_shifted += u64::from(!alike(self, ids[0]));
+        }
         let now = self.now;
         let s = self.structures.get_mut(&ids[0]).unwrap();
         s.used = now;
         let source = Some(s.gpu);
         match given {
             AtSubmission::Own => self.window.own += 1,
-            AtSubmission::Newer => self.window.newer += 1,
+            AtSubmission::Newer | AtSubmission::Frame => self.window.newer += 1,
             _ => self.window.previous += 1,
         }
         self.window.later += u64::from(later);
@@ -2038,9 +3236,24 @@ impl Planner {
         (Resolved { given, source, later, replaced }, Some(Hold { ids, sink: self.sink.clone() }))
     }
 
+    /// How the top level `id` orders its instances otherwise than the build
+    /// at `fill`'s record ([`SHIFTS`], by [`instance_shape`]): counted, to
+    /// tell a list that grew or shrank from one whose bottom levels alone
+    /// moved to other title addresses.
+    fn shift_kind(&self, fill: &Fill, id: u64) -> usize {
+        match (fill.pending, self.structures.get(&id)) {
+            (Some(p), Some(s)) if p.shape.0 != s.shape.0 => 0,
+            (Some(p), Some(s)) if p.shape.1 != s.shape.1 => 1,
+            (Some(_), Some(_)) => 2,
+            _ => 3,
+        }
+    }
+
     /// [`Planner::resolve`] gives none, for `why`.
     fn resolved_none(&mut self, why: Miss, later: bool, replaced: bool) -> (Resolved, Option<Hold>) {
         self.window.none += 1;
+        self.window.none_by[why as usize] += 1;
+        self.window.shifted_later += u64::from(why == Miss::Shifted && later);
         self.window.later += u64::from(later);
         self.window.replaced += u64::from(replaced);
         (Resolved { given: AtSubmission::None(why), source: None, later, replaced }, None)
@@ -2142,7 +3355,19 @@ impl Planner {
     /// of are left invalid: they point at memory given out again later.
     /// A structure a previous top level keeps is only named by nothing
     /// ([`Structure::orphan`]): it goes once nothing keeps it.
+    /// With [`Planner::tidy`] the range is dated by the structure's last use
+    /// ([`Structure::used`]: its last build or update, a top level naming
+    /// it, a bind giving it out; tracing lists hold it besides) rather than
+    /// now, once its last build's list is not pending: what was recorded
+    /// with it is as old as that.
     fn retire(&mut self, id: u64) {
+        let dated = self.tidy;
+        self.retire_dated(id, dated);
+    }
+
+    /// [`Planner::retire`], the range dated by the structure's last use if
+    /// `dated`.
+    fn retire_dated(&mut self, id: u64, dated: bool) {
         if self.kept(id) {
             if let Some(s) = self.structures.get_mut(&id) {
                 let names = std::mem::take(&mut s.names);
@@ -2163,7 +3388,17 @@ impl Planner {
             for a in &s.names {
                 self.names.remove(a);
             }
-            self.held.push((self.now, s.span, id));
+            let since = if dated && s.mark.state() != RECORDED { s.used.min(self.now) } else { self.now };
+            if since + KEEP_FRAMES <= self.now {
+                self.window.early += 1;
+                self.window.early_bytes += s.span.len;
+            }
+            self.held.push((since, s.span, id));
+            // Its record goes with it, dated alike: it is bound only beside
+            // its top level, by a bind that holds and marks that ([`Planner::bind`]).
+            if let Some(r) = s.record {
+                self.records_held.push((since, r, id));
+            }
         }
     }
 
@@ -2218,6 +3453,9 @@ impl Planner {
             self.pool.add(gpu, size, top);
             return self.pool.take(len, top).ok_or(Refusal::Device);
         }
+        if let Some(s) = self.evict_unused(len, top) {
+            return Ok(s);
+        }
         if self.orphan_bytes().1 > self.orphan_budget() {
             self.shed();
         } else {
@@ -2225,6 +3463,66 @@ impl Planner {
         }
         self.evict();
         Err(Refusal::Cap)
+    }
+
+    /// At the cap with [`Planner::evict_after`] (`n` frames): bottom levels
+    /// no top level named for `n` frames and more go, the longest unused
+    /// first, until `len` bytes find a range, rather than the build being
+    /// refused. Only one named at a title address, its last build's list
+    /// not pending, held by no list that traces it (submitted or being
+    /// recorded, [`Hold`]) and kept by no previous or newest top level
+    /// ([`Planner::keeps`]), and not a compacted copy waiting to take its
+    /// place: what names it then was recorded `n` frames ago or more
+    /// (a top level that names it marks it used, [`Planner::remap`]), so
+    /// its memory is given back at once, dated by that use ([`KEEP_FRAMES`]
+    /// at least before, `n` being [`EVICT_LEAST`] at least). At most four
+    /// times `len` (or a [`CHUNK`]) bytes go for one build. The top levels
+    /// that hold one are left invalid, and its address names nothing
+    /// ("evicted") until the title builds there again.
+    fn evict_unused(&mut self, len: u64, top: bool) -> Option<Span> {
+        let n = self.evict_after?.max(EVICT_LEAST);
+        let now = self.now;
+        let copying: HashSet<u64> = self.copies.iter().flat_map(|&(c, s, _)| [c, s]).collect();
+        let mut old: Vec<(u64, u64)> = self
+            .structures
+            .iter()
+            .filter(|&(id, s)| {
+                !s.top
+                    && !s.orphan
+                    && !s.names.is_empty()
+                    && s.used + n <= now
+                    && s.mark.state() != RECORDED
+                    && !self.pins.contains_key(id)
+                    && !self.keeps.contains_key(id)
+                    && !copying.contains(id)
+            })
+            .map(|(&id, s)| (s.used, id))
+            .collect();
+        old.sort_unstable();
+        let most = (4 * len).max(CHUNK);
+        let mut freed = 0;
+        for (_, id) in old {
+            if freed >= most {
+                break;
+            }
+            let s = &self.structures[&id];
+            let (names, bytes) = (s.names.clone(), s.span.len);
+            self.retire_dated(id, true);
+            for a in names {
+                if self.gone.len() < 1 << 17 {
+                    self.gone.insert(a, EVICTED as u8);
+                }
+            }
+            self.window.aged_out += 1;
+            self.window.aged_out_bytes += bytes;
+            freed += bytes;
+            self.give_held();
+            if let Some(s) = self.pool.take(len, top) {
+                self.window.aged_out_spared += 1;
+                return Some(s);
+            }
+        }
+        None
     }
 
     /// Lets go of the structures nothing built, named, asked for or gave
@@ -2340,6 +3638,9 @@ impl Planner {
                 if g.vertex_buffer < BLOCK || len > MOST_READ {
                     return Err(Refusal::Inputs);
                 }
+                if self.skinned && backend.card_written(g.vertex_buffer - BLOCK, len) {
+                    self.window.card_other += 1;
+                }
                 let mut bytes = vec![0u8; len as usize];
                 self.read(backend, g.vertex_buffer - BLOCK, &mut bytes, regions)?;
                 let floats = unpack_quantized(&bytes, g.vertex_count, stride);
@@ -2349,11 +3650,30 @@ impl Planner {
             }
             _ => return Err(Refusal::Format),
         };
+        // Indices the card writes, taken from its copy on the card.
+        let card = match (g.index_format, g.index_buffer) {
+            (format @ (R16_UINT | R32_UINT), ib) if ib != 0 && g.index_count != 0 && g.index_count.is_multiple_of(3) => {
+                self.card_indices(backend, g, ib, format == R32_UINT)?
+            }
+            (MESHLETS, ib) if ib != 0 && self.skinned && backend.card_written(ib, 4) => {
+                self.window.card_other += 1;
+                None
+            }
+            _ => None,
+        };
         let (index_format, index_count, index_buffer, indices) = match (g.index_format, g.index_buffer) {
             // The builder takes no index buffer with format 0 and no other
             // format without one (0x18001c875-0x18001c8a2).
             (0, 0) => (0, 0, 0, 0),
             (0, _) | (_, 0) => return Err(Refusal::Inputs),
+            // Its place in the list's buffer of checked indices is given
+            // when the structure is committed (a prebuild reads no address);
+            // its key is its own.
+            _ if card.is_some() => {
+                self.card_keys += 1;
+                let key = hash(&[&b"card indices"[..], &self.card_keys.to_le_bytes()].concat());
+                (R32_UINT, g.index_count, ALIGN, key)
+            }
             (format @ (R16_UINT | R32_UINT | MESHLETS), ib) => {
                 if g.index_count == 0 || !g.index_count.is_multiple_of(3) {
                     return Err(Refusal::Inputs);
@@ -2430,6 +3750,7 @@ impl Planner {
             index_buffer,
             vertex_buffer,
             vertex_stride,
+            card,
         };
         let key = GeometryKey {
             flags: g.flags,
@@ -2443,12 +3764,76 @@ impl Planner {
         Ok((host, key))
     }
 
+    /// `g`'s R16 (or R32, `wide`) indices at `ib` taken from the card's
+    /// copy ([`CardIndices`]), with [`Planner::skinned`], where the card
+    /// writes them; `None`: read on the CPU as before (the card does not
+    /// write them, or it does and no pass can take them here: counted).
+    fn card_indices(&mut self, backend: &mut dyn Backend, g: &TitleGeometry, ib: u64, wide: bool) -> Result<Option<CardIndices>, Refusal> {
+        let size: u32 = if wide { 4 } else { 2 };
+        let len = u64::from(g.index_count) * u64::from(size);
+        if !self.skinned || !backend.card_written(ib, len) {
+            return Ok(None);
+        }
+        if !ib.is_multiple_of(u64::from(size)) {
+            return Err(Refusal::Align);
+        }
+        let triangles = g.index_count / 3;
+        // The pass reads whole dwords: from the boundary at or before the
+        // first index to the one at or after the last.
+        let start = ib & !3;
+        let skew = (ib - start) as u32;
+        let span = victory_shader::emit::ours::rt_indices_span(skew, g.index_count, size);
+        let groups = triangles.div_ceil(victory_shader::emit::ours::RT_INDICES_GROUP);
+        let from = if backend.card_pass() && len <= MOST_READ && groups <= 0xffff {
+            backend.memory(start, span).filter(|at| at.is_multiple_of(4))
+        } else {
+            None
+        };
+        let Some(from) = from else {
+            self.window.card_cpu += 1;
+            return Ok(None);
+        };
+        Ok(Some(CardIndices { from, skew, wide, triangles, vertices: g.vertex_count }))
+    }
+
     /// Moves each instance's bottom-level address to the host structure
     /// it names; an unknown or doubtful one makes the instance inactive
     /// (address and mask 0). The counts (remapped, unknown, of them
     /// doubtful, inactive already), the unknown ones whose address names
     /// nothing by why ([`Counters::unknown_by`]) and the bottom levels
     /// named (ids).
+    /// What the title's instance descs `instances` (not remapped yet) give
+    /// a top level ([`ViewShape`]): only the instances that will be given a
+    /// host bottom level count.
+    fn view_shape(&self, instances: &[u8]) -> ViewShape {
+        let mut shape = ViewShape { masks_all: 0xff, ..ViewShape::default() };
+        for desc in instances.chunks_exact(INSTANCE) {
+            let title = u64::from_le_bytes(desc[INSTANCE_ADDRESS..INSTANCE].try_into().unwrap());
+            let Some(s) = self.names.get(&title).and_then(|id| self.structures.get(id)).filter(|s| !s.top && s.valid) else {
+                continue;
+            };
+            let triangles: u64 = s
+                .signature
+                .geometries
+                .iter()
+                .map(|g| u64::from(if g.index_count != 0 { g.index_count } else { g.vertex_count }) / 3)
+                .sum();
+            let at = |row: usize| f32::from_le_bytes(desc[row * 16 + 12..row * 16 + 16].try_into().unwrap()).round() as i32;
+            let t = [at(0), at(1), at(2)];
+            let one = ViewShape {
+                triangles,
+                masks: desc[INSTANCE_MASK],
+                masks_all: desc[INSTANCE_MASK],
+                flags: desc[INSTANCE_FLAGS],
+                lo: t,
+                hi: t,
+                any: true,
+            };
+            shape.add(&one);
+        }
+        shape
+    }
+
     fn remap(&mut self, instances: &mut [u8], frame: u64) -> ([u64; 4], [u64; GONE_KINDS], Vec<u64>) {
         let mut counts = [0; 4];
         let mut by = [0; GONE_KINDS];
@@ -2483,6 +3868,161 @@ impl Planner {
         (counts, by, refs.into_iter().collect())
     }
 
+    /// What a bottom level being built or updated now from `geometries` is
+    /// made from ([`Stamp`]): the title memory the card reads from its own
+    /// copy (format 6 vertices, transforms) and the title memory the CPU
+    /// read for it (`regions`), each as spans ([`near_ranges`]) hashed whole:
+    /// read now, but for a span that is one of `regions`. With it, what the
+    /// build's check reads beside `regions` to confirm it ([`Check::beside`]:
+    /// the spans read now). None, counted by why, if the card ever wrote
+    /// some of what it reads on its side or a page is not there: the build
+    /// goes on as it would have, and its refits are all recorded.
+    fn stamp_of(
+        &mut self,
+        backend: &mut dyn Backend,
+        geometries: Vec<TitleGeometry>,
+        regions: &[Region],
+        card_indices: &[(u64, u64)],
+    ) -> Option<(Stamp, Vec<Region>)> {
+        let started = Instant::now();
+        // (and indices taken from the card's copy, [`CardIndices`])
+        let mut card = card_indices.to_vec();
+        for g in &geometries {
+            let vertices = (g.vertex_format == R32G32B32_FLOAT)
+                .then(|| stride_of(g.vertex_stride).ok())
+                .flatten()
+                .map(|(stride, _)| (g.vertex_buffer, u64::from(g.vertex_count.saturating_sub(1)) * stride + 12));
+            let transform = (g.transform != 0).then_some((g.transform, 48));
+            card.extend(vertices.into_iter().chain(transform));
+        }
+        let card = near_ranges(card);
+        // (more than one read takes: as a page not there)
+        if card.iter().any(|&(_, len)| len > MOST_READ) {
+            self.window.unstamped_unreadable += 1;
+            return None;
+        }
+        if card.iter().any(|&(address, len)| backend.card_written(address, len)) {
+            self.window.unstamped_written += 1;
+            return None;
+        }
+        let spans = near_ranges(regions.iter().map(|r| (r.address, r.len)).collect());
+        let mut bytes = Vec::new();
+        let mut beside = Vec::new();
+        let mut hashed = |ranges: Vec<(u64, u64)>, window: &mut Counters| -> Option<Vec<Region>> {
+            let mut out = Vec::with_capacity(ranges.len());
+            for (address, len) in ranges {
+                if let Some(r) = regions.iter().find(|r| (r.address, r.len) == (address, len)) {
+                    out.push(*r);
+                    continue;
+                }
+                bytes.clear();
+                bytes.resize(len as usize, 0);
+                if !backend.read(address, &mut bytes) {
+                    window.unstamped_unreadable += 1;
+                    return None;
+                }
+                window.stamp_read += len;
+                let r = Region::of(address, &bytes);
+                beside.push(r);
+                out.push(r);
+            }
+            Some(out)
+        };
+        let card = hashed(card, &mut self.window)?;
+        let spans = hashed(spans, &mut self.window)?;
+        self.window.stamp_us += started.elapsed().as_micros() as u64;
+        Some((Stamp { geometries, spans, card, seen: Arc::new(AtomicU8::new(PENDING)) }, beside))
+    }
+
+    /// Whether the title's refit at `dest` (from `source`, or in place) of
+    /// `geometries` with the kept flags `flags` reads nothing that changed
+    /// since the structure's last build or update, and is left out: the
+    /// structure both addresses name may be updated, is valid, was built
+    /// with these flags from these very geometries on a list not reset, and
+    /// its [`Stamp`] still holds (the card never wrote what the card reads
+    /// of it; every range read again now has the bytes of then). Then the
+    /// structure stays as it is on the card, where an update from the same
+    /// bytes would have left it: no op, no upload, no new memory, its top
+    /// levels still valid, its mark still its last build's (a top level
+    /// that names it waits for that list, as before).
+    ///
+    /// The stamp need not be confirmed yet: the title records a frame's
+    /// refits before the list of the frame before is submitted (c2, the
+    /// cell: 120 of 120 top levels a window passed by the next build at
+    /// their address before their own submission), so a refit that waited
+    /// for it would never be left out. The check the refit leaves on
+    /// `batch`'s list ([`Check::skipped`]) asks instead, when that list is
+    /// submitted: the stamp confirmed by then (its build's list is
+    /// submitted first, the title's own order for a structure;
+    /// [`Refusal::Unconfirmed`] else) and the same ranges read once more
+    /// with the same bytes and no shader writing. Failing, the structure is
+    /// doubtful, as a build whose reads fail there is (it should have been
+    /// refit), and counted against it ([`Structure::doubts`]): from then on
+    /// a refit of it is left out only against a stamp confirmed already on
+    /// a list submitted, and after a second failure never.
+    fn unchanged(
+        &mut self,
+        backend: &mut dyn Backend,
+        dest: u64,
+        source: u64,
+        flags: u32,
+        geometries: &[TitleGeometry],
+        batch: &mut Batch,
+    ) -> bool {
+        let from = if source == 0 { dest } else { source };
+        let Some(&id) = self.names.get(&from).filter(|&id| self.names.get(&dest) == Some(id)) else {
+            return false;
+        };
+        let stamp = self.structures.get(&id).and_then(|s| {
+            let alike = !s.top && s.updatable() && s.signature.flags == flags;
+            s.stamp.as_ref().filter(|stamp| alike && stamp.geometries == geometries).map(|stamp| {
+                let (seen, mark) = (stamp.seen.load(Ordering::Acquire), s.mark.state());
+                let sure = match s.doubts {
+                    0 => seen != FAILED,
+                    1 => seen == HELD && mark == SUBMITTED,
+                    _ => false,
+                };
+                (stamp, s.valid && mark != DISCARDED && sure, seen == HELD)
+            })
+        });
+        let Some((stamp, sure, confirmed)) = stamp else {
+            return false;
+        };
+        if !sure {
+            self.window.refit_unsure += 1;
+            return false;
+        }
+        // What the card reads first: it is what moves.
+        let all: Vec<Region> = stamp.card.iter().chain(&stamp.spans).copied().collect();
+        let card = stamp.card.len();
+        let started = Instant::now();
+        let mut bytes = Vec::new();
+        let mut read = 0;
+        let same = all.iter().enumerate().all(|(i, r)| {
+            if i < card && backend.card_written(r.address, r.len) {
+                return false;
+            }
+            bytes.clear();
+            bytes.resize(r.len as usize, 0);
+            read += r.len;
+            backend.read(r.address, &mut bytes) && hash(&bytes) == r.hash
+        });
+        self.window.stamp_read += read;
+        self.window.stamp_us += started.elapsed().as_micros() as u64;
+        if !same {
+            self.window.refit_moved += 1;
+            return false;
+        }
+        let seen = Some(stamp.seen.clone());
+        let s = self.structures.get_mut(&id).unwrap();
+        s.used = self.now;
+        batch.checks.push(Check { id, build: s.builds, regions: all, beside: Vec::new(), stamp: seen, skipped: true });
+        self.window.refit_skipped += 1;
+        self.window.skipped_ahead += u64::from(!confirmed);
+        self.window.skipped_geometries += geometries.len() as u64;
+        true
+    }
+
     /// The ops for one hooked call's structures, in their order, on the
     /// list `backend` stands for, whose recording `mark` stands for. A
     /// structure that cannot be planned whole is refused, and its dest then
@@ -2490,6 +4030,7 @@ impl Planner {
     pub(crate) fn plan_on(&mut self, backend: &mut dyn Backend, builds: Vec<Build>, frame: u64, mark: &Arc<Mark>) -> Batch {
         self.frame(frame);
         let mut batch = Batch::default();
+        self.compact_ready(backend, &mut batch, mark);
         let mut written = Vec::new();
         for b in builds {
             let dest = b.dest;
@@ -2527,13 +4068,13 @@ impl Planner {
         let flags = b.flags & KEPT_FLAGS;
         // What the title's passes after the tracer index by InstanceIndex
         // from this frame on, whatever becomes of the build here.
-        let layout = match &b.given {
+        let (layout, shape) = match &b.given {
             Given::Top(instances) => {
                 let layout = instance_layout(instances);
                 self.note_layout(b.dest, Some(layout));
-                layout
+                (layout, instance_shape(instances))
             }
-            Given::Bottom(_) => 0,
+            Given::Bottom(_) => (0, (0, 0)),
         };
         if b.flags & (PREFER_FAST_TRACE | PREFER_FAST_BUILD) == PREFER_FAST_TRACE | PREFER_FAST_BUILD {
             return Err(Refusal::Flags);
@@ -2541,11 +4082,21 @@ impl Planner {
         let mut instances_counted = [0; 4];
         let mut unknown_by = [0; GONE_KINDS];
         let mut refs = Vec::new();
+        let mut shape_of_view = ViewShape::default();
         let mut regions = b.regions;
-        let (inputs, top, signature) = match b.given {
+        let refit = b.flags & PERFORM_UPDATE != 0 && !b.rehydrate;
+        let mut stamp = None;
+        let mut sources = None;
+        let mut transforms = Vec::new();
+        let (mut inputs, top, signature) = match b.given {
             Given::Bottom(geometries) => {
                 if geometries.is_empty() {
                     return Err(Refusal::Inputs);
+                }
+                // A refit that reads what the structure was built from last:
+                // nothing is unpacked, uploaded or recorded for it.
+                if refit && self.skip_refits && self.unchanged(backend, b.dest, b.source, flags, &geometries, batch) {
+                    return Ok(());
                 }
                 let mut host = Vec::with_capacity(geometries.len());
                 let mut keys = Vec::with_capacity(geometries.len());
@@ -2554,11 +4105,28 @@ impl Planner {
                     host.push(h);
                     keys.push(k);
                 }
+                if self.georecord {
+                    let s = self.sources_of(backend, &geometries, &host);
+                    transforms = record::transform_regions(&geometries, &s);
+                    sources = Some(s);
+                }
+                if self.skip_refits && flags & ALLOW_UPDATE != 0 {
+                    let card_indices: Vec<(u64, u64)> = geometries
+                        .iter()
+                        .zip(&host)
+                        .filter(|(_, h)| h.card.is_some())
+                        .map(|(g, h)| (g.index_buffer, u64::from(g.index_count) * if h.card.is_some_and(|c| c.wide) { 4 } else { 2 }))
+                        .collect();
+                    stamp = self.stamp_of(backend, geometries, &regions, &card_indices);
+                }
                 (HostInputs::Bottom(host), false, Signature { flags, geometries: keys })
             }
             Given::Top(mut instances) => {
                 if !instances.len().is_multiple_of(INSTANCE) {
                     return Err(Refusal::Inputs);
+                }
+                if self.views.get(&b.dest).is_some_and(|&v| v != 0) {
+                    shape_of_view = self.view_shape(&instances);
                 }
                 (instances_counted, unknown_by, refs) = self.remap(&mut instances, frame);
                 let count = (instances.len() / INSTANCE) as u32;
@@ -2566,7 +4134,6 @@ impl Planner {
                 (HostInputs::Top { count, instances, address }, true, Signature { flags, geometries: Vec::new() })
             }
         };
-        let refit = b.flags & PERFORM_UPDATE != 0 && !b.rehydrate;
         // An update of a structure built here to allow one, with the same
         // flags, from geometry of the same shape; anything else is built
         // anew.
@@ -2575,8 +4142,26 @@ impl Planner {
             .then(|| self.names.get(&from).copied())
             .flatten()
             .filter(|id| self.structures.get(id).is_some_and(|s| !s.top && s.updatable() && s.signature == signature));
+        // A bottom level the title never updates, built to be compacted
+        // ([`Planner::compact`]).
+        let compactable = self.compact && !top && update.is_none() && flags & ALLOW_UPDATE == 0;
+        let build_flags = if compactable { flags | ALLOW_COMPACTION } else { flags };
+
+        // What a refit left out and found wrong taught of the structure
+        // this one comes after (its source, or what the dest named).
+        let before = [self.names.get(&b.dest).copied(), update];
+        let doubts = before.iter().flatten().filter_map(|id| self.structures.get(id)).map(|s| s.doubts).max().unwrap_or(0);
 
         // Reserve: everything that can fail, before anything is named.
+        // The room its card indices passes write ([`CardIndices`]) first:
+        // it holds nothing a refusal after would give back.
+        let cards: u64 = match &inputs {
+            HostInputs::Bottom(g) => g.iter().filter_map(|g| g.card).map(|c| c.out_len().next_multiple_of(ALIGN)).sum(),
+            HostInputs::Top { .. } => 0,
+        };
+        if cards != 0 {
+            self.reserve_cards(backend, batch.cards_end + cards, top)?;
+        }
         let (reserved, source, prebuild, reuse) = match update {
             Some(id) => {
                 let s = self.structures.get_mut(&id).unwrap();
@@ -2591,7 +4176,7 @@ impl Planner {
                 (self.reserve(backend, (!here).then_some(len), need, batch, top)?, source, prebuild, here.then_some(id))
             }
             None => {
-                let prebuild = backend.prebuild(flags, &inputs).filter(|p| p.result != 0).ok_or(Refusal::Prebuild)?;
+                let prebuild = backend.prebuild(build_flags, &inputs).filter(|p| p.result != 0).ok_or(Refusal::Prebuild)?;
                 let len = prebuild.result.next_multiple_of(ALIGN);
                 let need = prebuild.scratch.max(1).next_multiple_of(ALIGN);
                 // In place: what the dest names, named by nothing else, of
@@ -2643,11 +4228,25 @@ impl Planner {
         s.refs = refs;
         s.mark = mark.clone();
         s.layout = layout;
+        s.shape = shape;
         let (dest, build) = (s.gpu, s.builds);
-        if !regions.is_empty() {
-            batch.checks.push(Check { id, build, regions });
+        let (stamp, beside) = stamp.map_or((None, Vec::new()), |(stamp, beside)| (Some(stamp), beside));
+        let seen = stamp.as_ref().map(|stamp| stamp.seen.clone());
+        s.stamp = stamp;
+        s.doubts = s.doubts.max(doubts);
+        if !top {
+            s.sources = sources;
+        }
+        if !regions.is_empty() || seen.is_some() {
+            batch.checks.push(Check { id, build, regions, beside, stamp: seen, skipped: false });
+        }
+        if !transforms.is_empty() {
+            batch.transforms.push(record::TransformCheck { id, build, at: transforms });
         }
         batch.built.push((id, build));
+        if top && self.georecord {
+            self.write_record(backend, id, &inputs);
+        }
         if top {
             batch.tops.push((id, build, marks));
             if self.tops_seen.len() >= 1 << 16 {
@@ -2656,13 +4255,15 @@ impl Planner {
             self.tops_seen.insert(b.dest);
             self.pending.insert(b.dest);
             // Asked for by a dispatch: kept as built (with what it names)
-            // until it becomes the previous one or another is built there.
+            // until it becomes the previous one or another is built there
+            // (and then, its builds not submitted yet, while it waits to:
+            // [`Planner::passed`]).
             if self.asked.get(&b.dest).is_some_and(|&f| f + STALE_FRAMES > frame) {
                 let mut ids = vec![id];
                 ids.extend(self.structures[&id].refs.iter().copied());
                 self.keep(&ids);
                 if let Some(old) = self.fresh.insert(b.dest, Good { id, ids, since: frame }) {
-                    self.unkeep(&old.ids);
+                    self.passed(b.dest, old);
                 }
             }
         }
@@ -2683,6 +4284,7 @@ impl Planner {
                         for (n, c) in n.iter_mut().zip(counts) {
                             *n += c;
                         }
+                        self.window.shapes[k].add(&shape_of_view);
                     }
                 }
                 self.window.remapped += remapped;
@@ -2699,8 +4301,44 @@ impl Planner {
             }
             self.window.bytes += prebuild.result.next_multiple_of(ALIGN);
         }
-        let op_flags = if update.is_some() { flags | PERFORM_UPDATE } else { flags };
-        let mut op = Op { flags: op_flags, inputs, dest, source, scratch: reserved.base, barrier: false };
+        if cards != 0 {
+            self.window.card_built += 1;
+            self.window.card_rebuilt += u64::from(refit);
+            if let HostInputs::Bottom(geometries) = &mut inputs {
+                for g in geometries.iter_mut() {
+                    if let Some(c) = g.card {
+                        g.index_buffer = batch.cards_end;
+                        batch.cards.push((c, batch.cards_end));
+                        batch.cards_end += c.out_len().next_multiple_of(ALIGN);
+                        self.window.card_geometries += 1;
+                        self.window.card_triangles += u64::from(c.triangles);
+                    }
+                }
+            }
+        }
+        let op_flags = if update.is_some() { flags | PERFORM_UPDATE } else { build_flags };
+        // Built into memory of its own (not in place): its compacted size
+        // is asked for, if a slot is free.
+        let postbuild = if compactable && reuse.is_none() && backend.posts() {
+            let slot = self.slots.pop().or_else(|| {
+                (self.slots_made < COMPACT_SLOTS).then(|| {
+                    self.slots_made += 1;
+                    self.slots_made - 1
+                })
+            });
+            match slot {
+                Some(slot) => {
+                    let span = self.structures[&id].span;
+                    self.compactions.push(Compaction { id, build, span, slot, mark: mark.clone(), size: None, no_room: false });
+                    self.window.compact_asked += 1;
+                }
+                None => self.window.compact_no_slot += 1,
+            }
+            slot
+        } else {
+            None
+        };
+        let mut op = Op { flags: op_flags, inputs, dest, source, scratch: reserved.base, barrier: false, postbuild };
         // A top level reads the bottom levels built before it; an update
         // reads its source; a structure built twice is written twice; an
         // op that takes the scratch from its start again waits for the
@@ -2754,6 +4392,27 @@ impl Planner {
         Ok(reserved)
     }
 
+    /// Makes the list's buffer of checked indices ([`CardIndices`]) at
+    /// least `total` bytes, under the cap as its scratch is ([`reserve`]),
+    /// counted with the scratch.
+    ///
+    /// [`reserve`]: Planner::reserve
+    fn reserve_cards(&mut self, backend: &mut dyn Backend, total: u64, top: bool) -> Result<(), Refusal> {
+        let have = backend.cards_size();
+        if total <= have {
+            return Ok(());
+        }
+        let size = total.next_multiple_of(SCRATCH_STEP);
+        if size - have > self.room_for(top) {
+            return Err(Refusal::Cap);
+        }
+        if !backend.grow_cards(size) {
+            return Err(Refusal::Device);
+        }
+        self.scratch = self.scratch - have + size;
+        Ok(())
+    }
+
     /// A reservation not committed: its range is free at once (no list
     /// was given anything that uses it).
     fn abort(&mut self, reserved: Reserved) {
@@ -2786,6 +4445,11 @@ impl Planner {
                 mark: mark.clone(),
                 orphan: false,
                 layout: 0,
+                shape: (0, 0),
+                stamp: None,
+                doubts: 0,
+                sources: None,
+                record: None,
             },
         );
         self.name(dest, id);
@@ -2817,6 +4481,148 @@ impl Planner {
                 self.unname_for(dest, Refusal::CopyUnknown as usize);
             }
         }
+    }
+
+    /// The compactions whose builds have run on the card ([`Backend::ran`],
+    /// after their list was submitted) take their compacted sizes; those
+    /// that save at least [`COMPACT_LEAST_SAVED`] of their range, while the
+    /// structure is still that build, valid, named and not orphaned, are
+    /// copied compacted into a range of that size at the start of `batch`
+    /// (recorded under `mark`), up to [`COMPACT_FRAME_BYTES`] a frame. The
+    /// copy is a structure of its own, named by nothing until its list is
+    /// submitted ([`Planner::switch_copies`]); its source is held by the
+    /// list until it is reset ([`Batch::holds`]). One that finds no range
+    /// tries again next time. A slot is free again once its build's list
+    /// has run or was discarded.
+    fn compact_ready(&mut self, backend: &mut dyn Backend, batch: &mut Batch, mark: &Arc<Mark>) {
+        if self.compactions.is_empty() {
+            return;
+        }
+        if self.compact_frame.0 != self.now {
+            self.compact_frame = (self.now, 0);
+        }
+        let mut waiting = Vec::new();
+        for mut c in std::mem::take(&mut self.compactions) {
+            if c.size.is_none() {
+                match c.mark.state() {
+                    DISCARDED => {
+                        self.slots.push(c.slot);
+                        self.window.compact_gone += 1;
+                        continue;
+                    }
+                    SUBMITTED if backend.ran(&c.mark) => {
+                        c.size = Some(backend.compacted(c.slot));
+                        self.slots.push(c.slot);
+                    }
+                    _ => {
+                        waiting.push(c);
+                        continue;
+                    }
+                }
+            }
+            let whole = self.structures.get(&c.id).is_some_and(|s| {
+                s.builds == c.build && s.span == c.span && s.valid && !s.orphan && !s.names.is_empty() && !s.top
+            });
+            if !whole {
+                self.window.compact_gone += 1;
+                continue;
+            }
+            let size = c.size.unwrap_or(0);
+            let len = size.next_multiple_of(ALIGN);
+            if size == 0 || len + c.span.len / COMPACT_LEAST_SAVED > c.span.len {
+                self.window.compact_small += 1;
+                continue;
+            }
+            if self.compact_frame.1 > 0 && self.compact_frame.1 + c.span.len > COMPACT_FRAME_BYTES {
+                waiting.push(c);
+                continue;
+            }
+            let Some(span) = self.pool.take(len, false) else {
+                if !c.no_room {
+                    c.no_room = true;
+                    self.window.compact_no_room += 1;
+                }
+                waiting.push(c);
+                continue;
+            };
+            self.compact_frame.1 += c.span.len;
+            let id = self.next;
+            self.next += 1;
+            let gpu = self.pool.gpu(span);
+            let now = self.now;
+            let s = self.structures.get_mut(&c.id).unwrap();
+            // Read now by the copy.
+            s.used = now;
+            let copy = Structure {
+                span,
+                gpu,
+                top: false,
+                signature: s.signature.clone(),
+                prebuild: Prebuild { result: size, ..s.prebuild },
+                names: Vec::new(),
+                used: now,
+                built: now,
+                builds: 1,
+                valid: true,
+                refs: Vec::new(),
+                users: Vec::new(),
+                mark: mark.clone(),
+                orphan: false,
+                layout: 0,
+                shape: (0, 0),
+                stamp: s.stamp.clone(),
+                doubts: s.doubts,
+                // The same geometries: a top level that names the copy
+                // records them as it would the source's.
+                sources: s.sources.clone(),
+                record: None,
+            };
+            let source = s.gpu;
+            self.structures.insert(id, copy);
+            *self.pins.entry(c.id).or_insert(0) += 1;
+            batch.holds.push(Hold { ids: vec![c.id], sink: self.sink.clone() });
+            batch.copies.push(CompactCopy { dest: gpu, source, len, built: (id, 1), from: (c.id, c.build) });
+            self.copies.push((id, c.id, c.build));
+        }
+        self.compactions = waiting;
+    }
+
+    /// The compacted copies whose lists were submitted take their sources'
+    /// names (a top level planned from now on names the copy, and runs
+    /// after it), and the sources are let go of ([`Planner::retire`]): the
+    /// top levels that hold them stay valid only while a previous or newest
+    /// top level keeps them. A copy whose list was discarded, or found
+    /// doubtful, or whose source is no longer that build, valid and named,
+    /// is let go of instead.
+    fn switch_copies(&mut self) {
+        if self.copies.is_empty() {
+            return;
+        }
+        let mut waiting = Vec::new();
+        for (id, from, build) in std::mem::take(&mut self.copies) {
+            let state = self.structures.get(&id).map(|s| (s.mark.state(), s.valid));
+            if state.is_some_and(|(m, _)| m == RECORDED) {
+                waiting.push((id, from, build));
+                continue;
+            }
+            let source = self.structures.get(&from).filter(|s| s.builds == build && s.valid && !s.orphan);
+            let names = source.map(|s| s.names.clone()).unwrap_or_default();
+            if state != Some((SUBMITTED, true)) || names.is_empty() {
+                self.window.compact_gone += 1;
+                if state.is_some() {
+                    self.retire(id);
+                }
+                continue;
+            }
+            let saved = self.structures[&from].span.len - self.structures[&id].span.len;
+            // Naming the copy at the source's last address lets the source go.
+            for a in names {
+                self.name(a, id);
+            }
+            self.window.compacted += 1;
+            self.window.compact_saved += saved;
+        }
+        self.copies = waiting;
     }
 
     /// A list's build scratch of `size` bytes was let go.
@@ -2859,8 +4665,68 @@ impl Planner {
         let (orphans, orphan_bytes) = self.orphan_bytes();
         let used = self.pool.made - self.pool.free() - self.held.iter().map(|(_, s, _)| s.len).sum::<u64>();
         let held_pinned = self.held.iter().filter(|h| self.pins.contains_key(&h.2)).map(|(_, s, _)| s.len).sum::<u64>();
+        let waiting = self.held.iter().map(|(_, s, _)| s.len).sum::<u64>();
+        let largest = self.pool.chunks.iter().flat_map(|c| c.free.values()).copied().max().unwrap_or(0);
+        let cost = format!(
+            "; refits left out as they read what their structure was built from {} ({} geometries not unpacked), recorded as they read other bytes {} or as their structure's last build is not to be gone by {}, {:.1} MiB read to tell in {:.1} ms, left out before that build's reads were confirmed {}, left out and found wrong at their submission {} (structures the worse for it {}), builds whose reads were confirmed there {}, updatable builds with no record of their reads: the card wrote there {} unreadable {} (VICTORY_HOST_RT_REFIT {}); of the pool free {:.1} MiB (the largest range {:.1} MiB), let go of and not yet free {:.1} MiB; build scratch in {} buffers (VICTORY_HOST_RT_SCRATCH {})",
+            c.refit_skipped,
+            c.skipped_geometries,
+            c.refit_moved,
+            c.refit_unsure,
+            mib(c.stamp_read),
+            c.stamp_us as f64 / 1000.0,
+            c.skipped_ahead,
+            c.skips_late,
+            self.structures.values().filter(|s| s.doubts != 0).count(),
+            c.stamps_held,
+            c.unstamped_written,
+            c.unstamped_unreadable,
+            if self.skip_refits { "changed" } else { "always" },
+            mib(self.pool.free()),
+            mib(largest),
+            mib(waiting),
+            self.scratch_buffers,
+            if self.scratch_shared { "shared" } else { "list" },
+        );
+        // (`VICTORY_HOST_RT_SKINNED`, [`CardIndices`])
+        let cost = format!(
+            "; skinned (indices the card writes, from its copy by a pass of ours on the card, not doubted; VICTORY_HOST_RT_SKINNED {}): geometries {} triangles {} in bottom levels {} (refits built anew {}), triangles with an index past the vertex count made empty on the card (so far) {}, read on the CPU as before: no pass or too large {}, packed vertices or meshlet indices the card writes {}",
+            u8::from(self.skinned),
+            c.card_geometries,
+            c.card_triangles,
+            c.card_built,
+            c.card_rebuilt,
+            self.card_past,
+            c.card_cpu,
+            c.card_other,
+        ) + &cost;
+        // (`VICTORY_HOST_RT_COMPACT`, `VICTORY_HOST_RT_POOL`, `VICTORY_HOST_RT_EVICT`)
+        let pool = format!(
+            "; compacted {} ({:.1} MiB saved), builds asking for their compacted size {}, sizes waiting for their list to run {}, copies waiting for their list's submission {}, saving too little {}, finding no range {}, given up as their source went or their list was discarded {}, no slot {} (VICTORY_HOST_RT_COMPACT {}); ranges given back by their last use {} ({:.1} MiB) (VICTORY_HOST_RT_POOL {}); evicted by age {} ({:.1} MiB, named by no top level for {} frames), builds given room by it {}, refused at the cap {} (VICTORY_HOST_RT_EVICT {})",
+            c.compacted,
+            mib(c.compact_saved),
+            c.compact_asked,
+            self.compactions.len(),
+            self.copies.len(),
+            c.compact_small,
+            c.compact_no_room,
+            c.compact_gone,
+            c.compact_no_slot,
+            u8::from(self.compact),
+            c.early,
+            mib(c.early_bytes),
+            if self.tidy { "tidy" } else { "first" },
+            c.aged_out,
+            mib(c.aged_out_bytes),
+            self.evict_after.unwrap_or(0),
+            c.aged_out_spared,
+            c.refused[Refusal::Cap as usize],
+            self.evict_after.map_or("off".to_string(), |n| n.to_string()),
+        );
+        let cost = if self.georecord { cost + &self.record_line(&c.records) } else { cost };
+        let view_names = VIEW_NAMES.join(", ");
         format!(
-            "host rt: blas built {} rehydrated {} refit {} (rebuilt {}), tlas {}, {:.1} MiB built; unpacked vertex16 {} index53 {}, indices copied {}, read {:.1} MiB, staged {:.1} MiB, {:.1} ms; checked at submit {} ({:.1} MiB, {:.1} ms), late{late}; instances remapped {} unknown {} (doubtful {}; naming nothing:{unknown_by}) inactive {}; tlas invalidated {}; aliases {}; live {} structures {:.1} MiB in a {:.1} MiB pool, scratch {:.1} MiB, uploads {:.1} MiB, cap {:.0} MiB, evicted {}; held by tracing lists {} structures, {:.1} MiB let go of; previous top levels {} (and newest kept {}; became previous {}, given up {} (too old {})), kept for them only {} structures {:.1} MiB (named by nothing since: {}); refused{refused}; at the cap kept under the orphan budget {} ({:.0} MiB), previous top levels given stretched {}, not given as the title's newest build orders its instances otherwise {}; binds left to their list's submission {} (stand-ins made {}, {:.1} MiB, no room {}), given there the top level named there at the record {}, a newer one named there since {}, the previous one {}, none {}, with the one named there at the record built later in submission order {}, with another named there since the record {}; top levels built at the spliced views' addresses (t356 near, t355 field, t357 far, shadow t356, shadow t355, gather t356, gather t355, gather t357: builds/empty/instances/given a host bottom level/masked as it had none/null) {}",
+            "host rt: blas built {} rehydrated {} refit {} (rebuilt {}), tlas {}, {:.1} MiB built; unpacked vertex16 {} index53 {}, indices copied {}, read {:.1} MiB, staged {:.1} MiB, {:.1} ms; checked at submit {} ({:.1} MiB, {:.1} ms), late{late}; instances remapped {} unknown {} (doubtful {}; naming nothing:{unknown_by}) inactive {}; tlas invalidated {}; aliases {}; live {} structures {:.1} MiB in a {:.1} MiB pool, scratch {:.1} MiB, uploads {:.1} MiB, cap {:.0} MiB, evicted {}{cost}; held by tracing lists {} structures, {:.1} MiB let go of; previous top levels {} (and newest kept {}; became previous {}, given up {} (too old {})), kept for them only {} structures {:.1} MiB (named by nothing since: {}); refused{refused}{pool}; at the cap kept under the orphan budget {} ({:.0} MiB), previous top levels given stretched {}, not given as the title's newest build orders its instances otherwise {}; binds left to their list's submission {} (stand-ins made {}, {:.1} MiB, no room {}), given there the top level named there at the record {}, a newer one named there since {}, the previous one {}, none {}, with the one named there at the record built later in submission order {}, with another named there since the record {}; top levels built at the spliced views' addresses ({view_names}: builds/empty/instances/given a host bottom level/masked as it had none/null) {}",
             c.built,
             c.rehydrated,
             c.refit,
@@ -2914,6 +4780,102 @@ impl Planner {
             c.later,
             c.replaced,
             c.views.map(|v| v.map(|n| n.to_string()).join("/")).join(" "),
+        )
+    }
+}
+
+impl Planner {
+    /// The line of the top levels that wait ([`Planner::waits`]) and of what
+    /// binds left to their list's submission were given from them, with the
+    /// binds given none there by why. Its counts are of the window
+    /// [`Planner::line`] closes: taken before it.
+    pub(crate) fn wait_line(&self) -> String {
+        let c = &self.window;
+        let named = |names: &[&str], counts: &[u64]| {
+            names.iter().zip(counts).map(|(name, n)| format!("{name} {n}")).collect::<Vec<_>>().join(", ")
+        };
+        let waiting: usize = self.waits.values().map(Vec::len).sum();
+        let mean = if c.fell_back == 0 { 0.0 } else { c.fell_back_age as f64 / c.fell_back as f64 };
+        format!(
+            "host rt wait: top levels kept past their address's next build while not submitted {} (waiting now {}; became previous once submitted {}; given up: {}); binds at their list's submission given the address's newest submitted top level {} (of them their own build of the record, another named there since {}; its age in frames mean {:.1} most {}); given none there: {} (of these their own build later in submission order {}; otherwise by: {}); VICTORY_HOST_RT_STRICT {}",
+            c.wait_kept,
+            waiting,
+            c.wait_promoted,
+            named(&WAIT_GONE, &c.wait_gone),
+            c.fell_back,
+            c.fell_back_own,
+            mean,
+            c.fell_back_oldest,
+            named(&MISSES, &c.none_by),
+            c.shifted_later,
+            named(&SHIFTS, &c.shifted_by),
+            u8::from(self.strict),
+        )
+    }
+
+    /// The line of what the probe tracer's three views' top levels hold
+    /// ([`Counters::shapes`]; the shadow trace and the gather walk the
+    /// same addresses). Its counts are of the window [`Planner::line`]
+    /// closes: taken before it.
+    pub(crate) fn shapes_line(&self) -> String {
+        let c = &self.window;
+        let view = |k: usize, name: &str| {
+            let (s, builds) = (&c.shapes[k], c.views[k][0].max(1));
+            format!(
+                "{name} {} masks {:#04x} (all {:#04x}) flags {:#04x} box {}/{}/{} {}/{}/{}",
+                s.triangles / builds,
+                s.masks,
+                s.masks_all,
+                s.flags,
+                s.lo[0],
+                s.lo[1],
+                s.lo[2],
+                s.hi[0],
+                s.hi[1],
+                s.hi[2],
+            )
+        };
+        format!(
+            "host rt view shapes: what the top levels built at the probe tracer's views' addresses hold (per view: triangles of the bottom levels their instances were given, a build; the instance masks seen, or'd (and'd), and flags, or'd; the box of the instances' translations, min x/y/z max x/y/z): {}; {}; {}",
+            view(0, "near"),
+            view(1, "field"),
+            view(2, "far"),
+        )
+    }
+
+    /// The line of the dispatches recorded before their frame's top-level
+    /// build ([`AtSubmission::Frame`]): the binds left to the submission
+    /// for it and those given it. Its counts are of the window
+    /// [`Planner::line`] closes: taken before it.
+    pub(crate) fn frames_line(&self) -> String {
+        let c = &self.window;
+        format!(
+            "host rt frame builds: dispatches recorded before their frame's top-level build: binds left to the submission as the top level named there, submitted, was an earlier frame's {}, binds given at the submission the build recorded there in their own frame after them {} (of them as the address's newest submitted, another named there since {}; ordered otherwise than the one at the record, given none before {}); VICTORY_HOST_RT_RECORD_ORDER {}",
+            c.deferred_earlier,
+            c.frames_own,
+            c.frames_own_fell_back,
+            c.frames_own_shifted,
+            u8::from(self.record_order || self.strict),
+        )
+    }
+
+    /// The line of what refusals at the cap past the orphan budget gave up
+    /// ([`Planner::shed`]) and what that left invalid. Its counts are of
+    /// the window [`Planner::line`] closes: taken before it.
+    pub(crate) fn shed_line(&self) -> String {
+        let c = &self.window;
+        format!(
+            "host rt shed: at the cap past the orphan budget ({:.0} MiB) given up: previous top levels {}, waiting {}, newest {} (of them at an address a dispatch asked for within {} frames {}); structures let go of as only they kept them {}, top levels left invalid by it {}; given up nothing as the ones there were spared {}; VICTORY_HOST_RT_SPARE {}",
+            self.orphan_budget() as f64 / (1 << 20) as f64,
+            c.shed_by[0],
+            c.shed_by[1],
+            c.shed_by[2],
+            PREVIOUS_FRAMES,
+            c.shed_asked,
+            c.shed_freed,
+            c.shed_invalidated,
+            c.spared,
+            u8::from(self.spare),
         )
     }
 }
@@ -2988,7 +4950,107 @@ fn state() -> std::sync::MutexGuard<'static, Option<State>> {
     s.get_or_insert_with(|| {
         let cap = cap_from(std::env::var("VICTORY_HOST_RT_MB").ok().as_deref());
         tracing::info!(cap_mib = cap >> 20, "host rt: host structures are built (VICTORY_HOST_RT)");
-        State { planner: Planner::new(cap), device: None, reported: Instant::now() }
+        let mut planner = Planner::new(cap);
+        planner.strict = strict();
+        planner.record_order = record_order();
+        planner.spare = spare();
+        if planner.spare {
+            tracing::info!(
+                "VICTORY_HOST_RT_SPARE=1: at the cap, past the orphan budget, the newest top level and those that wait \
+                 at an address a dispatch asked for lately are spared as its previous one is (the host rt shed lines \
+                 count what was given up and spared)"
+            );
+        }
+        if planner.frames_build() {
+            tracing::info!(
+                "host rt: a bind whose address names a top level built in an earlier frame is left to its list's \
+                 submission, and the build recorded there in the dispatch's own frame after it, submitted before \
+                 the list, is given as the dispatch's own whatever order it gives its instances (the host rt frame \
+                 builds lines count them; VICTORY_HOST_RT_RECORD_ORDER=1: judged by the record alone, as before)"
+            );
+        } else {
+            tracing::info!(
+                "VICTORY_HOST_RT_RECORD_ORDER=1 (or VICTORY_HOST_RT_STRICT=1): a dispatch's own top level is the \
+                 one named at its record whatever frame it was built in, as before (the host rt frame builds lines \
+                 count none left to the submission for its frame's build and none given it)"
+            );
+        }
+        if planner.strict {
+            tracing::info!(
+                "VICTORY_HOST_RT_STRICT=1: a top level passed by the next build at its address before its own was \
+                 submitted is let go of at once, as before (the host rt wait lines count none kept)"
+            );
+        } else {
+            tracing::info!(
+                "host rt: a top level passed by the next build at its address before its own was submitted waits \
+                 (at most {WAIT_MOST} an address) and becomes the previous one once submitted; a bind left to its \
+                 list's submission is given the build of its record from there (the host rt wait lines count them; \
+                 VICTORY_HOST_RT_STRICT=1: as before)"
+            );
+        }
+        planner.skip_refits = refit_skip();
+        if planner.skip_refits {
+            tracing::info!(
+                "host rt: a refit that reads what its structure was last built from is left out (title memory the card \
+                 never wrote on its side, read again at the record and at the list's submission; the host rt line counts \
+                 them; VICTORY_HOST_RT_REFIT=always: every refit is recorded, as before)"
+            );
+        } else {
+            tracing::info!("VICTORY_HOST_RT_REFIT=always: every refit the title asks for is recorded, as before");
+        }
+        planner.skinned = skinned();
+        if planner.skinned {
+            tracing::info!(
+                "VICTORY_HOST_RT_SKINNED=1: a bottom level whose R16 or R32 indices the card writes (the hair the title \
+                 generates) is built from the card's own copy, checked by a pass of ours on the card right before its \
+                 build, and not doubted at its list's submission for what the card wrote there; it is built anew where \
+                 the title refits it; the title's skinning passes run (VICTORY_RT_LEAVE_OUT leaves them in; the host rt \
+                 line counts it)"
+            );
+        }
+        planner.compact = compact();
+        if planner.compact {
+            tracing::info!(
+                "VICTORY_HOST_RT_COMPACT=1: bottom levels the title builds without ALLOW_UPDATE are built to be compacted \
+                 and copied compacted once their list has run; a copy takes its source's place once its own list is \
+                 submitted (the host rt line counts them)"
+            );
+        }
+        planner.set_tidy(tidy());
+        if planner.tidy {
+            tracing::info!(
+                "VICTORY_HOST_RT_POOL=tidy: the pool hands out best fit, a range let go of is dated by its structure's \
+                 last use, and the lists share one build scratch unless VICTORY_HOST_RT_SCRATCH says otherwise (the host \
+                 rt line counts them)"
+            );
+        }
+        planner.evict_after = evict_after();
+        if let Some(n) = planner.evict_after {
+            tracing::info!(
+                frames = n,
+                "VICTORY_HOST_RT_EVICT: at the cap, bottom levels no top level named for this many frames go before a \
+                 build is refused (the host rt line counts them)"
+            );
+        }
+        planner.georecord = georecord();
+        if planner.georecord {
+            tracing::info!(
+                "VICTORY_HOST_RT_GEORECORD=1: each host top level gets a geometry record (per instance its bottom \
+                 level's geometries: where the title keeps their vertices and indices, formats, stride; the instance's \
+                 matrix), in record memory counted under the cap, bound beside the reflection tracer's top levels; \
+                 each bottom level's triangles are checked through it against the build's own decode (the host rt \
+                 line counts them)"
+            );
+        }
+        planner.scratch_shared = scratch_shared();
+        if planner.scratch_shared {
+            tracing::info!(
+                "VICTORY_HOST_RT_SCRATCH=shared: the title's lists take their build scratch from one buffer (each batch \
+                 of builds waits for the card's work before it, as a list's second batch did; the host rt line counts \
+                 the buffers)"
+            );
+        }
+        State { planner, device: None, reported: Instant::now() }
     });
     s
 }
@@ -2997,7 +5059,15 @@ impl State {
     fn report(&mut self) {
         if self.reported.elapsed() >= REPORT {
             self.reported = Instant::now();
+            self.planner.card_past = device::card_past(self);
+            // (the window's counts: before the line that closes it)
+            let (wait, frames) = (self.planner.wait_line(), self.planner.frames_line());
+            let (shapes, shed) = (self.planner.shapes_line(), self.planner.shed_line());
             tracing::info!("{}", self.planner.line());
+            tracing::info!("{wait}");
+            tracing::info!("{frames}");
+            tracing::info!("{shapes}");
+            tracing::info!("{shed}");
         }
     }
 }
@@ -3028,8 +5098,14 @@ pub fn build(list: *mut c_void, builds: Vec<TitleBuild>) {
             Err(dest) => state.planner.refuse_unread_top(dest, frame),
         }
     }
-    device::record(state, list, planned, frame);
+    let ours = device::record(state, list, planned, frame);
     state.report();
+    drop(guard);
+    // (the list's draw state, after the planner's: a dispatch's bind takes
+    // them the other way round)
+    if ours {
+        crate::list::ours_compute_set(list as crate::object::This);
+    }
 }
 
 /// The title's `CopyRaytracingAccelerationStructure`. Nothing without
@@ -3079,7 +5155,7 @@ pub(crate) fn host_tlas(
         return Err(Miss::NeverBuilt);
     }
     let recording = list.recording();
-    let (gpu, hold, taken, pending) = {
+    let (gpu, hold, taken, pending, frame) = {
         let mut guard = state();
         let state = guard.as_mut().ok_or(Miss::NeverBuilt)?;
         state.planner.frame(crate::frame::current());
@@ -3098,14 +5174,14 @@ pub(crate) fn host_tlas(
         };
         // Under the same lock: the build the stand-in waits for.
         let pending = matches!(taken, Taken::Deferred(_)).then(|| state.planner.pending(address)).flatten();
-        (gpu, hold, taken, pending)
+        (gpu, hold, taken, pending, state.planner.now)
     };
     // Dropped with the list's submission-time steps, at its reset.
     list.defer_host(move || {
         let _ = &hold;
     });
     if let Taken::Deferred(len) = taken {
-        list.host_rt_fill(Fill { address, gpu, len, stretch, ordered, view, pending });
+        list.host_rt_fill(Fill { address, gpu, len, stretch, ordered, view, pending, frame });
     }
     Ok((gpu, taken))
 }
@@ -3121,6 +5197,7 @@ pub(crate) fn host_tlas(
 pub(crate) fn fill_at_submission(
     prelude: &windows::Win32::Graphics::Direct3D12::ID3D12GraphicsCommandList,
     fills: &[Fill],
+    records: &[RecordFill],
     recording: u64,
 ) -> (Vec<Hold>, Vec<(Fill, Resolved)>) {
     let mut guard = state();
@@ -3152,6 +5229,10 @@ pub(crate) fn fill_at_submission(
             Some(i) => all.push((*f, all[*i].1)),
             None => all.extend(firsts.next()),
         }
+    }
+    // The stand-in records beside them ([`record::fill_records`]).
+    if !records.is_empty() {
+        record::fill_records(state, prelude, records, &all);
     }
     (holds, all)
 }
@@ -3202,6 +5283,145 @@ mod device {
         /// empty top level's prebuild, made once (`None` inside: it could
         /// not be).
         empty: Option<Option<(ID3D12Resource, u64, u64, super::Prebuild)>>,
+        /// Checked indices per title list ([`super::CardIndices`]), kept and
+        /// let go of as its build scratch is; and the card indices pass,
+        /// made once when first asked (`None` inside: it could not be).
+        cards: HashMap<usize, ListScratch>,
+        pass: Option<Option<CardPass>>,
+        /// Record memory ([`super::record`]): upload buffers, mapped for
+        /// the run (GPU address, size, buffer, CPU address).
+        records: Vec<(u64, u64, ID3D12Resource, usize)>,
+        /// Stand-in records ([`record_stand_in`]) by the GPU address of
+        /// the top-level stand-in they go with (buffer, GPU address,
+        /// size), and the zero bytes a record given none is copied from.
+        record_stand_ins: HashMap<u64, (ID3D12Resource, u64, u64)>,
+        record_zeros: Option<ID3D12Resource>,
+        /// The slots the card writes compacted sizes to
+        /// ([`super::COMPACT_SLOTS`]), a CPU-mapped buffer: its GPU and CPU
+        /// addresses, made once when first asked (`None` inside: it could
+        /// not be).
+        posts: Option<Option<(ID3D12Resource, u64, usize)>>,
+    }
+
+    /// The compacted sizes' slots ([`Device::posts`]): their GPU and CPU
+    /// addresses.
+    fn posts(dev: &mut Device) -> Option<(u64, usize)> {
+        let made = dev.posts.get_or_insert_with(|| {
+            let host = crate::host::host()?;
+            let size = u64::from(super::COMPACT_SLOTS) * 8;
+            let Some((buffer, data)) = host.shared_buffer(size) else {
+                tracing::warn!("host rt: no buffer for compacted sizes, nothing is compacted (VICTORY_HOST_RT_COMPACT=1)");
+                return None;
+            };
+            crate::host::name(&buffer, || "host rt compacted sizes".into());
+            // SAFETY: the buffer's own mapped bytes, before any list uses it.
+            unsafe { std::ptr::write_bytes(data, 0, size as usize) };
+            // SAFETY: a live buffer.
+            let gpu = unsafe { buffer.GetGPUVirtualAddress() };
+            Some((buffer, gpu, data as usize))
+        });
+        made.as_ref().map(|(_, gpu, data)| (*gpu, *data))
+    }
+
+    /// The card indices pass (`victory_shader::emit::ours::rt_indices_cs`):
+    /// its root signature, its pipeline and its counters, a CPU-mapped
+    /// buffer the pass adds to (word 0: triangles written with no area).
+    struct CardPass {
+        root: ID3D12RootSignature,
+        pipeline: ID3D12PipelineState,
+        counts: ID3D12Resource,
+        counted: usize,
+    }
+
+    /// The pass's root signature: its constants at `b0` of the emitter's
+    /// user data space, the title's indices as a root SRV and the checked
+    /// indices and the counters as root UAVs, at their registers.
+    #[cfg(not(windows))]
+    fn card_root(device: &ID3D12Device) -> windows::core::Result<ID3D12RootSignature> {
+        use victory_shader::emit::{ROOT_CBV_SPACE, USER_DATA_SPACE, ours};
+        let view = |kind, register: u8| D3D12_ROOT_PARAMETER1 {
+            ParameterType: kind,
+            Anonymous: D3D12_ROOT_PARAMETER1_0 {
+                Descriptor: D3D12_ROOT_DESCRIPTOR1 {
+                    ShaderRegister: register.into(),
+                    RegisterSpace: ROOT_CBV_SPACE,
+                    Flags: D3D12_ROOT_DESCRIPTOR_FLAG_NONE,
+                },
+            },
+            ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+        };
+        let params = [
+            D3D12_ROOT_PARAMETER1 {
+                ParameterType: D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS,
+                Anonymous: D3D12_ROOT_PARAMETER1_0 {
+                    Constants: D3D12_ROOT_CONSTANTS {
+                        ShaderRegister: 0,
+                        RegisterSpace: USER_DATA_SPACE,
+                        Num32BitValues: ours::RT_INDICES_DWORDS,
+                    },
+                },
+                ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+            },
+            view(D3D12_ROOT_PARAMETER_TYPE_SRV, ours::RT_INDICES_FROM),
+            view(D3D12_ROOT_PARAMETER_TYPE_UAV, ours::RT_INDICES_OUT),
+            view(D3D12_ROOT_PARAMETER_TYPE_UAV, ours::RT_INDICES_COUNTS),
+        ];
+        crate::host::own_root(device, &params, D3D12_ROOT_SIGNATURE_FLAG_NONE, "host rt card indices")
+    }
+
+    /// Windows: not made (its HLSL is in the emitter's comment): indices
+    /// the card writes are read on the CPU, as before.
+    #[cfg(windows)]
+    fn card_root(_: &ID3D12Device) -> windows::core::Result<ID3D12RootSignature> {
+        Err(windows::core::Error::from_hresult(windows::Win32::Foundation::E_NOTIMPL))
+    }
+
+    fn make_card_pass() -> windows::core::Result<CardPass> {
+        let failed = || windows::core::Error::from_hresult(windows::Win32::Foundation::E_FAIL);
+        let host = crate::host::host().ok_or_else(failed)?;
+        let root = card_root(&host.device)?;
+        let code = victory_shader::emit::ours::rt_indices_cs();
+        let (counts, data) = host.shared_buffer(256).ok_or_else(failed)?;
+        // SAFETY: the buffer's own mapped words, before any pass.
+        unsafe { std::ptr::write_bytes(data, 0, 256) };
+        // SAFETY: a plain creation; the description points at live data
+        // and never releases its pointer.
+        let pipeline = unsafe {
+            host.device.CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                pRootSignature: std::mem::transmute_copy(&root),
+                CS: D3D12_SHADER_BYTECODE { pShaderBytecode: code.as_ptr().cast(), BytecodeLength: code.len() },
+                ..Default::default()
+            })?
+        };
+        Ok(CardPass { root, pipeline, counts, counted: data as usize })
+    }
+
+    /// Whether the card indices pass is made (once, when first asked).
+    fn card_pass(dev: &mut Device) -> bool {
+        dev.pass
+            .get_or_insert_with(|| {
+                make_card_pass()
+                    .inspect(|_| tracing::info!("host rt: the card indices pass is made (VICTORY_HOST_RT_SKINNED=1)"))
+                    .inspect_err(|e| {
+                        tracing::warn!(error = %e, "host rt: no card indices pass, indices the card writes are read on the CPU as before (VICTORY_HOST_RT_SKINNED=1)")
+                    })
+                    .ok()
+            })
+            .is_some()
+    }
+
+    /// What the card counted of the passes so far: triangles written with
+    /// no area for an index at or past the vertex count.
+    pub(super) fn card_past(state: &State) -> u64 {
+        let Some(Some(dev)) = state.device.as_ref() else {
+            return 0;
+        };
+        let Some(Some(pass)) = dev.pass.as_ref() else {
+            return 0;
+        };
+        // SAFETY: the counters' mapped words, which only the pass writes
+        // (whole aligned dwords).
+        u64::from(unsafe { (pass.counted as *const u32).read_volatile() })
     }
 
     // SAFETY: D3D12 devices and resources are free-threaded; used behind
@@ -3232,6 +5452,10 @@ mod device {
 
         fn read(&mut self, _address: u64, _out: &mut [u8]) -> bool {
             false
+        }
+
+        fn card_written(&mut self, _address: u64, _len: u64) -> bool {
+            true
         }
 
         fn upload(&mut self, _bytes: &[u8]) -> Option<u64> {
@@ -3361,7 +5585,18 @@ mod device {
             return None;
         }
         tracing::info!(tier = o5.RaytracingTier.0, "host rt: DXR on the host");
-        Some(Device { device, chunks: Vec::new(), scratch: HashMap::new(), empty: None })
+        Some(Device {
+            device,
+            chunks: Vec::new(),
+            scratch: HashMap::new(),
+            empty: None,
+            cards: HashMap::new(),
+            pass: None,
+            records: Vec::new(),
+            record_stand_ins: HashMap::new(),
+            record_zeros: None,
+            posts: None,
+        })
     }
 
     /// A device-local buffer that shaders may write, made in `state`.
@@ -3447,6 +5682,10 @@ mod device {
         frame: u64,
         list: &'a HostList,
         geometries: Vec<D3D12_RAYTRACING_GEOMETRY_DESC>,
+        cards: &'a mut HashMap<usize, ListScratch>,
+        card_pass: bool,
+        posts: Option<(u64, usize)>,
+        records: &'a mut Vec<(u64, u64, ID3D12Resource, usize)>,
     }
 
     impl Backend for Driver<'_> {
@@ -3484,6 +5723,12 @@ mod device {
             super::read_title(address, out)
         }
 
+        fn card_written(&mut self, address: u64, len: u64) -> bool {
+            // Ever, by declaration; or now (in place, shaders write title
+            // memory itself and declare nothing).
+            crate::shadow::card_ever_wrote(address, len) || crate::shadow::shaders_may_write(address, len)
+        }
+
         fn upload(&mut self, bytes: &[u8]) -> Option<u64> {
             let (gpu, data) = self.list.scratch(bytes.len() as u64)?;
             // SAFETY: upload memory of at least that length, the list's
@@ -3507,6 +5752,177 @@ mod device {
             }
             true
         }
+
+        fn card_pass(&self) -> bool {
+            self.card_pass
+        }
+
+        fn cards_size(&self) -> u64 {
+            self.cards.get(&self.key).map_or(0, |s| s.size)
+        }
+
+        fn posts(&mut self) -> bool {
+            self.posts.is_some()
+        }
+
+        fn compacted(&mut self, slot: u32) -> u64 {
+            let Some((_, data)) = self.posts.filter(|_| slot < super::COMPACT_SLOTS) else {
+                return 0;
+            };
+            // SAFETY: a slot of the mapped buffer, whole and aligned, that
+            // the card wrote in a list that has run (`ran`) and nothing
+            // writes now (a slot is handed out again only after that).
+            unsafe { (data as *const u64).add(slot as usize).read_volatile() }
+        }
+
+        fn ran(&self, mark: &super::Mark) -> bool {
+            let n = mark.submission.load(std::sync::atomic::Ordering::Acquire);
+            n != 0 && crate::host::finished() >= n
+        }
+
+        fn grow_cards(&mut self, size: u64) -> bool {
+            // In the unordered-access state between batches, as the
+            // scratch is (each batch's builds read it in the
+            // non-pixel-shader-resource state and give it back).
+            let Some(b) = buffer(self.device, size, D3D12_RESOURCE_STATE_UNORDERED_ACCESS) else {
+                return false;
+            };
+            crate::host::name(&b, || format!("host rt card indices {size:#x}"));
+            if let Some(old) = self.cards.insert(self.key, ListScratch { buffer: b, size, used: self.frame }) {
+                self.list.keep(&old.buffer);
+            }
+            true
+        }
+
+        fn record_chunk(&mut self, size: u64) -> Option<u64> {
+            let (b, data) = crate::host::host()?.upload_buffer(size)?;
+            crate::host::name(&b, || format!("host rt geometry records {size:#x}"));
+            // SAFETY: a live buffer.
+            let gpu = unsafe { b.GetGPUVirtualAddress() };
+            self.records.push((gpu, size, b, data as usize));
+            Some(gpu)
+        }
+
+        fn record_write(&mut self, gpu: u64, bytes: &[u8]) -> bool {
+            record_write(self.records, gpu, bytes)
+        }
+    }
+
+    /// Writes `bytes` to record memory at `gpu` (in one of `records`, the
+    /// device's record buffers); false if no buffer holds it all.
+    fn record_write(records: &[(u64, u64, ID3D12Resource, usize)], gpu: u64, bytes: &[u8]) -> bool {
+        let len = bytes.len() as u64;
+        let Some(&(base, _, _, data)) = records.iter().find(|r| r.0 <= gpu && gpu + len <= r.0 + r.1) else {
+            return false;
+        };
+        // SAFETY: the buffer's own mapped memory, kept for the run; the
+        // range is a record's no list reads yet (record memory is given out
+        // again only once no list holds what read it; a record written
+        // again at a submission, [`transforms_late`], is read only by lists
+        // submitted after it).
+        unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), (data as *mut u8).add((gpu - base) as usize), bytes.len()) };
+        true
+    }
+
+    /// At a list's submission: served transforms found changed there
+    /// ([`super::record::late_transforms`]) go into the records
+    /// ([`Planner::transforms_late`]).
+    fn transforms_late(late: &[super::record::LateTransforms]) {
+        let mut guard = super::state();
+        let Some(state) = guard.as_mut() else {
+            return;
+        };
+        let Some(Some(dev)) = state.device.as_mut() else {
+            return;
+        };
+        let records = &dev.records;
+        state.planner.transforms_late(late, &mut |gpu, bytes| record_write(records, gpu, bytes));
+    }
+
+    /// The stand-in record for the top-level stand-in at `tlas` (its GPU
+    /// address), at least `need` bytes (`super::record`): the one it has,
+    /// or a new device-local one under the cap (the old one let go of here;
+    /// lists that bound it hold it); with the stand-in records of top-level
+    /// stand-ins gone let go of too. Its buffer, GPU address and size;
+    /// `None` without room or a device (or the zero bytes to fill it with).
+    pub(super) fn record_stand_in(state: &mut State, tlas: u64, need: u64) -> Option<(ID3D12Resource, u64, u64)> {
+        let Some(Some(dev)) = state.device.as_mut() else {
+            return None;
+        };
+        if dev.record_zeros.is_none() {
+            let (b, data) = crate::host::host()?.upload_buffer(super::record::NO_RECORD)?;
+            crate::host::name(&b, || "host rt no geometry record".to_owned());
+            // SAFETY: the buffer's own mapped memory, NO_RECORD bytes.
+            unsafe { std::ptr::write_bytes(data, 0, super::record::NO_RECORD as usize) };
+            dev.record_zeros = Some(b);
+        }
+        if let Some((b, gpu, size)) = dev.record_stand_ins.get(&tlas)
+            && *size >= need
+        {
+            return Some((b.clone(), *gpu, *size));
+        }
+        let planner = &mut state.planner;
+        let live: Vec<u64> = planner.stand_ins.values().map(|&(_, span)| planner.pool.gpu(span)).collect();
+        let gone: Vec<u64> = dev.record_stand_ins.keys().filter(|t| **t == tlas || !live.contains(t)).copied().collect();
+        for t in gone {
+            if let Some((_, _, size)) = dev.record_stand_ins.remove(&t) {
+                planner.stand_in_records -= size;
+            }
+        }
+        if !planner.stand_in_record_room(need) {
+            return None;
+        }
+        let b = buffer(&dev.device, need, D3D12_RESOURCE_STATE_COMMON)?;
+        crate::host::name(&b, || format!("host rt stand-in geometry record {need:#x}"));
+        // SAFETY: a live buffer.
+        let gpu = unsafe { b.GetGPUVirtualAddress() };
+        planner.stand_in_records += need;
+        dev.record_stand_ins.insert(tlas, (b.clone(), gpu, need));
+        Some((b, gpu, need))
+    }
+
+    /// Fills stand-in records on the prelude `list` (open): each copied
+    /// from the record at its GPU address and of its bytes, else from the
+    /// zero bytes. Each between the common state and the copy's.
+    /// shortcut: a stand-in record a list before it in the same submission
+    /// read is in a read state its promotion left, not the common state
+    /// the transition names (vkd3d-proton's buffers take no layout: the
+    /// barrier is a memory barrier either way).
+    pub(super) fn copy_records(state: &mut State, list: &ID3D12GraphicsCommandList, copies: &[(&super::RecordFill, Option<(u64, u64)>)]) {
+        let Some(Some(dev)) = state.device.as_ref() else {
+            return;
+        };
+        let Some(zeros) = &dev.record_zeros else {
+            return;
+        };
+        let source = |gpu: u64, len: u64| dev.records.iter().find(|r| r.0 <= gpu && gpu + len <= r.0 + r.1).map(|r| (&r.2, gpu - r.0));
+        let to: Vec<D3D12_RESOURCE_BARRIER> = copies
+            .iter()
+            .map(|(r, _)| crate::host::transition(&r.buffer, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST))
+            .collect();
+        let back: Vec<D3D12_RESOURCE_BARRIER> = copies
+            .iter()
+            .map(|(r, _)| crate::host::transition(&r.buffer, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COMMON))
+            .collect();
+        // SAFETY: an open list; the buffers are live (the list holds the
+        // stand-in records, record memory lives for the run) and each copy
+        // is within both.
+        unsafe {
+            list.ResourceBarrier(&to);
+            for (r, from) in copies {
+                match from.and_then(|(gpu, len)| Some((source(gpu, len)?, len))) {
+                    Some(((b, offset), len)) => list.CopyBufferRegion(&r.buffer, 0, b, offset, len),
+                    None => list.CopyBufferRegion(&r.buffer, 0, zeros, 0, super::record::NO_RECORD.min(r.len)),
+                }
+            }
+            list.ResourceBarrier(&back);
+        }
+    }
+
+    /// A transition of the whole of `buffer` from `before` to `after`.
+    fn transition(list: &ID3D12GraphicsCommandList, buffer: &ID3D12Resource, before: D3D12_RESOURCE_STATES, after: D3D12_RESOURCE_STATES) {
+        // SAFETY: an open list; a live buffer the list keeps.
+        unsafe { list.ResourceBarrier(&[crate::host::transition(buffer, before, after)]) };
     }
 
     fn uav_barrier(list: &ID3D12GraphicsCommandList) {
@@ -3518,11 +5934,16 @@ mod device {
     /// Plans `builds` and records them on the host list of the title's
     /// list `list`. Every op the planner returns is recorded: what could
     /// fail was taken in its planning.
-    pub(super) fn record(state: &mut State, list: *mut c_void, builds: Vec<Build>, frame: u64) {
+    /// Whether it recorded the card indices pass: the title's compute root
+    /// signature and pipeline are then set again by its next dispatch
+    /// (`crate::list::ours_compute_set`, which the caller tells once the
+    /// state is let go of).
+    pub(super) fn record(state: &mut State, list: *mut c_void, builds: Vec<Build>, frame: u64) -> bool {
         let refuse_all = |state: &mut State, builds: Vec<Build>| {
             for b in builds {
                 state.planner.refuse(b.dest, Refusal::Device, frame);
             }
+            false
         };
         let Some(host_list) = crate::list::host_list(list as This) else {
             return refuse_all(state, builds);
@@ -3538,9 +5959,14 @@ mod device {
             for b in builds {
                 planner.refuse(b.dest, Refusal::Device, frame);
             }
-            return;
+            return false;
         };
-        let key = list as usize;
+        // One scratch a title list, or with [`super::scratch_shared`] one
+        // for them all: a batch begins with a barrier over everything the
+        // card was given before it (below), other lists' builds and their
+        // use of the scratch among it, as it does for a list's own batch
+        // before; lists run in the order they are submitted in.
+        let key = if planner.scratch_shared { 0 } else { list as usize };
         // This recording of the host list: its builds run before a dispatch
         // recorded later on it, or on a list submitted after it.
         let mark = super::Mark::new(host_list.recording());
@@ -3553,6 +5979,16 @@ mod device {
             }
             !idle
         });
+        // The same for the checked indices of the card indices pass.
+        dev.cards.retain(|&k, s| {
+            let idle = k != key && s.used + SCRATCH_IDLE_FRAMES <= frame;
+            if idle {
+                planner.scratch_released(s.size);
+            }
+            !idle
+        });
+        let card_pass = planner.skinned && card_pass(dev);
+        let posts = if planner.compact { posts(dev) } else { None };
         let mut batch: Batch = {
             let mut driver = Driver {
                 device: &dev.device,
@@ -3562,34 +5998,134 @@ mod device {
                 frame,
                 list: host_list,
                 geometries: Vec::new(),
+                cards: &mut dev.cards,
+                card_pass,
+                posts,
+                records: &mut dev.records,
             };
             planner.plan_on(&mut driver, builds, frame, &mark)
         };
-        if batch.ops.is_empty() {
-            return;
-        }
+        planner.scratch_buffers = dev.scratch.len() as u64;
         // The structures' reads again when the list is submitted, at this
         // place among its steps (copies recorded before the builds have
-        // landed in title memory then, those after not yet).
+        // landed in title memory then, those after not yet); those of the
+        // refits left out too, which record nothing else.
         if !batch.checks.is_empty() {
             let (checks, sink) = (std::mem::take(&mut batch.checks), planner.sink.clone());
             host_list.defer_host(move || {
                 super::run_checks(&checks, &sink, &mut super::read_title, &mut crate::shadow::shaders_may_write);
             });
         }
+        // The served transforms of the geometry records there too: the
+        // card's build reads them at this place. Bytes other than the
+        // record's go into the records before any list that reads them is
+        // submitted; at the list's first submission only (a list run again
+        // may run with lists that read the records).
+        if !batch.transforms.is_empty() {
+            let transforms = std::mem::take(&mut batch.transforms);
+            let first = std::sync::atomic::AtomicBool::new(true);
+            host_list.defer_host(move || {
+                if !first.swap(false, std::sync::atomic::Ordering::AcqRel) {
+                    return;
+                }
+                let late = super::record::late_transforms(&transforms, &mut super::read_title, &mut crate::shadow::shaders_may_write);
+                if !late.is_empty() {
+                    transforms_late(&late);
+                }
+            });
+        }
+        if batch.ops.is_empty() && batch.copies.is_empty() {
+            return false;
+        }
         // Every op reserved its scratch: the list has a buffer this large.
-        let Some(scratch) = dev.scratch.get_mut(&key).filter(|s| s.size >= batch.scratch_end) else {
-            unreachable!("host rt: planned builds without their scratch");
+        let scratch = if batch.ops.is_empty() {
+            0
+        } else {
+            let Some(scratch) = dev.scratch.get_mut(&key).filter(|s| s.size >= batch.scratch_end) else {
+                unreachable!("host rt: planned builds without their scratch");
+            };
+            scratch.used = frame;
+            host_list.keep(&scratch.buffer);
+            // SAFETY: a live buffer.
+            unsafe { scratch.buffer.GetGPUVirtualAddress() }
         };
-        scratch.used = frame;
-        host_list.keep(&scratch.buffer);
-        // SAFETY: a live buffer.
-        let scratch = unsafe { scratch.buffer.GetGPUVirtualAddress() };
         let l = &host_list.list;
         #[cfg(feature = "diagnostics")]
-        host_list.note_op(|| format!("host rt: {} builds", batch.ops.len()));
+        host_list.note_op(|| format!("host rt: {} builds, {} compacting copies", batch.ops.len(), batch.copies.len()));
         // What the list wrote before (the skinning's vertices), first.
         uav_barrier(l);
+        // The compacting copies ([`super::Planner::compact_ready`]): their
+        // sources were built in lists that have run, their ranges were
+        // free; read by builds after them (a barrier).
+        for c in &batch.copies {
+            // SAFETY: an open list; both are structure memory in the
+            // structure state, the source built with ALLOW_COMPACTION and
+            // held by the list, the dest as large as its compacted size.
+            unsafe {
+                list4.CopyRaytracingAccelerationStructure(
+                    c.dest,
+                    c.source,
+                    D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE_COMPACT,
+                )
+            };
+        }
+        if !batch.copies.is_empty() {
+            uav_barrier(l);
+        }
+        // The card indices passes of the batch's builds, before them: the
+        // title's indices in the card's copy as the list's steps before
+        // left them, checked into the list's buffer, which the builds then
+        // read ([`super::CardIndices`]).
+        let cards = (!batch.cards.is_empty()).then(|| {
+            let Some(cards) = dev.cards.get_mut(&key).filter(|s| s.size >= batch.cards_end) else {
+                unreachable!("host rt: planned card indices without their buffer");
+            };
+            let Some(Some(pass)) = dev.pass.as_ref() else {
+                unreachable!("host rt: planned card indices without the pass");
+            };
+            cards.used = frame;
+            host_list.keep(&cards.buffer);
+            host_list.keep(&pass.counts);
+            // SAFETY: live buffers.
+            let (at, counts) = unsafe { (cards.buffer.GetGPUVirtualAddress(), pass.counts.GetGPUVirtualAddress()) };
+            #[cfg(feature = "diagnostics")]
+            host_list.note_op(|| format!("host rt: {} card indices passes", batch.cards.len()));
+            // SAFETY: an open list; the root signature, the pipeline and the
+            // counters live as long as the process, the checked indices'
+            // buffer as long as the list (kept); each pass reads its
+            // indices' span of the card's copy, which the planner asked for
+            // whole (a host copy the list refreshes and keeps), and writes
+            // its triangles' 12 bytes each at its place in the buffer.
+            unsafe {
+                l.SetComputeRootSignature(&pass.root);
+                l.SetPipelineState(&pass.pipeline);
+                l.SetComputeRootUnorderedAccessView(u32::from(victory_shader::emit::ours::RT_INDICES_OUT), at);
+                l.SetComputeRootUnorderedAccessView(u32::from(victory_shader::emit::ours::RT_INDICES_COUNTS), counts);
+                for (c, place) in &batch.cards {
+                    let constants: [u32; victory_shader::emit::ours::RT_INDICES_DWORDS as usize] =
+                        [c.triangles, c.vertices, c.skew, u32::from(c.wide), *place as u32, 0, 0, 0];
+                    l.SetComputeRoot32BitConstants(0, constants.len() as u32, constants.as_ptr().cast(), 0);
+                    l.SetComputeRootShaderResourceView(u32::from(victory_shader::emit::ours::RT_INDICES_FROM), c.from);
+                    let groups = [c.triangles.div_ceil(victory_shader::emit::ours::RT_INDICES_GROUP), 1, 1];
+                    if crate::launches::ours_sent(groups, "host rt card indices") {
+                        crate::launches::note(host_list, crate::launches::Kind::Ours("host rt card indices"), 0, groups);
+                        l.Dispatch(groups[0], groups[1], groups[2]);
+                    }
+                }
+            }
+            // Written, then read as the builds' index buffers.
+            transition(l, &cards.buffer, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+            (cards.buffer.clone(), at)
+        });
+        if let Some((_, at)) = &cards {
+            for op in &mut batch.ops {
+                if let HostInputs::Bottom(g) = &mut op.inputs {
+                    for g in g.iter_mut().filter(|g| g.card.is_some()) {
+                        g.index_buffer += at;
+                    }
+                }
+            }
+        }
         let mut geometries = Vec::new();
         for op in &batch.ops {
             if op.barrier {
@@ -3606,12 +6142,47 @@ mod device {
             // keeps alive.
             unsafe { list4.BuildRaytracingAccelerationStructure(&desc, None) };
         }
+        // Read by the builds, given back for the next batch's passes.
+        if let Some((buffer, _)) = &cards {
+            transition(l, buffer, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        }
         // For what reads the structures next.
         uav_barrier(l);
+        // The compacted sizes of the builds that ask for them, built by now
+        // (the barrier above), into their slots: read once the list has run.
+        let posted: Vec<(u64, u32)> = batch.ops.iter().filter_map(|o| o.postbuild.map(|s| (o.dest, s))).collect();
+        if !posted.is_empty() {
+            let Some(Some((buffer, gpu, data))) = dev.posts.as_ref() else {
+                unreachable!("host rt: compacted sizes asked for without their slots");
+            };
+            host_list.keep(buffer);
+            for (dest, slot) in posted {
+                let desc = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_DESC {
+                    DestBuffer: gpu + u64::from(slot) * 8,
+                    InfoType: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_COMPACTED_SIZE,
+                };
+                // SAFETY: the slot is the planner's to hand out, free (no
+                // list that has not run writes it); then an open list, a
+                // buffer that shaders may write (promoted from common, as
+                // the card pass's counters are), kept by the list, and a
+                // structure built with ALLOW_COMPACTION.
+                unsafe {
+                    (*data as *mut u64).add(slot as usize).write_volatile(0);
+                    list4.EmitRaytracingAccelerationStructurePostbuildInfo(&desc, &[dest]);
+                }
+            }
+        }
         // Submitted (or discarded at the reset): after every op is
-        // recorded, so nothing names a build the list does not hold.
+        // recorded, so nothing names a build the list does not hold. The
+        // compacting copies' sources are held until the reset.
         let recording = super::Recording::new(mark, &mut batch, planner.sink.clone());
-        host_list.defer_host(move || recording.submitted());
+        let holds = std::mem::take(&mut batch.holds);
+        host_list.defer_host(move || {
+            let _ = &holds;
+            recording.submission(crate::host::started());
+            recording.submitted();
+        });
+        cards.is_some()
     }
 }
 
@@ -3632,6 +6203,20 @@ mod tests {
         grows: Vec<u64>,
         fail_grow: bool,
         fail_next_upload: bool,
+        /// Bytes more in every bottom level's prebuild result.
+        bulk: u64,
+        /// Title memory the card wrote on its side (address, length).
+        card_wrote: Vec<(u64, u64)>,
+        /// Whether the card indices pass runs here, and the list's buffer
+        /// of checked indices: its size and each size it was made.
+        card_pass: bool,
+        cards: u64,
+        card_grows: Vec<u64>,
+        /// The compacted sizes the card wrote, by slot.
+        posted: HashMap<u32, u64>,
+        /// Record memory: its buffers' sizes, and what was written where.
+        record_chunks: Vec<u64>,
+        records: Vec<(u64, Vec<u8>)>,
     }
 
     const HOST: u64 = 0x7000_0000_0000;
@@ -3652,6 +6237,14 @@ mod tests {
                 grows: Vec::new(),
                 fail_grow: false,
                 fail_next_upload: false,
+                bulk: 0,
+                card_wrote: Vec::new(),
+                card_pass: false,
+                cards: 0,
+                card_grows: Vec::new(),
+                posted: HashMap::new(),
+                record_chunks: Vec::new(),
+                records: Vec::new(),
             };
             f.put(IB, vec![0; 4 << 20]);
             f
@@ -3679,8 +6272,9 @@ mod tests {
             self.prebuilds.push((flags, n));
             // 50 bytes a triangle (or instance) and 1000 more, scratch
             // half of that, update scratch a tenth.
-            let result = 1000 + 50 * u64::from(n);
-            Some(Prebuild { result, scratch: result / 2, update_scratch: result / 10 })
+            let bulk = if matches!(inputs, HostInputs::Bottom(_)) { self.bulk } else { 0 };
+            let result = 1000 + 50 * u64::from(n) + bulk;
+            Some(Prebuild { result, scratch: (1000 + 50 * u64::from(n)) / 2, update_scratch: (1000 + 50 * u64::from(n)) / 10 })
         }
 
         fn chunk(&mut self, size: u64) -> Option<u64> {
@@ -3705,6 +6299,10 @@ mod tests {
             false
         }
 
+        fn card_written(&mut self, address: u64, len: u64) -> bool {
+            self.card_wrote.iter().any(|&(at, n)| at < address + len && address < at + n)
+        }
+
         fn upload(&mut self, bytes: &[u8]) -> Option<u64> {
             if std::mem::take(&mut self.fail_next_upload) {
                 return None;
@@ -3724,6 +6322,44 @@ mod tests {
             }
             self.scratch = size;
             self.grows.push(size);
+            true
+        }
+
+        fn card_pass(&self) -> bool {
+            self.card_pass
+        }
+
+        fn cards_size(&self) -> u64 {
+            self.cards
+        }
+
+        fn grow_cards(&mut self, size: u64) -> bool {
+            self.cards = size;
+            self.card_grows.push(size);
+            true
+        }
+
+        fn posts(&mut self) -> bool {
+            true
+        }
+
+        fn compacted(&mut self, slot: u32) -> u64 {
+            self.posted.get(&slot).copied().unwrap_or(0)
+        }
+
+        /// A list submitted here has run.
+        fn ran(&self, _mark: &Mark) -> bool {
+            true
+        }
+
+        fn record_chunk(&mut self, size: u64) -> Option<u64> {
+            let gpu = 0xa000_0000_0000 + 0x1_0000_0000 * self.record_chunks.len() as u64;
+            self.record_chunks.push(size);
+            Some(gpu)
+        }
+
+        fn record_write(&mut self, gpu: u64, bytes: &[u8]) -> bool {
+            self.records.push((gpu, bytes.to_vec()));
             true
         }
     }
@@ -4277,7 +6913,9 @@ mod tests {
         // Asked for by the far view and the shadow trace's t355 (2, 4).
         p.note_view(tlas, 2);
         p.note_view(tlas, 4);
-        p.note_view(tlas, 9);
+        // (a view past the spliced ones is not noted)
+        p.note_view(tlas, SPLICED_VIEWS);
+        p.note_view(tlas, SPLICED_VIEWS + 1);
         let topped = p.plan(&mut fake, vec![top(tlas, &[instance(a), instance(b), instance(unknown), instance(0)])], 2);
         assert_eq!(p.window.views[2], [1, 0, 4, 2, 1, 1]);
         assert_eq!((p.window.views[4], p.window.views[0]), ([1, 0, 4, 2, 1, 1], [0; VIEW_TOP_KINDS]));
@@ -4307,10 +6945,12 @@ mod tests {
         p.refuse(a, Refusal::Unreadable, 60);
         assert_eq!(p.held.last().unwrap().0, 60);
         let line = p.line();
-        assert!(
-            line.ends_with("null) 0/0/0/0/0/0 0/0/0/0/0/0 1/0/4/2/1/1 0/0/0/0/0/0 1/0/4/2/1/1 0/0/0/0/0/0 0/0/0/0/0/0 0/0/0/0/0/0"),
-            "{line}"
+        // (the first eight views' as before there were more; the others none)
+        let more = " 0/0/0/0/0/0".repeat(SPLICED_VIEWS - 8);
+        let end = format!(
+            "null) 0/0/0/0/0/0 0/0/0/0/0/0 1/0/4/2/1/1 0/0/0/0/0/0 1/0/4/2/1/1 0/0/0/0/0/0 0/0/0/0/0/0 0/0/0/0/0/0{more}"
         );
+        assert!(line.ends_with(&end), "{line}");
     }
 
     /// A top level is let go only at the cap, once neither built nor given
@@ -4474,6 +7114,142 @@ mod tests {
         assert!(p.named(a).unwrap().valid);
     }
 
+    /// t1 (2026-12-01, the title's skinning running): the hair's bottom
+    /// levels (R16 indices `CSGenerateHairIB` writes each frame, format 6
+    /// vertices `CSGenerateHairVB` writes, built at 0xb and refit at 0x2b
+    /// every frame) had their indices read on the CPU; at the submission
+    /// shaders were writing them ("late gpu-written" about 5 a frame), so
+    /// each was doubtful, the top level naming them invalid ("tlas
+    /// invalidated" one a frame) and the field view given none in every
+    /// dispatch. Its structures' source is what the card writes each
+    /// frame, by design.
+    ///
+    /// With [`Planner::skinned`] such a structure is given, not doubted:
+    /// its indices come from the card's copy through the pass (its span
+    /// from the dword boundary, its place in the list's buffer, the buffer
+    /// grown under the cap with the scratch), the CPU reads none of them,
+    /// so no check reads them again; it is built anew where the title
+    /// refits it, and the top level built after it each frame is valid
+    /// through its submission with shaders writing those indices.
+    #[test]
+    fn a_structure_whose_source_the_card_writes_each_frame_is_given() {
+        let (a, t, descs) = (0x4000_0000, 0x7000_0000, 0x60_0000);
+        let hair_ib = (IB, 4 << 20);
+        let shaders_write_the_indices = |at: u64, _: u64| at >= hair_ib.0 && at < hair_ib.0 + hair_ib.1;
+        // Two triangles, their first index 2 bytes past a dword boundary.
+        let g = TitleGeometry { index_buffer: IB + 2, ..tri(R16_UINT, R32G32B32_FLOAT, 6, 4) };
+        let title_top = TitleBuild { dest: t, source: 0, flags: 0, inputs: TitleInputs::Top { count: 1, layout: 0, descs }, rehydrate: false };
+        let frames = |skinned: bool, card_pass: bool| {
+            let mut fake = Fake::new();
+            fake.put(descs, instance(a).to_vec());
+            fake.card_wrote.extend([hair_ib, (VB, 0x1000)]);
+            fake.card_pass = card_pass;
+            let mut p = Planner::new(512 << 20);
+            (p.skinned, p.skip_refits) = (skinned, true);
+            let mut given_tlas = Vec::new();
+            let mut batches = Vec::new();
+            for frame in 1..=3 {
+                let flags = if frame == 1 { 0xb } else { 0x2b };
+                let built = p.plan(&mut fake, vec![bottom(a, flags, vec![g])], frame);
+                let topped = given(title_top.clone(), &mut |at, out| fake.read(at, out)).unwrap();
+                let topped = p.plan(&mut fake, vec![topped], frame);
+                for b in [&built, &topped] {
+                    run_checks(&b.checks, &p.sink, &mut |at, out| fake.read(at, out), &mut |at, len| shaders_write_the_indices(at, len));
+                }
+                p.frame(frame);
+                given_tlas.push(p.named_tlas(t).is_some());
+                batches.push(built);
+            }
+            (p, fake, given_tlas, batches)
+        };
+
+        let (mut p, fake, given_tlas, batches) = frames(true, true);
+        assert_eq!(given_tlas, [true; 3]);
+        assert_eq!(p.window.late, [0; REFUSALS.len()]);
+        assert!(p.named(a).unwrap().valid);
+        for (frame, built) in batches.iter().enumerate() {
+            // Nothing of it read on the CPU: no check of it.
+            assert!(built.checks.is_empty(), "frame {frame}");
+            let want = CardIndices { from: HOST + IB, skew: 2, wide: false, triangles: 2, vertices: 4 };
+            assert_eq!(built.cards, [(want, 0)], "frame {frame}");
+            assert_eq!(built.cards_end, ALIGN);
+            assert_eq!(built.ops.len(), 1);
+            // Built anew, its R32 indices at their place in the buffer.
+            assert_eq!(built.ops[0].flags & PERFORM_UPDATE, 0, "frame {frame}");
+            let HostInputs::Bottom(h) = &built.ops[0].inputs else { panic!() };
+            assert_eq!((h[0].index_format, h[0].index_count, h[0].index_buffer, h[0].card), (R32_UINT, 6, 0, Some(want)));
+        }
+        // The buffer once, a scratch step, counted with the scratch.
+        assert_eq!(fake.card_grows, [SCRATCH_STEP]);
+        assert_eq!(p.scratch, fake.scratch + SCRATCH_STEP);
+        assert_eq!(p.window.copied, 0);
+        let line = p.line();
+        assert!(line.contains("late none;"), "{line}");
+        assert!(
+            line.contains("skinned (indices the card writes, from its copy by a pass of ours on the card, not doubted; VICTORY_HOST_RT_SKINNED 1): geometries 3 triangles 6 in bottom levels 3 (refits built anew 2), triangles with an index past the vertex count made empty on the card (so far) 0, read on the CPU as before: no pass or too large 0, packed vertices or meshlet indices the card writes 0"),
+            "{line}"
+        );
+
+        // As in t1, without the switch: read on the CPU, doubted at every
+        // submission, the top level over it never given.
+        let (mut p, fake, given_tlas, batches) = frames(false, true);
+        assert_eq!(given_tlas, [false; 3]);
+        assert_eq!(p.window.late[Refusal::GpuWritten as usize], 3);
+        assert!(batches.iter().all(|b| b.cards.is_empty() && b.checks.len() == 1));
+        assert!(fake.card_grows.is_empty());
+        assert!(p.line().contains("VICTORY_HOST_RT_SKINNED 0): geometries 0 triangles 0 in bottom levels 0"));
+        // With the switch and no pass on the host: as before, counted.
+        let (mut p, _, given_tlas, _) = frames(true, false);
+        assert_eq!(given_tlas, [false; 3]);
+        assert!(p.line().contains("geometries 0 triangles 0 in bottom levels 0 (refits built anew 0), triangles with an index past the vertex count made empty on the card (so far) 0, read on the CPU as before: no pass or too large 3,"));
+    }
+
+    /// The pass is asked only for R16 and R32 indices the card writes:
+    /// others are read on the CPU as before; packed vertices the card
+    /// writes are too, counted apart; and the pass's buffer is refused at
+    /// the cap as the scratch would be, the structure with it.
+    #[test]
+    fn only_indices_the_card_writes_go_to_the_pass() {
+        let mut fake = Fake::new();
+        fake.card_pass = true;
+        fake.card_wrote.push((0x50_0000, 0x1000));
+        let mut p = Planner::new(512 << 20);
+        p.skinned = true;
+        // Not written by the card: copied, checked, no pass.
+        let plain = p.plan(&mut fake, vec![bottom(0x4000_0000, 0xa, vec![tri(R16_UINT, R32G32B32_FLOAT, 6, 4)])], 1);
+        assert!(plain.cards.is_empty());
+        assert_eq!(plain.checks.len(), 1);
+        // R32 indices the card writes: no skew.
+        let ib = 0x50_0000;
+        let wide = TitleGeometry { index_buffer: ib, ..tri(R32_UINT, R32G32B32_FLOAT, 3, 3) };
+        let built = p.plan(&mut fake, vec![bottom(0x4000_1000, 0xa, vec![wide])], 1);
+        assert_eq!(built.cards, [(CardIndices { from: HOST + ib, skew: 0, wide: true, triangles: 1, vertices: 3 }, 0)]);
+        // Packed vertices the card writes: read on the CPU as before.
+        let vb = 0x50_0100;
+        let mut bytes = block([0.0; 3], 2, [1.0; 3]);
+        for v in [packed(1, 2, 3), packed(4, 5, 6), packed(7, 8, 9)] {
+            bytes.extend(dwords(&v));
+        }
+        fake.put(vb - BLOCK, bytes);
+        let quantized = TitleGeometry { vertex_buffer: vb, vertex_stride: 8, ..tri(R16_UINT, QUANTIZED, 3, 3) };
+        let packed_built = p.plan(&mut fake, vec![bottom(0x4000_2000, 0xa, vec![quantized])], 1);
+        assert!(packed_built.cards.is_empty());
+        assert_eq!(p.window.card_other, 1);
+        assert_eq!(p.window.card_geometries, 1);
+        // No room under the cap for the pass's buffer: refused at the cap.
+        let mut small = Planner::new(4 << 20);
+        small.skinned = true;
+        let mut fake = Fake::new();
+        fake.card_pass = true;
+        fake.card_wrote.push((IB, 4 << 20));
+        // 400,000 triangles: 4.8 MB of checked indices, past a 4 MiB cap.
+        let many = tri(R16_UINT, R32G32B32_FLOAT, 3 * 400_000, 4);
+        let refused = small.plan(&mut fake, vec![bottom(0x4000_0000, 0xa, vec![many])], 1);
+        assert!(refused.ops.is_empty() && refused.cards.is_empty());
+        assert_eq!(small.window.refused[Refusal::Cap as usize], 1);
+        assert!(fake.card_grows.is_empty());
+    }
+
     /// The hash: one word or byte other, or a length other, is another hash.
     #[test]
     fn late_reads_compare_by_hash() {
@@ -4576,6 +7352,175 @@ mod tests {
         let g = TitleGeometry { vertex_buffer: 0x80_0000, index_buffer: 0, vertex_stride: 8, ..tri(0, QUANTIZED, 0, 100_000) };
         assert!(tight.plan(&mut fake, vec![bottom(0x4000_0000, 0xa, vec![g])], 1).ops.is_empty());
         assert_eq!(tight.window.refused[Refusal::Cap as usize], 1);
+    }
+
+    /// The instances' bottom levels' addresses of the first top-level op.
+    fn named_in(batch: &Batch) -> Vec<u64> {
+        let op = batch.ops.iter().find(|o| matches!(o.inputs, HostInputs::Top { .. })).unwrap();
+        let HostInputs::Top { instances, .. } = &op.inputs else { unreachable!() };
+        instances.chunks_exact(INSTANCE).map(address_at).collect()
+    }
+
+    /// `VICTORY_HOST_RT_COMPACT`: a bottom level the title never updates is
+    /// built to be compacted and its compacted size asked for; once its
+    /// list has run, the next batch copies it compacted ahead of its builds,
+    /// and once that list is submitted the copy takes the source's address
+    /// (top levels planned before name the source); the source is held by
+    /// the copy's list until it is reset, then goes KEEP_FRAMES on.
+    #[test]
+    fn bottom_levels_are_compacted_once_their_list_has_run() {
+        let mut fake = Fake::new();
+        let mut p = Planner::new(512 << 20);
+        p.compact = true;
+        let (x, y, z, t) = (0x4000_0000u64, 0x4100_0000u64, 0x4200_0000u64, 0x7000_0000u64);
+        // 1000 triangles: 51,000 bytes built (51,200 taken).
+        let g = tri(57, 6, 3000, 10);
+        let (built, r) =
+            recorded(&mut p, &mut fake, vec![bottom(x, 0x8, vec![g]), bottom(y, 0x9, vec![g]), bottom(z, 0x8, vec![g])], 1, 1);
+        assert_eq!((built.ops[0].flags, built.ops[0].postbuild), (0x8 | ALLOW_COMPACTION, Some(0)));
+        assert_eq!(fake.prebuilds[0].0, 0x8 | ALLOW_COMPACTION);
+        // One the title may update is not.
+        assert_eq!((built.ops[1].flags, built.ops[1].postbuild), (0x9, None));
+        assert_eq!(built.ops[2].postbuild, Some(1));
+        assert_eq!(p.window.compact_asked, 2);
+        let (source, id, len) = p.named(x).map(|s| (s.gpu, p.names[&x], s.span.len)).unwrap();
+        assert_eq!(len, 51_200);
+        // Its list has not run: nothing is copied.
+        let (none, _none) = recorded(&mut p, &mut fake, vec![], 1, 2);
+        assert!(none.copies.is_empty() && none.ops.is_empty());
+        submitted(&p, &mut fake, &built, &r);
+        fake.posted.insert(0, 20_000);
+        // z saves too little.
+        fake.posted.insert(1, 50_000);
+        // The copy, ahead of a top level in the batch that names the
+        // source still.
+        let (copying, copied) = recorded(&mut p, &mut fake, vec![top(t, &[instance(x)])], 2, 3);
+        assert_eq!(copying.copies.len(), 1);
+        let c = copying.copies[0];
+        assert_eq!((c.source, c.len, c.from), (source, 20_224, (id, 1)));
+        assert_eq!(named_in(&copying), [source]);
+        assert_eq!(p.window.compact_small, 1);
+        assert!(p.pinned(id) && p.slots.len() == 2);
+        assert_eq!(p.named(x).unwrap().gpu, source);
+        // Submitted: the copy is named there; the top level that named the
+        // source is left invalid with it (nothing keeps it).
+        submitted(&p, &mut fake, &copying, &copied);
+        p.frame(3);
+        assert_eq!(p.named(x).unwrap().gpu, c.dest);
+        assert_eq!((p.window.compacted, p.window.compact_saved), (1, 51_200 - 20_224));
+        assert_eq!(p.window.invalidated, 1);
+        let (after, _after) = recorded(&mut p, &mut fake, vec![top(t, &[instance(x)])], 3, 4);
+        assert_eq!(named_in(&after), [c.dest]);
+        // The source: held by the copy's list, then KEEP_FRAMES.
+        assert!(p.held.iter().any(|h| h.2 == id));
+        p.frame(3 + KEEP_FRAMES);
+        assert!(p.held.iter().any(|h| h.2 == id));
+        drop(copying);
+        p.frame(3 + KEEP_FRAMES);
+        assert!(p.held.is_empty());
+        // A copy whose list is reset without a submission is let go of;
+        // the source stays named.
+        let w = 0x4300_0000;
+        let (again, r) = recorded(&mut p, &mut fake, vec![bottom(w, 0x8, vec![g])], 10, 5);
+        let slot = again.ops[0].postbuild.unwrap();
+        submitted(&p, &mut fake, &again, &r);
+        fake.posted.insert(slot, 10_000);
+        let source = p.named(w).unwrap().gpu;
+        let (copying, copied) = recorded(&mut p, &mut fake, vec![], 11, 6);
+        assert_eq!(copying.copies.len(), 1);
+        drop(copied);
+        p.frame(12);
+        assert_eq!(p.named(w).unwrap().gpu, source);
+        assert_eq!(p.window.compact_gone, 1);
+        assert!(p.copies.is_empty() && p.compactions.is_empty());
+        let line = p.line();
+        assert!(line.contains("refused none; compacted 1 (0.0 MiB saved), builds asking for their compacted size 3,"), "{line}");
+        assert!(line.contains("(VICTORY_HOST_RT_COMPACT 1); ranges given back by their last use 0 (0.0 MiB) (VICTORY_HOST_RT_POOL first); evicted by age 0"), "{line}");
+    }
+
+    /// `VICTORY_HOST_RT_EVICT`: at the cap a bottom level no top level named
+    /// for its frames goes, its memory given at once, before the build is
+    /// refused; not one a list that traces it holds.
+    #[test]
+    fn at_the_cap_bottom_levels_named_by_none_lately_go_first() {
+        let mut fake = Fake::new();
+        // (a megabyte more than above for the uploads)
+        let mut p = Planner::new(CHUNK + (13 << 20));
+        p.evict_after = Some(EVICT_FRAMES);
+        let big = |dest| bottom(dest, 0xa, vec![tri(57, 6, 900_000, 10)]);
+        let (x, y, t) = (0x4000_0000u64, 0x4100_0000u64, 0x7000_0000u64);
+        assert_eq!(p.plan(&mut fake, vec![big(x)], 1).ops.len(), 1);
+        assert_eq!(p.plan(&mut fake, vec![top(t, &[instance(x)])], 10).ops.len(), 1);
+        // Named lately: refused. (Each try uploads its indices, counted
+        // against the cap for KEEP_FRAMES: the next try comes later.)
+        let later = 10 + EVICT_FRAMES - 1;
+        assert!(p.plan(&mut fake, vec![big(y)], later).ops.is_empty());
+        assert_eq!((p.window.refused[Refusal::Cap as usize], p.window.aged_out), (1, 0));
+        // Held by a list that traces it: refused.
+        let (_, hold, _) = p.bind(t, 99).unwrap();
+        assert!(p.plan(&mut fake, vec![big(y)], later + KEEP_FRAMES).ops.is_empty());
+        assert_eq!((p.window.refused[Refusal::Cap as usize], p.window.aged_out), (2, 0));
+        // Held no more: evicted, its range taken at once.
+        drop(hold);
+        let built = p.plan(&mut fake, vec![big(y)], later + 2 * KEEP_FRAMES);
+        assert_eq!(built.ops.len(), 1);
+        assert_eq!(fake.chunks.len(), 1);
+        assert_eq!((p.window.refused[Refusal::Cap as usize], p.window.aged_out, p.window.aged_out_spared), (2, 1, 1));
+        assert!(p.named(x).is_none() && p.held.is_empty());
+        assert!(p.tlas(t).is_none());
+        p.plan(&mut fake, vec![top(t, &[instance(x)])], 50);
+        assert_eq!(p.window.unknown_by[EVICTED], 1);
+        // Off: refused as before.
+        let mut off = Planner::new(CHUNK + (12 << 20));
+        let mut fake = Fake::new();
+        off.plan(&mut fake, vec![big(x)], 1);
+        assert!(off.plan(&mut fake, vec![big(y)], 100).ops.is_empty());
+        assert_eq!(off.window.aged_out, 0);
+    }
+
+    /// `VICTORY_HOST_RT_POOL=tidy`: best fit, and a range let go of dated
+    /// by its structure's last use.
+    #[test]
+    fn a_tidy_pool_takes_best_fit_and_dates_ranges_by_their_use() {
+        for best in [false, true] {
+            let mut pool = Pool { best, ..Pool::default() };
+            pool.add(0x1000_0000, 4096, false);
+            let a = pool.take(2048, false).unwrap();
+            let _b = pool.take(1024, false).unwrap();
+            let c = pool.take(1024, false).unwrap();
+            pool.give(a);
+            pool.give(c);
+            assert_eq!(pool.take(1024, false).unwrap().offset, if best { 3072 } else { 0 });
+        }
+        for tidy in [false, true] {
+            let mut fake = Fake::new();
+            let mut p = Planner::new(512 << 20);
+            p.set_tidy(tidy);
+            let x = 0x4000_0000u64;
+            p.plan(&mut fake, vec![bottom(x, 0xa, vec![tri(57, 6, 30, 10)])], 1);
+            let free = p.pool.free();
+            p.refuse(x, Refusal::Inputs, 20);
+            p.frame(20);
+            assert_eq!(p.pool.free() > free, tidy);
+            assert_eq!(p.window.early, u64::from(tidy));
+            p.frame(20 + KEEP_FRAMES);
+            assert!(p.pool.free() > free && p.held.is_empty());
+        }
+    }
+
+    #[test]
+    fn pool_switches() {
+        assert!(scratch_shared_with(None, true) && scratch_shared_with(Some(" "), true));
+        assert!(!scratch_shared_with(Some("list"), true) && !scratch_shared_with(None, false));
+        assert!(scratch_shared_with(Some("shared"), false));
+        assert!(compact_from(Some("1")) && !compact_from(None) && !compact_from(Some("on")));
+        assert!(tidy_from(Some("tidy")) && !tidy_from(None) && !tidy_from(Some("first")) && !tidy_from(Some("x")));
+        assert_eq!(evict_from(Some("1")), Some(EVICT_FRAMES));
+        assert_eq!(evict_from(Some("3")), Some(EVICT_LEAST));
+        assert_eq!(evict_from(Some("60")), Some(60));
+        assert!(evict_from(None).is_none() && evict_from(Some("off")).is_none() && evict_from(Some("x")).is_none());
+        let p = Planner::new(512 << 20);
+        assert!(!p.compact && !p.tidy && !p.pool.best && p.evict_after.is_none());
     }
 
     /// A top level after bottom levels of its batch, an update of a
@@ -5197,7 +8142,7 @@ mod tests {
     /// The [`Fill`] [`host_tlas`] leaves for a bind of `t` given a stand-in
     /// at `gpu` of `len` bytes now.
     fn fill_of(p: &Planner, t: u64, gpu: u64, len: u64, ordered: bool) -> Fill {
-        Fill { address: t, gpu, len, stretch: false, ordered, view: 0, pending: p.pending(t) }
+        Fill { address: t, gpu, len, stretch: false, ordered, view: 0, pending: p.pending(t), frame: p.now }
     }
 
     /// What a resolve was given, whether later and whether replaced.
@@ -5371,6 +8316,505 @@ mod tests {
         assert_eq!((w.own, w.newer, w.previous, w.none, w.later, w.replaced, w.shifted), (0, 2, 0, 2, 0, 4, 1));
     }
 
+    /// The diner's cutscene (c2, 2026-12-01): the title records the
+    /// tracer's dispatch before its frame's top-level build and submits the
+    /// build list first. The top level named at the record is the frame
+    /// before's, submitted: the bind is left to the submission all the
+    /// same, and given there the frame's own build whatever order it gives
+    /// its instances (while that one is not submitted, the one of the
+    /// record: the tracer runs first). A build of a later frame is not the
+    /// dispatch's. By the record alone (`VICTORY_HOST_RT_RECORD_ORDER=1`,
+    /// or strict): the frame before's at the record, and for a bind left
+    /// to the submission none, as before.
+    #[test]
+    fn a_dispatch_recorded_before_its_frames_build_is_given_that_build() {
+        for (record_order, strict) in [(false, false), (true, false), (false, true)] {
+            let mut fake = Fake::new();
+            let mut p = Planner::new(512 << 20);
+            (p.record_order, p.strict) = (record_order, strict);
+            let (x, y, t) = (0x4000_0000, 0x4100_0000, 0x7000_0000);
+            let one = || vec![tri(57, 6, 3, 3)];
+            p.plan(&mut fake, vec![bottom(x, 0xa, one()), bottom(y, 0xa, one())], 1);
+            let (b2, r2) = recorded(&mut p, &mut fake, vec![top(t, &[instance(x), instance(y)])], 2, LIST_A);
+            r2.submitted();
+            // Frame 3: the dispatch, then the frame's build with one
+            // instance more.
+            p.frame(3);
+            let (gpu, _hold, taken) = deferred(&mut p, &mut fake, t, LIST_B).unwrap();
+            let third = vec![top(t, &[instance(y), instance(x), instance(x)])];
+            if record_order || strict {
+                assert_eq!((gpu, taken), (b2.ops[0].dest, Taken::Now));
+                assert_eq!((p.window.deferred, p.window.deferred_earlier), (0, 0));
+                let fill = Fill { ordered: true, ..fill_of(&p, t, 0x9000_0000, 1 << 20, true) };
+                let (_, r3) = recorded(&mut p, &mut fake, third, 3, LIST_A + 1);
+                r3.submitted();
+                let (r, held) = p.resolve(&fill, LIST_B);
+                assert_eq!(r, res(AtSubmission::None(Miss::Shifted), None, false, true));
+                assert!(held.is_none());
+                assert_eq!((p.window.frames_own, p.window.shifted_by), (0, [1, 0, 0, 0]));
+                assert!(p.frames_line().ends_with("earlier frame's 0, binds given at the submission the build recorded there in their own frame after them 0 (of them as the address's newest submitted, another named there since 0; ordered otherwise than the one at the record, given none before 0); VICTORY_HOST_RT_RECORD_ORDER 1"), "{}", p.frames_line());
+                continue;
+            }
+            let Taken::Deferred(len) = taken else { panic!("left to the submission: {taken:?}") };
+            assert_eq!((p.window.deferred, p.window.deferred_earlier), (1, 1));
+            let fill = fill_of(&p, t, gpu, len, true);
+            assert_eq!((fill.frame, fill.pending.map(|b| b.built)), (3, Some(2)));
+            // No build there yet: the one of the record, named there still.
+            let (r, held) = p.resolve(&fill, LIST_B);
+            assert_eq!(r, res(AtSubmission::Own, Some(b2.ops[0].dest), false, false));
+            drop(held);
+            // The frame's build recorded, not submitted: the tracer's list
+            // runs first, on the one of its record.
+            let (b3, r3) = recorded(&mut p, &mut fake, third, 3, LIST_A + 1);
+            let (r, held) = p.resolve(&fill, LIST_B);
+            assert_eq!(r, res(AtSubmission::Own, Some(b2.ops[0].dest), false, true));
+            drop(held);
+            // Submitted before the tracer's list: the dispatch's own.
+            r3.submitted();
+            let (r, held) = p.resolve(&fill, LIST_B);
+            assert_eq!(r, res(AtSubmission::Frame, Some(b3.ops[0].dest), false, true));
+            drop(held);
+            // Frame 4's build named there, not submitted: frame 3's is the
+            // newest submitted, and the dispatch's own still.
+            let (_, r4) = recorded(&mut p, &mut fake, vec![top(t, &[instance(x)])], 4, LIST_A + 2);
+            let (r, held) = p.resolve(&fill, LIST_B);
+            assert_eq!(r, res(AtSubmission::Frame, Some(b3.ops[0].dest), false, true));
+            drop(held);
+            // Frame 4's submitted: a later frame's build, ordered
+            // otherwise, is not the dispatch's.
+            r4.submitted();
+            let (r, held) = p.resolve(&fill, LIST_B);
+            assert_eq!(r, res(AtSubmission::None(Miss::Shifted), None, false, true));
+            assert!(held.is_none());
+            let w = &p.window;
+            assert_eq!((w.own, w.newer, w.previous, w.none), (2, 2, 0, 1));
+            assert_eq!((w.frames_own, w.frames_own_fell_back, w.frames_own_shifted), (2, 1, 2));
+            assert_eq!(
+                p.frames_line(),
+                "host rt frame builds: dispatches recorded before their frame's top-level build: binds left to the \
+                 submission as the top level named there, submitted, was an earlier frame's 1, binds given at the \
+                 submission the build recorded there in their own frame after them 2 (of them as the address's \
+                 newest submitted, another named there since 1; ordered otherwise than the one at the record, given \
+                 none before 2); VICTORY_HOST_RT_RECORD_ORDER 0"
+            );
+        }
+    }
+
+    /// A dispatch recorded after its frame's build (the cell) is given at
+    /// the record as before, and a build of the next frame submitted
+    /// before its list is not its own frame's.
+    #[test]
+    fn a_dispatch_recorded_after_its_frames_build_is_judged_as_before() {
+        let mut fake = Fake::new();
+        let mut p = Planner::new(512 << 20);
+        let (x, y, t) = (0x4000_0000, 0x4100_0000, 0x7000_0000);
+        let one = || vec![tri(57, 6, 3, 3)];
+        p.plan(&mut fake, vec![bottom(x, 0xa, one()), bottom(y, 0xa, one())], 1);
+        let (b2, r2) = recorded(&mut p, &mut fake, vec![top(t, &[instance(x), instance(y)])], 2, LIST_A);
+        r2.submitted();
+        let (gpu, _hold, taken) = deferred(&mut p, &mut fake, t, LIST_B).unwrap();
+        assert_eq!((gpu, taken), (b2.ops[0].dest, Taken::Now));
+        assert_eq!(p.window.deferred_earlier, 0);
+        // Left to the submission (its build not submitted at the record):
+        // the next frame's build, ordered otherwise, is refused.
+        let fill = fill_of(&p, t, 0x9000_0000, 1 << 20, true);
+        assert_eq!((fill.frame, fill.pending.map(|b| b.built)), (2, Some(2)));
+        let (_, r3) = recorded(&mut p, &mut fake, vec![top(t, &[instance(y), instance(x)])], 3, LIST_A + 1);
+        r3.submitted();
+        let (r, _) = p.resolve(&fill, LIST_B);
+        assert_eq!(r, res(AtSubmission::None(Miss::Shifted), None, false, true));
+        assert_eq!(p.window.frames_own, 0);
+    }
+
+    /// What a spliced view's top levels hold is told by the triangles of
+    /// the bottom levels their instances are given, and those instances'
+    /// masks, flags and translations; an instance given none is left out.
+    #[test]
+    fn a_views_top_levels_are_told_by_their_shape() {
+        let mut fake = Fake::new();
+        let mut p = Planner::new(512 << 20);
+        let (x, y, t) = (0x4000_0000, 0x4100_0000, 0x7000_0000);
+        p.plan(&mut fake, vec![bottom(x, 0xa, vec![tri(57, 6, 6, 4)]), bottom(y, 0xa, vec![tri(57, 6, 3, 3)])], 1);
+        p.note_view(t, 2);
+        let place = |blas: u64, at: [f32; 3], mask: u8, flags: u8| {
+            let mut d = instance(blas);
+            for (row, v) in at.iter().enumerate() {
+                d[row * 16 + 12..row * 16 + 16].copy_from_slice(&v.to_le_bytes());
+            }
+            (d[INSTANCE_MASK], d[INSTANCE_FLAGS]) = (mask, flags);
+            d
+        };
+        let descs = [
+            place(x, [10.4, -20.0, 3.0], 0x01, 0x4),
+            place(y, [-5.0, 7.0, 30.6], 0x03, 0x1),
+            place(0x4f00_0000, [900.0; 3], 0xff, 0xff),
+        ];
+        p.plan(&mut fake, vec![top(t, &descs)], 2);
+        let s = p.window.shapes[2];
+        assert_eq!((s.triangles, s.masks, s.masks_all, s.flags), (3, 0x03, 0x01, 0x5));
+        assert_eq!((s.lo, s.hi), ([-5, -20, 3], [10, 7, 31]));
+        assert_eq!(p.window.shapes[0], ViewShape::default());
+        let line = p.shapes_line();
+        assert!(line.ends_with("; far 3 masks 0x03 (all 0x01) flags 0x05 box -5/-20/3 10/7/31"), "{line}");
+        assert!(line.contains("): near 0 masks 0x00 (all 0x00) flags 0x00 box 0/0/0 0/0/0; field 0 "), "{line}");
+    }
+
+    /// `VICTORY_HOST_RT_RECORD_ORDER`: by the record alone only for `1`.
+    #[test]
+    fn record_order_is_asked_with_1() {
+        assert!(!record_order_from(None));
+        assert!(!record_order_from(Some("")));
+        assert!(!record_order_from(Some("0")));
+        assert!(!record_order_from(Some("on")));
+        assert!(record_order_from(Some("1")));
+        assert!(record_order_from(Some(" 1 ")));
+        assert!(Planner::new(1 << 20).frames_build());
+    }
+
+    /// `VICTORY_HOST_RT_STRICT`: the rules as they were only for `1`.
+    #[test]
+    fn strict_is_asked_with_1() {
+        assert!(!strict_from(None));
+        assert!(!strict_from(Some("")));
+        assert!(!strict_from(Some("0")));
+        assert!(!strict_from(Some("on")));
+        assert!(strict_from(Some(" 1 ")));
+        assert!(!Planner::new(1 << 20).strict);
+    }
+
+    /// The owner's default (ra, 2026-12-01: the submitting thread settles
+    /// every flight, 0 pictures traced of 1,526): the title records its
+    /// next frame's build at the address before this frame's build list is
+    /// submitted, then that list is submitted, then the tracer's. The build
+    /// at the record waits, kept as it was (the bottom level updated since
+    /// goes into new memory), and the tracer's bind is given it at its
+    /// submission as its own, whatever order the next build gives its
+    /// instances. With `VICTORY_HOST_RT_STRICT=1`, as before: let go of
+    /// when the next build was named, and the bind given none.
+    #[test]
+    fn a_build_passed_by_the_next_before_its_submission_is_still_the_dispatchs_own() {
+        for strict in [false, true] {
+            let mut fake = Fake::new();
+            let mut p = Planner::new(512 << 20);
+            p.strict = strict;
+            let (x, y, t) = (0x4000_0000, 0x4100_0000, 0x7000_0000);
+            let one = || vec![tri(57, 6, 3, 3)];
+            let b1 = p.plan(&mut fake, vec![bottom(x, 0xb, one()), bottom(y, 0xa, one())], 1);
+            assert_eq!(p.bind(t, LIST_B).err(), Some(Miss::NeverBuilt));
+            // Frame 2's build, on a list not submitted: the tracer's bind
+            // is left to its list's submission.
+            let (b2, r2) = recorded(&mut p, &mut fake, vec![top(t, &[instance(x), instance(y)])], 2, LIST_A);
+            let own = b2.ops[0].dest;
+            let (gpu, _hold, taken) = deferred(&mut p, &mut fake, t, LIST_B).unwrap();
+            let Taken::Deferred(len) = taken else { panic!("left to the submission: {taken:?}") };
+            let fill = fill_of(&p, t, gpu, len, true);
+            let (t2, x2, y2) = (p.names[&t], p.names[&x], p.names[&y]);
+            // The title records frame 3 first: x updated, t built again
+            // with its instances the other way round.
+            let next = vec![bottom(x, 0x2b, one()), top(t, &[instance(y), instance(x)])];
+            let (b3, _r3) = recorded(&mut p, &mut fake, next, 3, LIST_A + 1);
+            assert_ne!(b3.ops[1].dest, own);
+            assert_eq!(p.structures.contains_key(&t2), !strict);
+            if !strict {
+                // Frame 2's x stays as frame 2's top level read it.
+                assert_ne!(b3.ops[0].dest, b1.ops[0].dest);
+                assert!(p.structures[&x2].valid && p.structures[&t2].valid);
+                assert_eq!(p.waits[&t].iter().map(|g| g.id).collect::<Vec<_>>(), [t2]);
+                // Not submitted yet: not a previous top level, none given.
+                let (r, held) = p.resolve(&fill, LIST_B);
+                assert_eq!(r, res(AtSubmission::None(Miss::NotSubmitted), None, false, true));
+                assert!(held.is_none() && p.goods.is_empty());
+            }
+            // Frame 2's build list is submitted, then the tracer's.
+            r2.submitted();
+            let (r, held) = p.resolve(&fill, LIST_B);
+            if strict {
+                assert_eq!(r, res(AtSubmission::None(Miss::NotSubmitted), None, false, true));
+                assert!(held.is_none() && p.waits.is_empty() && p.goods.is_empty());
+                let w = &p.window;
+                assert_eq!((w.wait_kept, w.wait_promoted, w.fell_back, w.own, w.none), (0, 0, 0, 0, 1));
+                assert!(p.wait_line().ends_with("VICTORY_HOST_RT_STRICT 1"));
+                continue;
+            }
+            assert_eq!(r, res(AtSubmission::Own, Some(own), false, true));
+            let mut held = held.unwrap();
+            let mut ids = std::mem::take(&mut held.ids);
+            ids.sort();
+            let mut kept = vec![t2, x2, y2];
+            kept.sort();
+            assert_eq!(ids, kept);
+            held.ids = ids;
+            assert!(p.pinned(t2) && p.pinned(x2));
+            assert!(p.waits.is_empty());
+            assert_eq!(p.goods[&t].id, t2);
+            let w = &p.window;
+            assert_eq!((w.own, w.newer, w.previous, w.none, w.later, w.replaced), (1, 0, 0, 1, 0, 2));
+            assert_eq!((w.wait_kept, w.wait_promoted, w.wait_gone, w.promoted), (1, 1, [0; WAIT_GONE.len()], 1));
+            assert_eq!((w.fell_back, w.fell_back_own, w.fell_back_age, w.fell_back_oldest), (1, 1, 1, 1));
+            assert_eq!(w.none_by, [0, 1, 0, 0, 0]);
+            let line = p.wait_line();
+            assert!(line.starts_with("host rt wait: top levels kept past their address's next build while not submitted 1 (waiting now 0; became previous once submitted 1; given up: invalid or discarded 0, a third build there first 0, too old 0, at the cap 0, a newer one submitted first 0); binds at their list's submission given the address's newest submitted top level 1 (of them their own build of the record, another named there since 1; its age in frames mean 1.0 most 1); given none there: never built 0, not submitted 1, retired 0, invalid 0, ordered otherwise 0 (of these their own build later in submission order 0; otherwise by: instance count 0, an id or contribution 0, bottom levels' addresses alone 0, no build at the record 0); VICTORY_HOST_RT_STRICT 0"), "{line}");
+            // It is the address's previous top level now, under the rules
+            // of one: a dispatch of another frame that reads which instance
+            // it hit is refused it while the newest build orders its
+            // instances otherwise, one that reads hit or miss is given it,
+            // and past PREVIOUS_FRAMES neither is.
+            assert_eq!(p.bind(t, LIST_B + 1).err(), Some(Miss::Shifted));
+            let given = p.bind_for(t, LIST_B + 1, false, false, None).map(|(gpu, _, taken)| (gpu, taken));
+            assert_eq!(given, Ok((own, Taken::Previous)));
+            p.frame(2 + PREVIOUS_FRAMES + 1);
+            assert_eq!(p.bind_for(t, LIST_B + 1, false, false, None).err(), Some(Miss::NotSubmitted));
+            // The tracer's list reset: what it held is held no more.
+            drop(held);
+            p.frame(2 + PREVIOUS_FRAMES + 1);
+            assert!(!p.pinned(t2) && !p.pinned(x2));
+        }
+    }
+
+    /// What waits is handed out under the rules of any top level: not
+    /// while a bottom level it names is on a list not submitted (and found
+    /// built out of order when its own list is submitted first: invalid,
+    /// let go of), and not one whose list was reset without a submission.
+    #[test]
+    fn a_waiting_top_level_is_not_given_before_its_bottom_levels_or_discarded() {
+        let mut fake = Fake::new();
+        let mut p = Planner::new(512 << 20);
+        let (x, z, t) = (0x4000_0000, 0x4200_0000, 0x7000_0000);
+        let one = || vec![tri(57, 6, 3, 3)];
+        p.plan(&mut fake, vec![bottom(x, 0xa, one())], 1);
+        assert!(p.bind(t, LIST_B).is_err());
+        // Frame 2: z on a list of its own, t (naming z) on another.
+        let (_, rz) = recorded(&mut p, &mut fake, vec![bottom(z, 0xa, one())], 2, LIST_A + 8);
+        let (b2, r2) = recorded(&mut p, &mut fake, vec![top(t, &[instance(z)])], 2, LIST_A);
+        let (gpu, _hold, taken) = deferred(&mut p, &mut fake, t, LIST_B).unwrap();
+        let Taken::Deferred(len) = taken else { panic!("left to the submission") };
+        let fill = fill_of(&p, t, gpu, len, true);
+        let t2 = p.names[&t];
+        let (_, _r3) = recorded(&mut p, &mut fake, vec![top(t, &[instance(x)])], 3, LIST_A + 1);
+        assert_eq!(p.waits[&t].len(), 1);
+        // z's list submitted, t's not: still waiting, none given.
+        rz.submitted();
+        let (r, held) = p.resolve(&fill, LIST_B);
+        assert_eq!(r.given, AtSubmission::None(Miss::NotSubmitted));
+        assert!(held.is_none() && p.waits[&t].len() == 1 && p.goods.is_empty());
+        // Both submitted: given, frame 2's.
+        r2.submitted();
+        let (r, held) = p.resolve(&fill, LIST_B);
+        assert_eq!(r, res(AtSubmission::Own, Some(b2.ops[0].dest), false, true));
+        drop(held);
+
+        // The same with t's list submitted before z's: built from memory
+        // not built yet, invalid, never given.
+        let mut p = Planner::new(512 << 20);
+        p.plan(&mut fake, vec![bottom(x, 0xa, one())], 1);
+        assert!(p.bind(t, LIST_B).is_err());
+        let (_, rz) = recorded(&mut p, &mut fake, vec![bottom(z, 0xa, one())], 2, LIST_A + 8);
+        let (_, r2) = recorded(&mut p, &mut fake, vec![top(t, &[instance(z)])], 2, LIST_A);
+        let (gpu, _hold, taken) = deferred(&mut p, &mut fake, t, LIST_B).unwrap();
+        let Taken::Deferred(len) = taken else { panic!("left to the submission") };
+        let fill = fill_of(&p, t, gpu, len, true);
+        let t2b = p.names[&t];
+        let (_, _r3) = recorded(&mut p, &mut fake, vec![top(t, &[instance(x)])], 3, LIST_A + 1);
+        r2.submitted();
+        rz.submitted();
+        let (r, held) = p.resolve(&fill, LIST_B);
+        assert_eq!(r.given, AtSubmission::None(Miss::NotSubmitted));
+        assert!(held.is_none() && p.waits.is_empty() && p.goods.is_empty());
+        assert_eq!(p.window.late[Refusal::Order as usize], 1);
+        assert_eq!(p.window.wait_gone[WAIT_INVALID], 1);
+        assert!(!p.structures.contains_key(&t2b) && t2 != 0);
+
+        // Its list reset without a submission: discarded, never given.
+        let mut p = Planner::new(512 << 20);
+        p.plan(&mut fake, vec![bottom(x, 0xa, one())], 1);
+        assert!(p.bind(t, LIST_B).is_err());
+        let (_, r2) = recorded(&mut p, &mut fake, vec![top(t, &[instance(x)])], 2, LIST_A);
+        let (gpu, _hold, taken) = deferred(&mut p, &mut fake, t, LIST_B).unwrap();
+        let Taken::Deferred(len) = taken else { panic!("left to the submission") };
+        let fill = fill_of(&p, t, gpu, len, true);
+        let (_, _r3) = recorded(&mut p, &mut fake, vec![top(t, &[instance(x)])], 3, LIST_A + 1);
+        assert_eq!(p.waits[&t].len(), 1);
+        drop(r2);
+        let (r, held) = p.resolve(&fill, LIST_B);
+        assert_eq!(r.given, AtSubmission::None(Miss::NotSubmitted));
+        assert!(held.is_none() && p.waits.is_empty() && p.goods.is_empty());
+        assert_eq!((p.window.late[Refusal::Discarded as usize], p.window.wait_gone[WAIT_INVALID]), (1, 1));
+    }
+
+    /// At most WAIT_MOST wait at an address (the oldest goes at the next
+    /// build), the newest of them submitted is the previous one whatever
+    /// the order their lists are submitted in (an older one submitted
+    /// after it is passed), and one never submitted goes when it is too
+    /// old to be a previous top level.
+    #[test]
+    fn waiting_top_levels_are_few_and_the_newest_submitted_is_the_previous_one() {
+        let mut fake = Fake::new();
+        let mut p = Planner::new(512 << 20);
+        let (x, t) = (0x4000_0000, 0x7000_0000);
+        p.plan(&mut fake, vec![bottom(x, 0xa, vec![tri(57, 6, 3, 3)])], 1);
+        assert!(p.bind(t, LIST_B).is_err());
+        let mut lists = Vec::new();
+        let mut ids = Vec::new();
+        for frame in 2..=5 {
+            let (_, r) = recorded(&mut p, &mut fake, vec![top(t, &[instance(x)])], frame, LIST_A + frame);
+            lists.push(r);
+            ids.push(p.names[&t]);
+            // (asked every frame, as the views do)
+            assert_eq!(p.bind(t, LIST_B).err(), Some(Miss::NotSubmitted));
+        }
+        // Frames 3 and 4 wait, frame 5 is the newest, frame 2 went.
+        assert_eq!(p.waits[&t].iter().map(|g| g.id).collect::<Vec<_>>(), ids[1..3]);
+        assert_eq!(p.fresh[&t].id, ids[3]);
+        assert!(!p.structures.contains_key(&ids[0]));
+        assert_eq!((p.window.wait_kept, p.window.wait_gone[WAIT_MANY]), (3, 1));
+        // Frame 4's list submitted before frame 3's: the previous one, and
+        // frame 3's is passed.
+        lists[2].submitted();
+        let (gpu, hold, previous) = p.bind(t, LIST_B).unwrap();
+        assert!(previous);
+        assert_eq!((gpu, p.goods[&t].id), (p.structures[&ids[2]].gpu, ids[2]));
+        drop(hold);
+        assert!(p.waits.is_empty() && !p.structures.contains_key(&ids[1]));
+        assert_eq!((p.window.wait_promoted, p.window.wait_gone[WAIT_PASSED]), (1, 1));
+        lists[1].submitted();
+        p.frame(5);
+        assert_eq!(p.goods[&t].id, ids[2]);
+        // Frame 5's submitted while named: the previous one, as ever.
+        lists[3].submitted();
+        p.frame(5);
+        assert_eq!(p.goods[&t].id, ids[3]);
+        assert_eq!(p.window.promoted, 2);
+
+        // Never submitted: gone once too old to be given.
+        let (_, _r6) = recorded(&mut p, &mut fake, vec![top(t, &[instance(x)])], 6, LIST_A + 6);
+        assert_eq!(p.bind(t, LIST_B).map(|(_, _, previous)| previous), Ok(true));
+        let (_, _r7) = recorded(&mut p, &mut fake, vec![top(t, &[instance(x)])], 7, LIST_A + 7);
+        let waiting = p.waits[&t][0].id;
+        p.frame(6 + PREVIOUS_FRAMES + STRETCH_FRAMES);
+        assert_eq!(p.waits[&t].len(), 1);
+        p.frame(7 + PREVIOUS_FRAMES + STRETCH_FRAMES);
+        assert!(p.waits.is_empty() && !p.structures.contains_key(&waiting));
+        assert_eq!(p.window.wait_gone[WAIT_OLD], 1);
+    }
+
+    /// At the cap, past the orphan budget, what waits and keeps structures
+    /// named by nothing is given up before the newest top level is.
+    #[test]
+    fn at_the_cap_a_waiting_top_level_goes_before_the_newest() {
+        let mut fake = Fake::new();
+        let mut p = Planner::new(512 << 20);
+        let (x, t) = (0x4000_0000, 0x7000_0000);
+        let one = || vec![tri(57, 6, 3, 3)];
+        p.plan(&mut fake, vec![bottom(x, 0xb, one())], 1);
+        assert!(p.bind(t, LIST_B).is_err());
+        let (_, _r2) = recorded(&mut p, &mut fake, vec![top(t, &[instance(x)])], 2, LIST_A);
+        let (_, _r3) = recorded(&mut p, &mut fake, vec![bottom(x, 0x2b, one()), top(t, &[instance(x)])], 3, LIST_A + 1);
+        let (_, _r4) = recorded(&mut p, &mut fake, vec![bottom(x, 0x2b, one()), top(t, &[instance(x)])], 4, LIST_A + 2);
+        let newest = p.fresh[&t].id;
+        assert_eq!(p.waits[&t].len(), 2);
+        // Frame 2's and frame 3's top levels and their x: named by nothing.
+        assert_eq!(p.structures.values().filter(|s| s.orphan).count(), 4);
+        p.shed();
+        p.shed();
+        assert!(p.waits.is_empty());
+        assert_eq!((p.window.wait_gone[WAIT_CAP], p.window.shed), (2, 2));
+        assert_eq!(p.fresh[&t].id, newest);
+        assert!(p.structures.values().all(|s| !s.orphan));
+        // The newest keeps nothing named by nothing: it stays.
+        p.shed();
+        assert_eq!((p.fresh[&t].id, p.window.shed), (newest, 2));
+    }
+
+    /// At the cap, past the orphan budget, the newest top level of an
+    /// address a dispatch asked for lately is given up last, and with it
+    /// the bottom levels kept only for it: it is left invalid and the bind
+    /// left to its list's submission is given none there (m89x, Series X).
+    /// With [`Planner::spare`] it is spared (counted), and that bind is
+    /// given it as its own; once no dispatch asked for the address within
+    /// [`PREVIOUS_FRAMES`] it goes as before.
+    #[test]
+    fn at_the_cap_the_newest_top_level_a_view_asked_for_is_spared_with_the_switch() {
+        assert_eq!([None, Some("1"), Some(" 1"), Some("0"), Some("on")].map(spare_from), [false, true, true, false, false]);
+        for spare in [false, true] {
+            let mut fake = Fake::new();
+            let mut p = Planner::new(512 << 20);
+            p.spare = spare;
+            let (x, t) = (0x4000_0000, 0x7000_0000);
+            let one = || vec![tri(57, 6, 3, 3)];
+            p.plan(&mut fake, vec![bottom(x, 0xb, one())], 1);
+            assert!(p.bind(t, LIST_B).is_err());
+            // Frame 2's top level, named at a dispatch's record while its
+            // list is not submitted: left to the submission.
+            let (_, r2) = recorded(&mut p, &mut fake, vec![top(t, &[instance(x)])], 2, LIST_A);
+            p.frame(2);
+            let (gpu, _hold, taken) = p.bind_for(t, LIST_B, false, true, Some(&mut fake)).unwrap();
+            let Taken::Deferred(len) = taken else { panic!("{taken:?}") };
+            let newest = p.fresh[&t].id;
+            let fill = Fill { address: t, gpu, len, stretch: false, ordered: true, view: 0, pending: p.pending(t), frame: 2 };
+            // The title builds x again (the next frame's refit, recorded
+            // before the tracer's list is submitted): the one frame 2's top
+            // level names is kept only for it.
+            let (_, _r3) = recorded(&mut p, &mut fake, vec![bottom(x, 0xb, one())], 3, LIST_A + 1);
+            assert_eq!(p.structures.values().filter(|s| s.orphan).count(), 1);
+            p.shed();
+            if spare {
+                assert_eq!((p.window.shed, p.window.spared, p.window.shed_by), (0, 1, [0; 3]));
+                assert!(p.structures[&newest].valid);
+            } else {
+                assert_eq!((p.window.shed, p.window.shed_by, p.window.shed_asked), (1, [0, 0, 1], 1));
+                assert_eq!((p.window.shed_freed, p.window.shed_invalidated), (1, 1));
+                assert!(!p.structures[&newest].valid);
+            }
+            r2.submitted();
+            let (r, _) = p.resolve(&fill, LIST_B);
+            if spare {
+                assert_eq!(r.given, AtSubmission::Own);
+            } else {
+                assert_eq!(r.given, AtSubmission::None(Miss::Invalid));
+            }
+            let line = p.shed_line();
+            assert!(line.starts_with("host rt shed: at the cap past the orphan budget (64 MiB) given up: previous top levels 0, waiting 0, newest "), "{line}");
+            assert!(line.ends_with(&format!("VICTORY_HOST_RT_SPARE {}", u8::from(spare))), "{line}");
+            // No dispatch asks for it: given up as before.
+            if spare {
+                p.frame(3 + PREVIOUS_FRAMES);
+                p.shed();
+                assert_eq!((p.window.shed_by, p.window.shed_asked), ([1, 0, 0], 0), "the previous one, not asked lately");
+            }
+        }
+    }
+
+    /// A bind given none at its submission as a top level orders its
+    /// instances otherwise is counted by how the two differ: the number of
+    /// instances, an id or contribution, or the bottom levels' addresses
+    /// alone.
+    #[test]
+    fn binds_refused_for_the_instance_order_are_counted_by_how_it_differs() {
+        let mut fake = Fake::new();
+        let mut p = Planner::new(512 << 20);
+        let (x, y, t) = (0x4000_0000, 0x4100_0000, 0x7000_0000);
+        let one = || vec![tri(57, 6, 3, 3)];
+        let first = vec![bottom(x, 0xa, one()), bottom(y, 0xa, one()), top(t, &[instance(x), instance(y)])];
+        let (_, r1) = recorded(&mut p, &mut fake, first, 1, LIST_A);
+        assert!(p.bind(t, LIST_B).is_err());
+        r1.submitted();
+        p.frame(2);
+        let mut other = instance(x);
+        other[52..56].copy_from_slice(&3u32.to_le_bytes());
+        let cases = [vec![instance(y), instance(x)], vec![other, instance(y)], vec![instance(x)]];
+        for (n, instances) in cases.iter().enumerate() {
+            let (_, _r) = recorded(&mut p, &mut fake, vec![top(t, instances)], 2, LIST_A + 1 + n as u64);
+            let (gpu, _hold, taken) = deferred(&mut p, &mut fake, t, LIST_B + 1).unwrap();
+            let Taken::Deferred(len) = taken else { panic!("left to the submission") };
+            let (r, _) = p.resolve(&fill_of(&p, t, gpu, len, true), LIST_B + 1);
+            assert_eq!(r.given, AtSubmission::None(Miss::Shifted), "case {n}");
+        }
+        // (addresses alone, an id or contribution, the count)
+        assert_eq!(p.window.shifted_by, [1, 1, 1, 0]);
+        assert_eq!((p.window.none_by, p.window.shifted_later), ([0, 0, 0, 0, 3], 3));
+        assert!(p.wait_line().contains("ordered otherwise 3 (of these their own build later in submission order 3; otherwise by: instance count 1, an id or contribution 1, bottom levels' addresses alone 1, no build at the record 0)"));
+    }
+
     /// One stand-in per address, used again while large enough; a top
     /// level too large for it gets a new one at the next record (the old
     /// one's memory comes back KEEP_FRAMES after, once no list holds it),
@@ -5385,6 +8829,7 @@ mod tests {
             ordered: true,
             view,
             pending: None,
+            frame: 0,
         };
         let fills = [fill(0x9000_0000, 0), fill(0x9100_0000, 1), fill(0x9000_0000, 3), fill(0x9000_0000, 0)];
         assert_eq!(same_stand_in(&fills), [None, None, Some(0), Some(0)]);
@@ -5428,5 +8873,1615 @@ mod tests {
         // Not asked for in STALE_FRAMES: let go of.
         p.frame(3 + STALE_FRAMES);
         assert!(p.stand_ins.is_empty());
+    }
+
+    /// `VICTORY_HOST_RT_REFIT` and `VICTORY_HOST_RT_SCRATCH` as read; a
+    /// planner as made records every refit.
+    #[test]
+    fn refit_and_scratch_switches() {
+        assert!(refit_skip_from(None) && refit_skip_from(Some("")) && refit_skip_from(Some(" changed ")));
+        assert!(!refit_skip_from(Some("always")));
+        assert!(refit_skip_from(Some("never")));
+        assert!(!scratch_shared_from(None) && !scratch_shared_from(Some("list")) && !scratch_shared_from(Some("1")));
+        assert!(scratch_shared_from(Some("shared")));
+        let p = Planner::new(512 << 20);
+        assert!(!p.skip_refits && !p.scratch_shared);
+    }
+
+    /// The list of `batch` is submitted: its reads again from `fake`'s
+    /// title memory (no shader writing), then its submission step.
+    fn submitted(p: &Planner, fake: &mut Fake, batch: &Batch, recording: &Recording) {
+        run_checks(&batch.checks, &p.sink, &mut |at, out| fake.read(at, out), &mut |_, _| false);
+        recording.submitted();
+    }
+
+    /// What a structure's stamp says of its last build's reads.
+    fn seen(p: &Planner, address: u64) -> Option<u8> {
+        p.named(address).and_then(|s| s.stamp.as_ref()).map(|stamp| stamp.seen.load(Ordering::Acquire))
+    }
+
+    /// A refit is left out when its structure is a build of the bytes the
+    /// refit would read: built from the same geometries, valid, every range
+    /// read again now holding the bytes of that build's record. Left out,
+    /// it records nothing, uploads nothing, takes no memory and leaves the
+    /// top levels over it valid; when its list is submitted that build's
+    /// reads must be confirmed and its own are done once more: other bytes
+    /// there make the structure doubtful, and count against it.
+    #[test]
+    fn a_refit_that_reads_what_its_structure_was_built_from_is_left_out() {
+        let mut fake = Fake::new();
+        let mut p = Planner::new(512 << 20);
+        p.skip_refits = true;
+        let (x, t) = (0x4000_0000, 0x7000_0000);
+        let vertices: Vec<u8> = (0..120u8).collect();
+        fake.put(VB, vertices.clone());
+        let g = tri(57, 6, 30, 10);
+        // Built: the CPU read the indices (60 bytes); beside, the card
+        // reads the vertices (9 strides and 12 bytes).
+        let (built, r0) = recorded(&mut p, &mut fake, vec![bottom(x, 0xb, vec![g])], 1, LIST_A);
+        assert_eq!(built.checks.len(), 1);
+        assert_eq!(built.checks[0].regions.iter().map(|r| r.len).collect::<Vec<_>>(), [60]);
+        assert_eq!(built.checks[0].beside, [Region::of(VB, &vertices)]);
+        assert!(built.checks[0].stamp.is_some() && !built.checks[0].skipped);
+        assert_eq!(seen(&p, x), Some(PENDING));
+        let (gpu, builds, uploads) = (p.named(x).unwrap().gpu, p.named(x).unwrap().builds, fake.uploads.len());
+        // The next frame's refit, recorded before that list is submitted
+        // (the title's way): the same bytes, left out. A top level after it
+        // names the structure as it is.
+        let (skipped, r1) = recorded(&mut p, &mut fake, vec![bottom(x, 0x2b, vec![g]), top(t, &[instance(x)])], 2, LIST_B);
+        assert_eq!(skipped.ops.len(), 1);
+        let HostInputs::Top { instances, .. } = &skipped.ops[0].inputs else { panic!() };
+        assert_eq!(address_at(instances), gpu);
+        assert_eq!((p.window.refit, p.window.refit_skipped, p.window.skipped_ahead, p.window.skipped_geometries), (0, 1, 1, 1));
+        assert_eq!((p.named(x).unwrap().gpu, p.named(x).unwrap().builds, p.window.refit_unsure), (gpu, builds, 0));
+        // (the top level's instances alone were uploaded)
+        assert_eq!(fake.uploads.len(), uploads + 1);
+        // Its reads again at the submission, against the build's stamp:
+        // the card's first, then the CPU's.
+        assert_eq!(skipped.checks.len(), 1);
+        assert!(skipped.checks[0].skipped && skipped.checks[0].stamp.is_some());
+        assert_eq!(skipped.checks[0].regions.iter().map(|r| (r.address, r.len)).collect::<Vec<_>>(), [(VB, 120), (IB, 60)]);
+        assert_eq!((skipped.checks[0].id, skipped.checks[0].build), (p.names[&x], builds));
+        // The build's list is submitted (its reads confirmed), then the
+        // refit's: nothing found.
+        submitted(&p, &mut fake, &built, &r0);
+        assert_eq!(seen(&p, x), Some(HELD));
+        submitted(&p, &mut fake, &skipped, &r1);
+        p.frame(3);
+        assert_eq!((p.window.stamps_held, p.window.skips_late, p.window.late), (1, 0, [0; REFUSALS.len()]));
+        assert!(p.named_tlas(t).is_some() && p.named(x).unwrap().valid);
+        // Left out again in the next frame (not ahead of anything now):
+        // the top level stays valid, and a list that traces it is given
+        // it; held by that list, the structure still takes no new memory.
+        let (hold_gpu, hold, _) = p.bind(t, LIST_A).unwrap();
+        let structures = p.structures.len();
+        let (skipped, r3) = recorded(&mut p, &mut fake, vec![Build { source: x, ..bottom(x, 0x2b, vec![g]) }], 3, LIST_B);
+        assert!(skipped.ops.is_empty() && skipped.checks.len() == 1);
+        assert_eq!((p.window.refit_skipped, p.window.skipped_ahead, p.window.invalidated, p.window.orphaned), (2, 1, 0, 0));
+        assert_eq!((p.structures.len(), p.named(x).unwrap().gpu), (structures, gpu));
+        assert_eq!(p.bind(t, LIST_A).map(|b| b.0).ok(), Some(hold_gpu));
+        drop(hold);
+        submitted(&p, &mut fake, &skipped, &r3);
+        // Other geometries than it was built from (a vertex less), or
+        // another dest than the one that names it: recorded.
+        let (other, r4) = recorded(&mut p, &mut fake, vec![bottom(x, 0x2b, vec![tri(57, 6, 30, 9)])], 4, LIST_A);
+        assert_eq!((other.ops.len(), p.window.refit_skipped, p.window.refit_moved), (1, 2, 0));
+        submitted(&p, &mut fake, &other, &r4);
+        let (back, r5) = recorded(&mut p, &mut fake, vec![bottom(x, 0x2b, vec![g])], 4, LIST_A);
+        assert_eq!(back.ops.len(), 1);
+        submitted(&p, &mut fake, &back, &r5);
+        let y = 0x4001_0000;
+        let (moved, r6) = recorded(&mut p, &mut fake, vec![Build { source: x, ..bottom(y, 0x2b, vec![g]) }], 5, LIST_A);
+        assert_eq!((moved.ops.len(), p.window.refit_skipped, p.window.refit_unsure), (1, 2, 0));
+        submitted(&p, &mut fake, &moved, &r6);
+        // The title wrote a vertex: recorded, counted.
+        let mut other_bytes = vertices.clone();
+        other_bytes[119] ^= 1;
+        fake.put(VB, other_bytes.clone());
+        let (updated, r7) = recorded(&mut p, &mut fake, vec![bottom(x, 0x2b, vec![g])], 6, LIST_B);
+        assert_eq!(updated.ops[0].flags & PERFORM_UPDATE, PERFORM_UPDATE);
+        assert_eq!((p.window.refit_skipped, p.window.refit_moved), (2, 1));
+        submitted(&p, &mut fake, &updated, &r7);
+        p.frame(7);
+        // Left out, and then the title writes before the list is
+        // submitted: found there, the structure is doubtful (it should
+        // have been refit) and the worse for it.
+        let (skipped, r8) = recorded(&mut p, &mut fake, vec![bottom(x, 0x2b, vec![g])], 7, LIST_B);
+        assert!(skipped.ops.is_empty());
+        assert_eq!(p.window.refit_skipped, 3);
+        fake.put(VB, vertices.clone());
+        submitted(&p, &mut fake, &skipped, &r8);
+        assert!(p.named(x).unwrap().valid);
+        p.frame(8);
+        assert_eq!((p.window.skips_late, p.window.late[Refusal::Changed as usize]), (1, 1));
+        assert!(!p.named(x).unwrap().valid);
+        assert_eq!(p.named(x).unwrap().doubts, 1);
+        // Doubtful: its next refit is recorded, and valid.
+        let (again, r9) = recorded(&mut p, &mut fake, vec![bottom(x, 0x2b, vec![g])], 8, LIST_B);
+        assert_eq!(again.ops[0].flags & PERFORM_UPDATE, PERFORM_UPDATE);
+        assert!(p.named(x).unwrap().valid);
+        assert_eq!((p.window.refit_skipped, p.window.refit_unsure), (3, 1));
+        // Once wrong, no refit of it is left out ahead of its last build's
+        // submission any more: recorded.
+        let (ahead, r10) = recorded(&mut p, &mut fake, vec![bottom(x, 0x2b, vec![g])], 8, LIST_A);
+        assert_eq!((ahead.ops.len(), p.window.refit_skipped, p.window.refit_unsure), (1, 3, 2));
+        submitted(&p, &mut fake, &again, &r9);
+        submitted(&p, &mut fake, &ahead, &r10);
+        p.frame(9);
+        // That build submitted and its reads confirmed: left out.
+        let (skipped, r11) = recorded(&mut p, &mut fake, vec![bottom(x, 0x2b, vec![g])], 9, LIST_B);
+        assert!(skipped.ops.is_empty());
+        assert_eq!((p.window.refit_skipped, p.window.skipped_ahead), (4, 1));
+        // Wrong a second time: none is left out again, whatever is
+        // confirmed.
+        fake.put(VB, other_bytes.clone());
+        submitted(&p, &mut fake, &skipped, &r11);
+        p.frame(10);
+        assert_eq!((p.window.skips_late, p.named(x).unwrap().doubts), (2, 2));
+        let (real, r12) = recorded(&mut p, &mut fake, vec![bottom(x, 0x2b, vec![g])], 10, LIST_B);
+        assert_eq!((real.ops.len(), p.window.refit_unsure), (1, 3));
+        submitted(&p, &mut fake, &real, &r12);
+        p.frame(11);
+        assert_eq!(seen(&p, x), Some(HELD));
+        let (never, _r13) = recorded(&mut p, &mut fake, vec![bottom(x, 0x2b, vec![g])], 11, LIST_B);
+        assert_eq!((never.ops.len(), p.window.refit_skipped, p.window.refit_unsure), (1, 4, 4));
+        // A structure built anew at the address is no better thought of.
+        let (anew, _r14) = recorded(&mut p, &mut fake, vec![bottom(x, 0xb, vec![tri(57, 6, 30, 9)])], 12, LIST_B);
+        assert_eq!((anew.ops.len(), p.named(x).unwrap().doubts), (1, 2));
+        let line = p.line();
+        assert!(
+            line.contains(
+                "; refits left out as they read what their structure was built from 4 (4 geometries not unpacked), \
+                 recorded as they read other bytes 1 or as their structure's last build is not to be gone by 4, "
+            ),
+            "{line}"
+        );
+        assert!(
+            line.contains(
+                "left out before that build's reads were confirmed 1, left out and found wrong at their submission 2 \
+                 (structures the worse for it 1), builds whose reads were confirmed there 8, updatable builds with no \
+                 record of their reads: the card wrote there 0 unreadable 0 (VICTORY_HOST_RT_REFIT changed); of the pool free "
+            ),
+            "{line}"
+        );
+        assert!(line.contains("late changed 2;"), "{line}");
+        assert!(line.contains("; build scratch in 0 buffers (VICTORY_HOST_RT_SCRATCH list); held by tracing lists 0 structures"), "{line}");
+    }
+
+    /// A refit left out ahead of its structure's last build's submission
+    /// stands only if that build's reads are confirmed there, before the
+    /// refit's own list is submitted: the title wrote between that build's
+    /// record and its submission (the card read other bytes than the
+    /// stamp's), or the refit's list is submitted first, and the structure
+    /// is doubtful ("unconfirmed").
+    #[test]
+    fn a_refit_left_out_ahead_asks_for_its_structures_build_to_be_confirmed() {
+        let (x, g) = (0x4000_0000, tri(57, 6, 30, 10));
+        let vertices: Vec<u8> = (0..120u8).collect();
+        for first in [false, true] {
+            let mut fake = Fake::new();
+            fake.put(VB, vertices.clone());
+            let mut p = Planner::new(512 << 20);
+            p.skip_refits = true;
+            let (built, r0) = recorded(&mut p, &mut fake, vec![bottom(x, 0xb, vec![g])], 1, LIST_A);
+            let (skipped, r1) = recorded(&mut p, &mut fake, vec![bottom(x, 0x2b, vec![g])], 2, LIST_B);
+            assert!(skipped.ops.is_empty());
+            assert_eq!((p.window.refit_skipped, p.window.skipped_ahead), (1, 1));
+            if first {
+                // The refit's list first: the build's reads are not
+                // confirmed yet.
+                submitted(&p, &mut fake, &skipped, &r1);
+                submitted(&p, &mut fake, &built, &r0);
+                assert_eq!(seen(&p, x), Some(HELD));
+            } else {
+                // Other vertices when the build's list is submitted, the
+                // first again when the refit's is.
+                fake.put(VB, vec![7; 120]);
+                submitted(&p, &mut fake, &built, &r0);
+                assert_eq!(seen(&p, x), Some(FAILED));
+                fake.put(VB, vertices.clone());
+                submitted(&p, &mut fake, &skipped, &r1);
+            }
+            p.frame(3);
+            assert_eq!((p.window.late[Refusal::Unconfirmed as usize], p.window.skips_late), (1, 1));
+            assert_eq!(p.window.late.iter().sum::<u64>(), 1);
+            assert!(!p.named(x).unwrap().valid);
+            assert_eq!(p.named(x).unwrap().doubts, 1);
+            assert!(p.line().contains("late unconfirmed 1;"));
+            // Its next refit is recorded and valid.
+            let (refit, _r) = recorded(&mut p, &mut fake, vec![bottom(x, 0x2b, vec![g])], 3, LIST_B);
+            assert_eq!((refit.ops.len(), p.window.refit, p.window.refit_skipped), (1, 1, 0));
+            assert!(p.named(x).unwrap().valid);
+        }
+        // A build on a list reset without a submission: its structure
+        // holds nothing of it, and nothing is left out against it.
+        let mut fake = Fake::new();
+        fake.put(VB, vertices.clone());
+        let mut p = Planner::new(512 << 20);
+        p.skip_refits = true;
+        let (_, r0) = recorded(&mut p, &mut fake, vec![bottom(x, 0xb, vec![g])], 1, LIST_A);
+        drop(r0);
+        let (refit, _r) = recorded(&mut p, &mut fake, vec![bottom(x, 0x2b, vec![g])], 2, LIST_B);
+        assert_eq!((refit.ops.len(), p.window.refit_skipped, p.window.refit_unsure), (1, 0, 1));
+    }
+
+    /// No stamp, so no refit left out: where the card ever wrote what it
+    /// reads (shaders skin the vertices: title memory does not hold what
+    /// the list reads), where title memory cannot be read, for a structure
+    /// that takes no update, and without the switch. A build whose list
+    /// finds other bytes beside its own reads at its submission, or shaders
+    /// writing there, stays as valid as it was (the card read its copy in
+    /// order): only its refits are recorded.
+    #[test]
+    fn refits_are_recorded_where_title_memory_does_not_tell_what_the_card_read() {
+        let (x, g) = (0x4000_0000, tri(57, 6, 30, 10));
+        let vertices: Vec<u8> = (0..120u8).collect();
+        let refit_after = |p: &mut Planner, fake: &mut Fake, g: TitleGeometry| {
+            let (built, r) = recorded(p, fake, vec![bottom(x, 0xb, vec![g])], 1, LIST_A);
+            submitted(p, fake, &built, &r);
+            p.frame(2);
+            let (refit, r) = recorded(p, fake, vec![bottom(x, 0x2b, vec![g])], 2, LIST_B);
+            r.submitted();
+            (built, refit)
+        };
+        // The card wrote some of the vertices on its side.
+        let mut fake = Fake::new();
+        fake.put(VB, vertices.clone());
+        fake.card_wrote.push((VB + 119, 1));
+        let mut p = Planner::new(512 << 20);
+        p.skip_refits = true;
+        let (built, refit) = refit_after(&mut p, &mut fake, g);
+        assert!(built.checks[0].stamp.is_none() && built.checks[0].beside.is_empty());
+        assert_eq!((refit.ops.len(), p.window.refit, p.window.refit_skipped), (1, 1, 0));
+        assert_eq!((p.window.unstamped_written, p.window.unstamped_unreadable, p.window.stamp_read), (2, 0, 0));
+        // Written there only after the build's reads were confirmed.
+        let mut fake = Fake::new();
+        fake.put(VB, vertices.clone());
+        let mut p = Planner::new(512 << 20);
+        p.skip_refits = true;
+        let (built, r) = recorded(&mut p, &mut fake, vec![bottom(x, 0xb, vec![g])], 1, LIST_A);
+        submitted(&p, &mut fake, &built, &r);
+        p.frame(2);
+        fake.card_wrote.push((VB, 4));
+        let (refit, _r) = recorded(&mut p, &mut fake, vec![bottom(x, 0x2b, vec![g])], 2, LIST_B);
+        assert_eq!((refit.ops.len(), p.window.refit_skipped, p.window.refit_moved, p.window.unstamped_written), (1, 0, 1, 1));
+        // Vertices the CPU cannot read (the card has a copy of them, as of
+        // any title memory below 4 GiB here; the fake's title memory holds
+        // none there).
+        let mut fake = Fake::new();
+        let mut p = Planner::new(512 << 20);
+        p.skip_refits = true;
+        let far = TitleGeometry { vertex_buffer: 0x90_0000, ..g };
+        assert!(!fake.read(far.vertex_buffer, &mut [0; 120]));
+        let (built, refit) = refit_after(&mut p, &mut fake, far);
+        assert!(built.checks[0].stamp.is_none());
+        assert_eq!((refit.ops.len(), p.window.refit_skipped, p.window.unstamped_unreadable), (1, 0, 2));
+        // The title wrote the vertices between the record and the
+        // submission, or shaders write them then: not confirmed, no late
+        // refusal, valid; a refit after it is recorded though it reads the
+        // bytes of the record again.
+        for shaders in [false, true] {
+            let mut fake = Fake::new();
+            fake.put(VB, vertices.clone());
+            let mut p = Planner::new(512 << 20);
+            p.skip_refits = true;
+            let (built, r) = recorded(&mut p, &mut fake, vec![bottom(x, 0xb, vec![g])], 1, LIST_A);
+            assert!(built.checks[0].stamp.is_some());
+            if !shaders {
+                fake.put(VB, vec![7; 120]);
+            }
+            run_checks(&built.checks, &p.sink, &mut |at, out| fake.read(at, out), &mut |at, _| shaders && at == VB);
+            r.submitted();
+            p.frame(2);
+            assert_eq!((p.window.stamps_held, p.window.late), (0, [0; REFUSALS.len()]));
+            assert_eq!(seen(&p, x), Some(FAILED));
+            assert!(p.named(x).unwrap().valid);
+            fake.put(VB, vertices.clone());
+            let (refit, _r) = recorded(&mut p, &mut fake, vec![bottom(x, 0x2b, vec![g])], 2, LIST_B);
+            assert_eq!((refit.ops.len(), p.window.refit, p.window.refit_skipped, p.window.refit_unsure), (1, 1, 0, 1));
+        }
+        // A structure built to take no update has no stamp (its refits are
+        // builds), and without the switch nothing is read for one.
+        let mut fake = Fake::new();
+        fake.put(VB, vertices.clone());
+        let mut p = Planner::new(512 << 20);
+        p.skip_refits = true;
+        let (built, _r) = recorded(&mut p, &mut fake, vec![bottom(x, 0xa, vec![g])], 1, LIST_A);
+        assert!(built.checks[0].stamp.is_none() && p.named(x).unwrap().stamp.is_none());
+        let mut p = Planner::new(512 << 20);
+        let (built, refit) = refit_after(&mut p, &mut fake, g);
+        assert!(built.checks[0].stamp.is_none() && built.checks[0].beside.is_empty());
+        assert_eq!((refit.ops.len(), refit.checks[0].skipped), (1, false));
+        assert_eq!((p.window.refit, p.window.refit_skipped, p.window.stamp_read, p.window.stamps_held), (1, 0, 0, 0));
+        assert!(p.line().contains("(VICTORY_HOST_RT_REFIT always)"));
+    }
+
+    /// Ranges are read as one where they overlap or lie at most
+    /// [`SPAN_GAP`] bytes apart.
+    #[test]
+    fn near_ranges_are_one() {
+        assert_eq!(near_ranges(vec![(500, 10), (100, 8), (112, 20), (132, 6), (100, 8)]), [(100, 38), (500, 10)]);
+        assert_eq!(near_ranges(vec![(0, 10), (10 + SPAN_GAP, 1), (12 + 2 * SPAN_GAP, 1)]), [(0, 11 + SPAN_GAP), (12 + 2 * SPAN_GAP, 1)]);
+        assert_eq!(near_ranges(vec![(0, 100), (10, 5)]), [(0, 100)]);
+        // Not past the most one read takes.
+        assert_eq!(near_ranges(vec![(0, MOST_READ), (MOST_READ, 1)]), [(0, MOST_READ), (MOST_READ, 1)]);
+        assert!(near_ranges(Vec::new()).is_empty());
+    }
+
+    /// What the stamp holds beside the vertices: a geometry's transform
+    /// (48 bytes the card reads), and for packed geometry what the CPU
+    /// read, a meshlet buffer's header, table and indices as one span (read
+    /// once more for it). A transform the title moved is a refit recorded.
+    #[test]
+    fn a_stamp_holds_transforms_and_what_the_cpu_read() {
+        let mut fake = Fake::new();
+        let mut p = Planner::new(512 << 20);
+        p.skip_refits = true;
+        let (x, y, matrix) = (0x4000_0000, 0x4001_0000, 0x50_0000);
+        fake.put(VB, vec![3; 120]);
+        fake.put(matrix, vec![1; 48]);
+        let g = TitleGeometry { transform: matrix, ..tri(57, 6, 30, 10) };
+        let vb = 0x30_0020;
+        let mut bytes = block([0.0; 3], 2, [1.0; 3]);
+        for v in [packed(1, 2, 3), packed(4, 5, 6), packed(7, 8, 9)] {
+            bytes.extend(dwords(&v));
+        }
+        fake.put(vb - BLOCK, bytes);
+        let ib = 0x40_0000;
+        fake.put(ib, meshlets(&[[0, 0, 0, 0]], &[word([2, 1, 0], 0)], 0, 0, &[0, 1, 2]));
+        let q = TitleGeometry { vertex_buffer: vb, index_buffer: ib, vertex_stride: 8, ..tri(MESHLETS, QUANTIZED, 3, 3) };
+        let plain = TitleGeometry { vertex_buffer: vb, index_buffer: 0, vertex_stride: 8, ..tri(0, QUANTIZED, 0, 3) };
+        let z = 0x4002_0000;
+        let all = |flags| vec![bottom(x, flags, vec![g]), bottom(y, flags, vec![q]), bottom(z, flags, vec![plain])];
+        let (built, r) = recorded(&mut p, &mut fake, all(0xb), 1, LIST_A);
+        let places = |regions: &[Region]| regions.iter().map(|r| (r.address, r.len)).collect::<Vec<_>>();
+        assert_eq!(places(&built.checks[0].beside), [(VB, 120), (matrix, 48)]);
+        // The block and vertices; the meshlets' header, table and indices,
+        // and beside them the buffer whole.
+        assert_eq!(places(&built.checks[1].regions), [(vb - BLOCK, 56), (ib, 8), (ib + 12, 20), (ib + 32, 6)]);
+        assert_eq!(places(&built.checks[1].beside), [(ib, 38)]);
+        assert!(built.checks[2].stamp.is_some() && built.checks[2].beside.is_empty());
+        assert_eq!(places(&built.checks[2].regions), [(vb - BLOCK, 56)]);
+        submitted(&p, &mut fake, &built, &r);
+        p.frame(2);
+        assert_eq!(p.window.stamps_held, 3);
+        let (uploads, staged) = (fake.uploads.len(), p.window.staged);
+        let (skipped, r) = recorded(&mut p, &mut fake, all(0x2b), 2, LIST_B);
+        assert!(skipped.ops.is_empty() && skipped.built.is_empty());
+        assert_eq!((p.window.refit_skipped, p.window.quantized, p.window.meshlets), (3, 2, 1));
+        assert_eq!((fake.uploads.len(), p.window.staged), (uploads, staged));
+        assert_eq!(places(&skipped.checks[1].regions), [(vb - BLOCK, 56), (ib, 38)]);
+        submitted(&p, &mut fake, &skipped, &r);
+        // A byte between the meshlets' header and their table (unread by
+        // the builder) is in the span: its refit is recorded, nothing is
+        // doubtful.
+        let mut buffer = meshlets(&[[0, 0, 0, 0]], &[word([2, 1, 0], 0)], 0, 0, &[0, 1, 2]);
+        buffer[9] ^= 1;
+        fake.put(ib, buffer);
+        let (moved, r) = recorded(&mut p, &mut fake, vec![bottom(y, 0x2b, vec![q])], 2, LIST_B);
+        assert_eq!((moved.ops.len(), p.window.refit, p.window.refit_moved), (1, 1, 1));
+        submitted(&p, &mut fake, &moved, &r);
+        p.frame(3);
+        (p.window.refit, p.window.refit_moved, p.window.refit_skipped) = (0, 0, 0);
+        fake.put(matrix, vec![2; 48]);
+        let (moved, _r) = recorded(&mut p, &mut fake, all(0x2b), 3, LIST_B);
+        assert_eq!((moved.ops.len(), p.window.refit, p.window.refit_skipped, p.window.refit_moved), (1, 1, 2, 1));
+        assert_eq!(p.window.late, [0; REFUSALS.len()]);
+    }
+
+    /// What the card holds at a host GPU address in [`Card`]: the build
+    /// `build` of the structure `id`, written by the `serial`th op run, and
+    /// what it read: a top level's bottom levels (address and the serial of
+    /// what was there), nothing for a bottom level; `None` for a top level
+    /// that read an instance's bottom level in memory nothing was built in.
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    struct OnCard {
+        id: u64,
+        build: u64,
+        serial: u64,
+        read: Option<Vec<(u64, u64)>>,
+        /// Its bytes: what overlaps them is written over.
+        len: u64,
+    }
+
+    /// The card as the lists submitted so far leave it: the ops run in
+    /// submission order, each list's prelude before its own.
+    #[derive(Default)]
+    struct Card {
+        at: HashMap<u64, OnCard>,
+        serial: u64,
+    }
+
+    impl Card {
+        /// `len` bytes at `at` are written: what lay there or overlaps them
+        /// is no more.
+        fn clear(&mut self, at: u64, len: u64) {
+            self.at.retain(|&a, c| a == at || a + c.len.max(1) <= at || at + len.max(1) <= a);
+        }
+
+        /// The op `op`, the build `built` of a structure of `len` bytes, runs.
+        fn run(&mut self, op: &Op, built: (u64, u64), len: u64) {
+            self.clear(op.dest, len);
+            self.serial += 1;
+            let whole = |c: &&OnCard| c.read.is_some();
+            let read = match &op.inputs {
+                HostInputs::Top { instances, .. } => instances
+                    .chunks_exact(INSTANCE)
+                    .map(address_at)
+                    .filter(|&a| a != 0)
+                    .map(|a| self.at.get(&a).filter(whole).map(|c| (a, c.serial)))
+                    .collect(),
+                // (an update's source built before it is the title's own
+                // order to keep: its lists name both)
+                HostInputs::Bottom(_) => Some(Vec::new()),
+            };
+            self.at.insert(op.dest, OnCard { id: built.0, build: built.1, serial: self.serial, read, len });
+        }
+
+        /// A compacting copy runs: whole if its source holds the build it
+        /// was planned for, built whole.
+        fn copy(&mut self, c: &CompactCopy) {
+            let whole = self.at.get(&c.source).is_some_and(|s| (s.id, s.build) == c.from && s.read.is_some());
+            self.clear(c.dest, c.len);
+            self.serial += 1;
+            let read = whole.then(Vec::new);
+            self.at.insert(c.dest, OnCard { id: c.built.0, build: c.built.1, serial: self.serial, read, len: c.len });
+        }
+
+        /// A stand-in at `gpu` filled in a prelude: a clone of what is at
+        /// `source`, or an empty top level.
+        fn fill(&mut self, gpu: u64, len: u64, source: Option<u64>) {
+            self.clear(gpu, len);
+            self.serial += 1;
+            let clone = match source {
+                Some(s) => self.at.get(&s).cloned(),
+                None => Some(OnCard { id: 0, build: 0, serial: self.serial, read: Some(Vec::new()), len }),
+            };
+            match clone {
+                Some(c) => self.at.insert(gpu, OnCard { len, ..c }),
+                None => self.at.remove(&gpu),
+            };
+        }
+
+        /// Whether a ray traced now in the top level at `gpu` walks only
+        /// memory built whole: the build `want` of a structure if one is
+        /// asked, built from bottom levels built before it and not written
+        /// since. Else what is wrong.
+        fn traced(&self, gpu: u64, want: Option<(u64, u64)>) -> Result<(), String> {
+            let c = self.at.get(&gpu).ok_or("nothing was built there")?;
+            if want.is_some_and(|w| w != (c.id, c.build)) {
+                return Err(format!("the build {:?} is there, not {want:?}", (c.id, c.build)));
+            }
+            let read = c.read.as_ref().ok_or("it read a bottom level not built yet")?;
+            for &(a, serial) in read {
+                match self.at.get(&a) {
+                    Some(b) if b.serial == serial && b.read.is_some() => {}
+                    other => return Err(format!("its bottom level at {a:#x} was written since: {other:?}")),
+                }
+            }
+            Ok(())
+        }
+    }
+
+    /// One of the title's lists in [`what_a_tracer_is_given_is_built_whole_on_the_card`]:
+    /// its steps in the order recorded, the title addresses its builds write
+    /// (each with its place among all the builds recorded, and whether it is
+    /// a bottom level's), the binds left to its submission, what it holds,
+    /// and the frame it was submitted in.
+    struct Listed {
+        recording: u64,
+        frame: u64,
+        steps: Vec<Step>,
+        writes: Vec<(u64, u64, bool)>,
+        fills: Vec<Fill>,
+        /// Per fill: the frame of its dispatch and how many top-level
+        /// builds the title had recorded by then ([`TopLog`]).
+        dispatched: Vec<(u64, usize)>,
+        holds: Vec<Hold>,
+        submitted: Option<u64>,
+        /// The geometry records given beside the top levels its dispatches
+        /// were given at their record ([`georecord_for`]): their GPU
+        /// addresses and bytes, read by the list until it is reset.
+        records: Vec<(u64, Arc<[u8]>)>,
+    }
+
+    /// The title's top-level builds in the order recorded: the structure's
+    /// id and build, and the frame.
+    type TopLog = Vec<((u64, u64), u64)>;
+
+    /// Whether the build `want` is, by the title's own record ([`TopLog`]),
+    /// the build of the frame of the dispatch `at` (its frame and the
+    /// builds recorded by then) recorded after it, the build named at the
+    /// dispatch's record (`pending`) being an earlier frame's.
+    fn frames_own(log: &TopLog, at: (u64, usize), pending: Option<Pending>, want: (u64, u64)) -> bool {
+        let frame_of = |b: (u64, u64)| log.iter().position(|l| l.0 == b).map(|n| (n, log[n].1));
+        match (pending.and_then(|p| frame_of((p.id, p.builds))), frame_of(want)) {
+            (Some((_, before)), Some((n, frame))) => before < at.0 && frame == at.0 && n >= at.1,
+            _ => false,
+        }
+    }
+
+    enum Step {
+        /// Builds: each op with its structure's id, build and bytes, the
+        /// compacting copies before them, what the list's submission step
+        /// holds, and the reads it does again there.
+        Built(Vec<(Op, (u64, u64), u64)>, Vec<CompactCopy>, Recording, Vec<Check>),
+        /// A spliced dispatch tracing the top level at this host address:
+        /// that build of a structure, or a stand-in.
+        Trace(u64, Option<(u64, u64)>),
+    }
+
+    /// A list not submitted that holds an earlier build at a title address
+    /// the list `l` builds at too: the title submits that one first (it
+    /// builds a structure before it updates it or builds it again).
+    fn blocker(lists: &[Listed], l: usize) -> Option<usize> {
+        let mine = &lists[l].writes;
+        (0..lists.len()).find(|&o| {
+            o != l
+                && lists[o].submitted.is_none()
+                && lists[o].writes.iter().any(|&(a, n, _)| mine.iter().any(|&(b, m, _)| a == b && n < m))
+        })
+    }
+
+    /// What the planner keeps is counted once per top level that keeps it,
+    /// what waits is few, ordered and between the previous and the newest
+    /// one, and no two ranges of the pool handed out overlap.
+    fn check_planner(p: &Planner, at: &str) {
+        let mut keeps: HashMap<u64, u32> = HashMap::new();
+        for g in p.goods.values().chain(p.fresh.values()).chain(p.waits.values().flatten()) {
+            for i in &g.ids {
+                *keeps.entry(*i).or_insert(0) += 1;
+                assert!(p.structures.contains_key(i), "{at}: {i} is kept and gone");
+            }
+        }
+        assert_eq!(p.keeps, keeps, "{at}");
+        for (a, q) in &p.waits {
+            assert!(!q.is_empty() && q.len() <= WAIT_MOST && q.windows(2).all(|w| w[0].id < w[1].id), "{at}");
+            assert!(p.goods.get(a).is_none_or(|g| g.id < q[0].id), "{at}: waiting behind the previous one");
+            assert!(p.fresh.get(a).is_none_or(|f| f.id > q[q.len() - 1].id), "{at}: waiting ahead of the newest");
+            assert!(!p.strict, "{at}");
+        }
+        let mut spans: Vec<Span> = p.structures.values().map(|s| s.span).collect();
+        spans.extend(p.held.iter().map(|h| h.1));
+        spans.extend(p.stand_ins.values().map(|s| s.1));
+        for (i, c) in p.pool.chunks.iter().enumerate() {
+            spans.extend(c.free.iter().map(|(&offset, &len)| Span { chunk: i, offset, len }));
+        }
+        spans.sort_by_key(|s| (s.chunk, s.offset));
+        for w in spans.windows(2) {
+            assert!(w[0].chunk != w[1].chunk || w[0].offset + w[0].len <= w[1].offset, "{at}: {:?} and {:?}", w[0], w[1]);
+        }
+        // Record memory alike: a live record's range is neither free nor
+        // another's, live or let go of.
+        let mut spans: Vec<Span> = p.structures.values().filter_map(|s| s.record.as_ref().map(|r| r.span)).collect();
+        spans.extend(p.records_held.iter().map(|h| h.1.span));
+        for (i, c) in p.records.chunks.iter().enumerate() {
+            spans.extend(c.free.iter().map(|(&offset, &len)| Span { chunk: i, offset, len }));
+        }
+        spans.sort_by_key(|s| (s.chunk, s.offset));
+        for w in spans.windows(2) {
+            assert!(w[0].chunk != w[1].chunk || w[0].offset + w[0].len <= w[1].offset, "{at}: records {:?} and {:?}", w[0], w[1]);
+        }
+        for s in p.structures.values().filter_map(|s| s.record.as_ref()) {
+            assert_eq!(p.records.gpu(s.span), s.gpu, "{at}");
+        }
+    }
+
+    /// The geometry records the list `l` was given are what record memory
+    /// holds at their addresses, nothing written over them since (the card
+    /// reads them until the list is reset); counted.
+    fn records_intact(fake: &Fake, l: &Listed, at: &str, checked: &mut u64) {
+        for (gpu, bytes) in &l.records {
+            let end = gpu + bytes.len() as u64;
+            let last = fake.records.iter().rev().find(|(w, b)| *w < end && *gpu < w + b.len() as u64);
+            assert!(
+                last.is_some_and(|(w, b)| w == gpu && b[..] == bytes[..]),
+                "{at}: the list {:#x} reads the record at {gpu:#x}, written over since",
+                l.recording
+            );
+            *checked += 1;
+        }
+    }
+
+    /// The card's side of every rule above, over made-up frames: the title
+    /// records builds (bottom levels built, updated and built again, top
+    /// levels over them in any order) and spliced dispatches on lists it
+    /// submits in another order than it recorded them (only the builds at
+    /// one title address in their order), up to two frames late, or resets
+    /// without a submission, with the next frames' builds named before this
+    /// frame's lists are submitted. Whatever top level a dispatch is given,
+    /// at its record or at its list's submission, the card has built whole
+    /// before it traces: that very build, its bottom levels built before it
+    /// and none written since. With and without `VICTORY_HOST_RT_STRICT`,
+    /// with room and at the cap, and with `VICTORY_HOST_RT_SPARE` in three
+    /// seeds of seven (where no newest top level a view asked for lately is
+    /// given up).
+    #[test]
+    fn what_a_tracer_is_given_is_built_whole_on_the_card() {
+        let (given, reached, _, _, shed) = tracers_on_the_card(false, false);
+        // At the cap past the orphan budget: newest top levels a view asked
+        // for given up (left invalid) without the switch, spared with it.
+        assert!(shed.iter().all(|&n| n > 50), "{shed:?}");
+        // (the sequences do reach what they are for)
+        assert!(given[..3].iter().all(|&n| n > 1000) && reached.iter().all(|&n| n > 100), "{given:?} {reached:?}");
+        assert!(given[3] > 300 && given[4] > 100, "{given:?}");
+    }
+
+    /// The same with refits that read nothing changed left out
+    /// ([`Planner::unchanged`]): each bottom level has vertices of its own
+    /// in title memory, which the title writes anew before one build in
+    /// five (lists recorded before and not submitted then find other bytes
+    /// at their submission), and each list's reads are done again when it
+    /// is submitted. A structure a refit was left out for is still the
+    /// build the card holds, and what names it waits for that build's list.
+    #[test]
+    fn what_a_tracer_is_given_is_built_whole_with_refits_left_out() {
+        let (given, reached, left_out, _, _) = tracers_on_the_card(true, false);
+        assert!(given[..3].iter().all(|&n| n > 1000) && reached.iter().all(|&n| n > 100), "{given:?} {reached:?}");
+        assert!(given[3] > 300 && given[4] > 100, "{given:?}");
+        // Left out, found changed at the submission after all, recorded
+        // for other bytes.
+        assert!(left_out.iter().all(|&n| n > 1000), "{left_out:?}");
+    }
+
+    /// The same with the pool's switches on: bottom levels compacted
+    /// (`VICTORY_HOST_RT_COMPACT`, two of the four the title builds never
+    /// update; the card writes half their bytes as their compacted size),
+    /// evicted by their age at the cap (`VICTORY_HOST_RT_EVICT`, the fewest
+    /// frames), and a tidy pool in every other seed
+    /// (`VICTORY_HOST_RT_POOL`), with geometry records
+    /// (`VICTORY_HOST_RT_GEORECORD`). Every structure's bytes are written
+    /// over by what is built or copied over any of them later
+    /// ([`Card::clear`]): a tracer given a range let go of and handed out
+    /// again, or a copy not made yet, finds it; a record given beside a top
+    /// level is checked whole at its list's submission and reset
+    /// ([`records_intact`]).
+    #[test]
+    fn what_a_tracer_is_given_is_built_whole_with_compaction_and_eviction() {
+        let (given, reached, _, pool, shed) = tracers_on_the_card(false, true);
+        // At the cap past the orphan budget: newest top levels a view asked
+        // for given up (left invalid) without the switch, spared with it.
+        assert!(shed.iter().all(|&n| n > 50), "{shed:?}");
+        assert!(given[..3].iter().all(|&n| n > 1000) && reached.iter().all(|&n| n > 100), "{given:?} {reached:?}");
+        assert!(given[3] > 300 && given[4] > 100, "{given:?}");
+        // Compacted, copies let go of (their list reset), evicted by age,
+        // ranges given back by their last use; records given beside a top
+        // level found whole when their list was reset, records built.
+        assert!(pool.iter().all(|&n| n > 100), "{pool:?}");
+    }
+
+    /// [`what_a_tracer_is_given_is_built_whole_on_the_card`]'s frames, with
+    /// `skip` as [`Planner::skip_refits`] and `pool` for the pool's
+    /// switches: what was given and reached there, the refits left out,
+    /// those of them whose check failed at their submission, and those
+    /// recorded as they read other bytes; and the pool's counts (and the
+    /// records checked whole at their list's reset, and built).
+    fn tracers_on_the_card(skip: bool, pool: bool) -> ([u64; 5], [u64; 5], [u64; 3], [u64; 6], [u64; 3]) {
+        let mut left_out = [0u64; 3];
+        let mut pooled = [0u64; 6];
+        // At the cap past the orphan budget: newest top levels of an address
+        // asked for lately given up (without [`Planner::spare`]), sheds that
+        // spared them (with it), and top levels left invalid by a shed.
+        let mut shed = [0u64; 3];
+        let xs = [0x4000_0000u64, 0x4100_0000, 0x4200_0000, 0x4300_0000, 0x4400_0000, 0x4500_0000, 0x4600_0000, 0x4700_0000];
+        // With the pool's switches, four more the title builds once (and
+        // again one time in eight): some named by no top level for a while.
+        let keys = if pool { 8 } else { 4 };
+        let ts = [0x7000_0000u64, 0x7100_0000];
+        // Given at the record, at the submission; of those the dispatch's
+        // own build passed by the next, its own frame's build recorded
+        // after it, and of these the ones ordered otherwise than the build
+        // at the record, to a program that reads which instance it hit.
+        let mut given = [0u64; 5];
+        // Top levels that waited and became the previous one, or went at
+        // the cap; refusals at the cap; top levels found built before
+        // their bottom levels, or on a list reset.
+        let mut reached = [0u64; 5];
+        for seed in 1..=600u64 {
+            let (strict, tight, record_order) = (seed % 4 == 0, seed % 3 == 0, seed % 5 == 0);
+            // `VICTORY_HOST_RT_SPARE` in three seeds of seven.
+            let spare = seed % 7 >= 4;
+            let mut rng = Rng(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1);
+            let mut fake = Fake::new();
+            let mut p = Planner::new(if tight { 48 << 20 } else { 512 << 20 });
+            // (at the cap: a bottom level takes a tenth of the room)
+            fake.bulk = if tight { 3 << 20 } else { 0 };
+            p.strict = strict;
+            p.skip_refits = skip;
+            p.record_order = record_order;
+            p.spare = spare;
+            if pool {
+                p.compact = true;
+                p.set_tidy(seed % 2 == 0);
+                p.evict_after = Some(EVICT_LEAST);
+                // With geometry records (`VICTORY_HOST_RT_GEORECORD`): each
+                // record given stays whole while its list may read it.
+                p.georecord = true;
+            }
+            let mut card = Card::default();
+            let mut lists: Vec<Listed> = Vec::new();
+            let mut log = TopLog::new();
+            let mut built_once = [false; 8];
+            let (mut next, mut order) = (0x1000u64, 0u64);
+            // The list builds were recorded on last.
+            let mut building = 0;
+            for frame in 1..=48u64 {
+                for _ in 0..2 + rng.below(6) {
+                    let at = format!("seed {seed} frame {frame}");
+                    let open: Vec<usize> = (0..lists.len()).filter(|&i| lists[i].submitted.is_none()).collect();
+                    let mut new = |lists: &mut Vec<Listed>| {
+                        next += 1;
+                        lists.push(Listed {
+                            recording: next,
+                            frame,
+                            steps: Vec::new(),
+                            writes: Vec::new(),
+                            fills: Vec::new(),
+                            dispatched: Vec::new(),
+                            holds: Vec::new(),
+                            submitted: None,
+                            records: Vec::new(),
+                        });
+                        lists.len() - 1
+                    };
+                    match rng.below(10) {
+                        // Builds, on the list that built last or on a new
+                        // one (so the lists' builds do not cross).
+                        0..=3 => {
+                            let last = lists.iter().position(|l| l.recording == building && l.submitted.is_none());
+                            let l = last.filter(|_| rng.below(3) == 0).unwrap_or_else(|| new(&mut lists));
+                            building = lists[l].recording;
+                            let mut builds = Vec::new();
+                            for _ in 0..1 + rng.below(3) {
+                                order += 1;
+                                if rng.below(3) == 0 {
+                                    let t = ts[rng.below(2) as usize];
+                                    let instances: Vec<[u8; 64]> =
+                                        (0..1 + rng.below(3)).map(|_| instance(xs[rng.below(keys) as usize])).collect();
+                                    lists[l].writes.push((t, order, false));
+                                    builds.push(top(t, &instances));
+                                } else {
+                                    let k = rng.below(keys) as usize;
+                                    if pool && k >= 4 && built_once[k] && rng.below(8) != 0 {
+                                        continue;
+                                    }
+                                                                        let update = built_once[k] && rng.below(3) != 0;
+                                    // (never updated: compacted)
+                                    let update = update && !(pool && k >= 2);
+                                    built_once[k] = true;
+                                    lists[l].writes.push((xs[k], order, true));
+                                    let mut g = tri(57, 6, 3, 3);
+                                    if skip {
+                                        // Vertices of its own, written anew
+                                        // before one build in five.
+                                        g.vertex_buffer = VB + 0x100 * k as u64;
+                                        if order % 5 == 0 || !fake.read(g.vertex_buffer, &mut [0; 36]) {
+                                            fake.put(g.vertex_buffer, vec![order as u8; 36]);
+                                        }
+                                    }
+                                    let flags = match update {
+                                        true => 0x2b,
+                                        false if pool && k >= 2 => 0xa,
+                                        false => 0xb,
+                                    };
+                                    builds.push(bottom(xs[k], flags, vec![g]));
+                                }
+                            }
+                            let mark = Mark::new(lists[l].recording);
+                            let mut batch = p.plan_on(&mut fake, builds, frame, &mark);
+                            let len = |id: &u64| p.structures.get(id).map_or(ALIGN, |s| s.span.len);
+                            let ops: Vec<_> =
+                                batch.ops.iter().cloned().zip(batch.built.iter().copied()).map(|(o, b)| (o, b, len(&b.0))).collect();
+                            log.extend(
+                                ops.iter().filter(|(op, _, _)| matches!(op.inputs, HostInputs::Top { .. })).map(|o| (o.1, frame)),
+                            );
+                            let copies = batch.copies.clone();
+                            lists[l].holds.append(&mut batch.holds);
+                            let recording = Recording::new(mark, &mut batch, p.sink.clone());
+                            let checks = if skip { std::mem::take(&mut batch.checks) } else { Vec::new() };
+                            lists[l].steps.push(Step::Built(ops, copies, recording, checks));
+                        }
+                        // A spliced dispatch, on any list not submitted or
+                        // on a new one.
+                        4..=6 => {
+                            let l = match open.len() as u32 {
+                                n if n > 0 && rng.below(3) == 0 => open[rng.below(n) as usize],
+                                _ => new(&mut lists),
+                            };
+                            let (t, stretch, ordered) = (ts[rng.below(2) as usize], rng.below(4) == 0, rng.below(2) == 0);
+                            p.frame(frame);
+                            let recording = lists[l].recording;
+                            let (may_defer, no_room) = (rng.below(4) != 0, p.window.stand_in_refused);
+                            let bound = if may_defer {
+                                p.bind_for(t, recording, stretch, ordered, Some(&mut fake))
+                            } else {
+                                p.bind_for(t, recording, stretch, ordered, None)
+                            };
+                            match bound {
+                                Ok((gpu, hold, Taken::Deferred(len))) => {
+                                    let pending = p.pending(t);
+                                    lists[l].fills.push(Fill { address: t, gpu, len, stretch, ordered, view: 0, pending, frame });
+                                    lists[l].dispatched.push((frame, log.len()));
+                                    lists[l].steps.push(Step::Trace(gpu, None));
+                                    lists[l].holds.push(hold);
+                                }
+                                Ok((gpu, hold, taken)) => {
+                                    let id = hold.ids[0];
+                                    // The one named there is given at the
+                                    // record only if it is this frame's
+                                    // build (an earlier frame's is left to
+                                    // the submission: this frame's may be
+                                    // recorded yet), unless by the record
+                                    // alone, or without room for a stand-in.
+                                    if taken == Taken::Now && may_defer && !strict && !record_order {
+                                        let this_frame = log.iter().any(|l| l.0 == (id, p.structures[&id].builds) && l.1 == frame);
+                                        assert!(this_frame || p.window.stand_in_refused > no_room, "{at}: {id} given at the record");
+                                    }
+                                    lists[l].steps.push(Step::Trace(gpu, Some((id, p.structures[&id].builds))));
+                                    // Its record, bound beside it as
+                                    // [`georecord_for`] gives it.
+                                    if let Some(r) = p.structures[&id].record.as_ref() {
+                                        assert_eq!(p.record_for(gpu), Some(r.gpu), "{at}");
+                                        lists[l].records.push((r.gpu, r.bytes.clone()));
+                                    }
+                                    assert!(p.georecord || p.record_for(gpu).is_none(), "{at}");
+                                    lists[l].holds.push(hold);
+                                    given[0] += 1;
+                                }
+                                Err(_) => {}
+                            }
+                        }
+                        // A list is submitted (not always the oldest), or,
+                        // one that builds no bottom level, reset without a
+                        // submission.
+                        7..=8 if !open.is_empty() => {
+                            let l = if rng.below(3) == 0 { open[rng.below(open.len() as u32) as usize] } else { open[0] };
+                            if rng.below(8) == 0 && lists[l].writes.iter().all(|w| !w.2) {
+                                records_intact(&fake, &lists[l], &at, &mut pooled[4]);
+                                lists.remove(l);
+                            } else {
+                                submit_after(&mut p, &mut fake, &mut card, &mut lists, l, frame, &at, &log, &mut given);
+                            }
+                        }
+                        // A submitted list is reset.
+                        _ => {
+                            if let Some(l) = lists.iter().position(|l| l.submitted.is_some()) {
+                                records_intact(&fake, &lists[l], &at, &mut pooled[4]);
+                                lists.remove(l);
+                            }
+                        }
+                    }
+                    check_planner(&p, &at);
+                }
+                // No list is submitted more than two frames after its
+                // record, or reset more than two after its submission
+                // (KEEP_FRAMES is the planner's margin for both).
+                let at = format!("seed {seed} end of frame {frame}");
+                while let Some(l) = lists.iter().position(|l| l.submitted.is_none() && l.frame + 2 <= frame) {
+                    submit_after(&mut p, &mut fake, &mut card, &mut lists, l, frame, &at, &log, &mut given);
+                }
+                for l in lists.iter().filter(|l| l.submitted.is_some_and(|f| f + 2 <= frame)) {
+                    records_intact(&fake, l, &at, &mut pooled[4]);
+                }
+                lists.retain(|l| l.submitted.is_none_or(|f| f + 2 > frame));
+                p.frame(frame);
+                check_planner(&p, &at);
+                let w = std::mem::take(&mut p.window);
+                let now = [
+                    w.wait_promoted,
+                    w.wait_gone[WAIT_CAP],
+                    w.refused[Refusal::Cap as usize],
+                    w.late[Refusal::Order as usize],
+                    w.late[Refusal::Discarded as usize],
+                ];
+                for (n, m) in reached.iter_mut().zip(now) {
+                    *n += m;
+                }
+                for (n, m) in left_out.iter_mut().zip([w.refit_skipped, w.skips_late, w.refit_moved]) {
+                    *n += m;
+                }
+                pooled[5] += w.records.built;
+                if spare {
+                    assert_eq!(w.shed_asked, 0, "seed {seed} frame {frame}: a newest top level asked for lately given up");
+                }
+                for (n, m) in shed.iter_mut().zip([w.shed_asked, w.spared, w.shed_invalidated]) {
+                    *n += m;
+                }
+                for (n, m) in pooled.iter_mut().zip([w.compacted, w.compact_gone, w.aged_out, w.early]) {
+                    *n += m;
+                }
+            }
+        }
+        (given, reached, left_out, pooled, shed)
+    }
+
+    /// [`submit`] for the list `l`, after the lists that hold earlier
+    /// builds at the title addresses it builds at ([`blocker`]).
+    #[allow(clippy::too_many_arguments)]
+    fn submit_after(
+        p: &mut Planner,
+        fake: &mut Fake,
+        card: &mut Card,
+        lists: &mut [Listed],
+        l: usize,
+        frame: u64,
+        at: &str,
+        log: &TopLog,
+        given: &mut [u64; 5],
+    ) {
+        while let Some(first) = blocker(lists, l) {
+            submit_after(p, fake, card, lists, first, frame, at, log, given);
+        }
+        submit(p, fake, card, &mut lists[l], frame, at, log, given);
+    }
+
+    /// The list `l` is submitted in frame `frame`: its submission steps
+    /// (its builds' reads done again from `fake`'s title memory, first),
+    /// its prelude (each stand-in filled with what [`Planner::resolve`]
+    /// gives it), then its own ops and dispatches on the card.
+    #[allow(clippy::too_many_arguments)]
+    fn submit(
+        p: &mut Planner,
+        fake: &mut Fake,
+        card: &mut Card,
+        l: &mut Listed,
+        frame: u64,
+        at: &str,
+        log: &TopLog,
+        given: &mut [u64; 5],
+    ) {
+        p.frame(frame);
+        for s in &l.steps {
+            if let Step::Built(_, _, recording, checks) = s {
+                run_checks(checks, &p.sink, &mut |at, out| fake.read(at, out), &mut |_, _| false);
+                recording.submitted();
+            }
+        }
+        let earlier = same_stand_in(&l.fills);
+        for ((f, _), dispatched) in l.fills.iter().zip(&earlier).zip(&l.dispatched).filter(|((_, first), _)| first.is_none()) {
+            let (r, hold) = p.resolve(f, l.recording);
+            if let (Some(source), Some(hold)) = (r.source, &hold) {
+                let id = hold.ids[0];
+                let want = (id, p.structures[&id].builds);
+                if let Err(e) = card.traced(source, Some(want)) {
+                    panic!("{at}: the list {:#x} is given {:?} at its submission, the build {want:?}: {e}", l.recording, r.given);
+                }
+                // Its own: the build named there at its record, no other.
+                let own = f.pending.map(|p| (p.id, p.builds)) == Some(want);
+                assert_eq!(r.given == AtSubmission::Own, own && (!r.replaced || !p.strict), "{at}: {r:?} {want:?} {:?}", f.pending);
+                // Its own frame's build recorded after it, by the title's
+                // record: given as that, and only that is (never by the
+                // record alone).
+                let frames = frames_own(log, *dispatched, f.pending, want) && !p.strict && !p.record_order;
+                assert_eq!(r.given == AtSubmission::Frame, frames, "{at}: {r:?} {want:?} {:?} {dispatched:?}", f.pending);
+                assert!(!(own && frames), "{at}");
+                // To a program that reads which instance it hit: ordered as
+                // the build at the record, unless it is its own frame's.
+                let alike = f.pending.is_some_and(|b| b.layout == p.structures[&id].layout);
+                assert!(own || frames || alike || !f.ordered, "{at}: {r:?} {want:?} {:?}", f.pending);
+                given[1] += 1;
+                given[2] += u64::from(r.given == AtSubmission::Own && r.replaced);
+                given[3] += u64::from(frames);
+                given[4] += u64::from(frames && f.ordered && !alike);
+            }
+            assert_eq!(r.source.is_some(), hold.is_some());
+            card.fill(f.gpu, f.len, r.source);
+            l.holds.extend(hold);
+        }
+        for s in &l.steps {
+            match s {
+                Step::Built(ops, copies, _, _) => {
+                    for c in copies {
+                        card.copy(c);
+                    }
+                    for (op, built, len) in ops {
+                        card.run(op, *built, *len);
+                        // The compacted size, once the list has run: half.
+                        if let Some(slot) = op.postbuild {
+                            fake.posted.insert(slot, len / 2);
+                        }
+                    }
+                }
+                Step::Trace(gpu, want) => {
+                    if let Err(e) = card.traced(*gpu, *want) {
+                        panic!("{at}: a dispatch of the list {:#x} traces {gpu:#x} ({want:?}): {e}", l.recording);
+                    }
+                }
+            }
+        }
+        records_intact(fake, l, at, &mut 0);
+        l.submitted = Some(frame);
+        check_planner(p, at);
+    }
+
+    #[test]
+    fn georecord_switch() {
+        assert!(!record::georecord_from(None));
+        assert!(!record::georecord_from(Some("0")));
+        assert!(!record::georecord_from(Some("on")));
+        assert!(record::georecord_from(Some("1")));
+        assert!(record::georecord_from(Some(" 1 ")));
+    }
+
+    /// Title memory of two bottom levels: a static mesh (format 16 in mode
+    /// 1, meshlet indices with the winding bit) at `0x30_0020`/`0x40_0000`
+    /// and a prop (format 6, stride 16, R16 indices) at [`VB`]/[`IB`]; the
+    /// geometries.
+    fn record_meshes(fake: &mut Fake) -> (TitleGeometry, TitleGeometry) {
+        let vb = 0x30_0020;
+        let mut bytes = block([0.5, -1.0, 2.0], 1, [0.25, 2.0, 0.125]);
+        for v in [packed(10, 20, 30), packed(40, 50, 60), packed(70, 80, 90), packed(1, 2, 3)] {
+            bytes.extend(dwords(&v));
+        }
+        fake.put(vb - BLOCK, bytes);
+        let ib = 0x40_0000;
+        fake.put(ib, meshlets(&[[0, 0, 0, 0]], &[word([2, 1, 0], 0), word([3, 0, 1], 0)], 0, 0, &[0, 1, 2, 3]));
+        let mesh = TitleGeometry { vertex_buffer: vb, index_buffer: ib, vertex_stride: 0x8008, ..tri(MESHLETS, QUANTIZED, 6, 4) };
+        let mut prop_vb = Vec::new();
+        for i in 0..4 {
+            prop_vb.extend(floats_bytes(&[i as f32, 2.0 * i as f32 + 0.5, -(i as f32), 0.0]));
+        }
+        fake.put(VB, prop_vb);
+        fake.put(IB, halves(&[3, 1, 2, 0, 1, 3]));
+        let prop = TitleGeometry { vertex_stride: 16, ..tri(R16_UINT, R32G32B32_FLOAT, 6, 4) };
+        (mesh, prop)
+    }
+
+    fn floats_bytes(f: &[f32]) -> Vec<u8> {
+        f.iter().flat_map(|x| x.to_le_bytes()).collect()
+    }
+
+    /// `n` bytes of the fake's title memory at `at` (as [`Fake::read`]).
+    fn title_bytes(title: &[(u64, Vec<u8>)], at: u64, n: usize) -> Option<Vec<u8>> {
+        title.iter().rev().find_map(|(base, bytes)| {
+            let o = at.checked_sub(*base)? as usize;
+            bytes.get(o..o + n).map(<[u8]>::to_vec)
+        })
+    }
+
+    fn title_dword(title: &[(u64, Vec<u8>)], at: u64) -> Option<u32> {
+        Some(u32::from_le_bytes(title_bytes(title, at, 4)?.try_into().unwrap()))
+    }
+
+    /// With the switch: each top level gets a record, written to record
+    /// memory under the cap; through it each instance's triangles read
+    /// back what the bottom level was built from (the uploads of the
+    /// build); an instance with no host bottom level has none; the bottom
+    /// levels' check finds no difference; the line counts it all. Without
+    /// it nothing of this happens.
+    #[test]
+    fn top_levels_get_geometry_records() {
+        for on in [false, true] {
+            let mut fake = Fake::new();
+            let mut p = Planner::new(512 << 20);
+            p.georecord = on;
+            let (mesh, prop) = record_meshes(&mut fake);
+            let (a, b) = (0x4000_0000u64, 0x5000_0000u64);
+            let built = p.plan(&mut fake, vec![bottom(a, 0xa, vec![mesh, prop]), bottom(b, 0xa, vec![prop])], 1);
+            let HostInputs::Bottom(host) = &built.ops[0].inputs else { panic!() };
+            let (mesh_host, prop_host) = (host[0], host[1]);
+            let tlas = 0x7000_0000;
+            let mut moved = instance(b);
+            moved[12..16].copy_from_slice(&5.0f32.to_le_bytes());
+            let topped = p.plan(&mut fake, vec![top(tlas, &[instance(a), instance(0x6000_0000), moved, instance(a)])], 2);
+            let id = p.names[&tlas];
+            assert_eq!(topped.ops.len(), 1);
+            if !on {
+                assert!(p.record_bytes(id).is_none() && fake.records.is_empty() && fake.record_chunks.is_empty());
+                assert!(!p.line().contains("geometry records"));
+                continue;
+            }
+            let record = p.record_bytes(id).unwrap();
+            let tlas_gpu = topped.ops[0].dest;
+            let gpu = p.record_for(tlas_gpu).unwrap();
+            assert_eq!(fake.records, [(gpu, record.to_vec())]);
+            assert_eq!(fake.record_chunks, [1 << 20]);
+            // Instances 0 and 3 share a's table; 1 has none; 2 is b's.
+            use victory_shader::georecord::{self as gr, Miss};
+            let title = fake.title.clone();
+            let mut read = |at| title_dword(&title, at);
+            let built_floats = |fake: &Fake, h: &HostGeometry, i: u32| -> [f32; 3] {
+                let bytes = if h.vertex_buffer >= UPLOAD {
+                    fake.upload_at(h.vertex_buffer)[12 * i as usize..12 * i as usize + 12].to_vec()
+                } else {
+                    title_bytes(&fake.title, h.vertex_buffer - HOST + u64::from(i) * h.vertex_stride, 12).unwrap()
+                };
+                let f = floats(&bytes);
+                [f[0], f[1], f[2]]
+            };
+            let built_index = |fake: &Fake, h: &HostGeometry, k: u32, j: u32| -> u32 {
+                let ix = fake.upload_at(h.index_buffer);
+                u32::from(u16::from_le_bytes([ix[2 * (3 * k + j) as usize], ix[2 * (3 * k + j) as usize + 1]]))
+            };
+            for (inst, geometry, h) in [(0, 0, &mesh_host), (0, 1, &prop_host), (3, 0, &mesh_host), (2, 0, &prop_host)] {
+                for k in 0..2 {
+                    let t = gr::triangle(&record, &mut read, inst, geometry, k).unwrap();
+                    let want = [0, 1, 2].map(|j| built_floats(&fake, h, built_index(&fake, h, k, j)));
+                    assert_eq!(t.positions, want, "instance {inst} geometry {geometry} triangle {k}");
+                    assert_eq!(t.word, 0);
+                }
+            }
+            assert_eq!(gr::triangle(&record, &mut read, 2, 0, 0).unwrap().matrix[3], 5.0);
+            assert_eq!(gr::triangle(&record, &mut read, 0, 0, 0).unwrap().matrix[0], 1.0);
+            assert_eq!(gr::triangle(&record, &mut read, 1, 0, 0), Err(Miss::Instance(gr::WHY_NO_BOTTOM)));
+            assert_eq!(gr::triangle(&record, &mut read, 2, 1, 0), Err(Miss::Geometry));
+            let c = p.window.records.clone();
+            assert_eq!((c.built, c.instances, c.no_bottom, c.geometries), (1, 4, 1, 3));
+            // a's two geometries twice each, b's once: no difference.
+            assert_eq!((c.checked, c.differing, c.unread), (6, 0, 0));
+            let line = p.line();
+            assert!(line.contains("geometry records (VICTORY_HOST_RT_GEORECORD 1): built 1"), "{line}");
+            assert!(line.contains("instances 4 (no host bottom level 1), geometries 3 (served through their transform 0) without a readable source: transform 0"), "{line}");
+            assert!(line.contains("triangles checked against the build 6 differing 0 unread 0"), "{line}");
+            // Built again in place: a new record; the old one free only
+            // [`KEEP_FRAMES`] later. Let go of: its record with it.
+            p.plan(&mut fake, vec![top(tlas, &[instance(b)])], 3);
+            assert_eq!(p.names[&tlas], id);
+            assert_eq!(fake.records.len(), 2);
+            assert_eq!(p.records_held.len(), 1);
+            let free = p.records.free();
+            p.frame(3 + KEEP_FRAMES);
+            assert!(p.records_held.is_empty() && p.records.free() > free);
+            p.retire(id);
+            assert_eq!(p.records_held.len(), 1);
+            assert!(p.record_for(tlas_gpu).is_none());
+        }
+    }
+
+    /// A bind left to the submission: the top-level stand-in's record is
+    /// sized for the largest record its address names (a quarter more, in
+    /// 64 KiB steps), and filled with the record of the top level the
+    /// stand-in is given there when it fits, else with none (built empty,
+    /// a top level with no record, or one too large).
+    #[test]
+    fn stand_in_records_take_the_record_given_at_the_submission() {
+        assert_eq!(record::stand_in_record_size(0), 64 << 10);
+        assert_eq!(record::stand_in_record_size(64 << 10), 128 << 10);
+        assert_eq!(record::stand_in_record_size(100), 64 << 10);
+        let mut fake = Fake::new();
+        let mut p = Planner::new(512 << 20);
+        p.georecord = true;
+        let (mesh, prop) = record_meshes(&mut fake);
+        let a = 0x4000_0000u64;
+        p.plan(&mut fake, vec![bottom(a, 0xa, vec![mesh, prop])], 1);
+        let tlas = 0x7000_0000;
+        let topped = p.plan(&mut fake, vec![top(tlas, &[instance(a), instance(a)])], 2);
+        let tlas_gpu = topped.ops[0].dest;
+        let id = p.names[&tlas];
+        let bytes = p.record_bytes(id).unwrap().len() as u64;
+        let gpu = p.record_for(tlas_gpu).unwrap();
+        // No stand-in at that address yet: not a stand-in's.
+        assert_eq!(p.stand_in_record_need(tlas_gpu), None);
+        let (_, span) = p.stand_in(&mut fake, tlas, true).unwrap();
+        let stand_in = p.pool.gpu(span);
+        assert_eq!(p.stand_in_record_need(stand_in), Some(record::stand_in_record_size(bytes)));
+        assert_eq!(p.record_source(Some(tlas_gpu), 64 << 10), Some((gpu, bytes)));
+        assert_eq!(p.record_source(Some(tlas_gpu), bytes - 1), None);
+        assert_eq!(p.record_source(None, 64 << 10), None);
+        assert_eq!(p.record_source(Some(stand_in), 64 << 10), None);
+        // A record slot's bind (the reflection tracer's t244 and t245): a
+        // top level given at the dispatch's record gets its own record; a
+        // top-level stand-in (a bind left to the submission, as every
+        // bind of a top level built in an earlier frame is) gets its
+        // stand-in record, which the prelude fills with the record of the
+        // top level the stand-in is given there (`record_source` above).
+        use record::RecordBind;
+        assert_eq!(p.record_bind(Some(tlas_gpu)), RecordBind::Record(gpu));
+        assert_eq!(p.record_bind(Some(stand_in)), RecordBind::StandIn(stand_in, record::stand_in_record_size(bytes)));
+        assert_eq!(p.record_bind(None), RecordBind::None);
+        assert_eq!(p.record_bind(Some(0xdead_0000)), RecordBind::None);
+        // Room under the cap counts the stand-in records' memory.
+        assert!(p.stand_in_record_room(64 << 10));
+        p.stand_in_records = p.headroom();
+        assert!(!p.stand_in_record_room(64 << 10));
+    }
+
+    /// A record counts under the cap with the structures; one that finds
+    /// no room is counted and its top level built all the same; a
+    /// geometry with a transform is in the record and says why it is not
+    /// served.
+    #[test]
+    fn records_stay_under_the_cap() {
+        let mut fake = Fake::new();
+        let mut p = Planner::new(512 << 20);
+        p.georecord = true;
+        let (mesh, prop) = record_meshes(&mut fake);
+        let a = 0x4000_0000u64;
+        // A transform the CPU reads is served through its matrix; one the
+        // card wrote is not (its bytes are not what the build reads).
+        let m: [f32; 12] = [0.0, 1.0, 0.0, 4.0, -1.0, 0.0, 0.0, 0.5, 0.0, 0.0, 2.0, -8.0];
+        let moved = TitleGeometry { transform: 0x60_0000, ..prop };
+        fake.put(0x60_0000, m.iter().flat_map(|f| f.to_le_bytes()).collect());
+        let written = TitleGeometry { transform: 0x62_0000, ..prop };
+        fake.put(0x62_0000, vec![0; 48]);
+        fake.card_wrote.push((0x62_0000, 48));
+        // A transform read for a geometry the record cannot serve for
+        // another reason (packed vertices whose block the shader's dword
+        // reads cannot take: 2 bytes off) serves nothing: counted under
+        // align alone, not as served through it.
+        let odd_vb = 0x31_0022;
+        let packed_bytes = title_bytes(&fake.title, mesh.vertex_buffer - BLOCK, (BLOCK + 32) as usize).unwrap();
+        fake.put(odd_vb - BLOCK, packed_bytes);
+        let odd = TitleGeometry { vertex_buffer: odd_vb, transform: 0x64_0000, ..mesh };
+        fake.put(0x64_0000, m.iter().flat_map(|f| f.to_le_bytes()).collect());
+        p.plan(&mut fake, vec![bottom(a, 0xa, vec![prop, moved, written, odd])], 1);
+        p.plan(&mut fake, vec![top(0x7000_0000, &[instance(a)])], 2);
+        assert_eq!(p.window.records.whys, [1, 0, 1, 0]);
+        assert_eq!((p.window.records.geometries, p.window.records.transformed), (4, 1));
+        // (the transformed geometry is checked too, through its matrix)
+        assert_eq!((p.window.records.checked, p.window.records.differing), (4, 0));
+        let record = p.record_bytes(p.names[&0x7000_0000]).unwrap();
+        let title = fake.title.clone();
+        let mut read = |at| title_dword(&title, at);
+        use victory_shader::georecord::{self as gr, Miss};
+        let plain = gr::triangle(&record, &mut read, 0, 0, 0).unwrap().positions;
+        let through = gr::triangle(&record, &mut read, 0, 1, 0).unwrap().positions;
+        assert_eq!(through, plain.map(|v| gr::transformed(m, v)));
+        assert_ne!(through, plain);
+        assert_eq!(gr::triangle(&record, &mut read, 0, 2, 0), Err(Miss::Unreadable(gr::WHY_TRANSFORM)));
+        assert_eq!(gr::triangle(&record, &mut read, 0, 3, 0), Err(Miss::Unreadable(gr::WHY_ALIGN)));
+        let line = p.line();
+        assert!(
+            line.contains("geometries 4 (served through their transform 1) without a readable source: transform 1 past-directory 0 align 1 format 0"),
+            "{line}"
+        );
+        // At the cap: no record, the top level built and named.
+        let made = p.pool.made + p.records.made;
+        p.cap = made + p.scratch + p.staged() + (64 << 10);
+        p.records.chunks.iter_mut().for_each(|c| c.free.clear());
+        let topped = p.plan(&mut fake, vec![top(0x7100_0000, &[instance(a)])], 3);
+        assert_eq!(topped.ops.len(), 1);
+        assert!(p.names.contains_key(&0x7100_0000));
+        assert_eq!(p.window.records.refused_cap, 1);
+        assert!(p.record_bytes(p.names[&0x7100_0000]).is_none());
+        assert!(p.line().contains("top levels with no record: cap 1 device 0"));
+    }
+
+    /// A served transform is read again at its build's submission, where
+    /// the card's build reads its 48 bytes: other bytes there go into the
+    /// records already written for that build (the top level planned on
+    /// the same list) and into the bottom level's sources for those
+    /// written later; one shaders may write, or not there, leaves the
+    /// geometry unserved. The same bytes, or the same news twice, change
+    /// nothing. Counted on the line.
+    #[test]
+    fn transforms_changed_before_the_submission_go_into_the_records() {
+        use record::{LateTransforms, late_transforms};
+        use victory_shader::georecord::{self as gr, Miss};
+        let mut fake = Fake::new();
+        let mut p = Planner::new(512 << 20);
+        p.georecord = true;
+        let (_, prop) = record_meshes(&mut fake);
+        let (a, t, at) = (0x4000_0000u64, 0x7000_0000u64, 0x60_0000u64);
+        let bytes = |m: &[f32; 12]| m.iter().flat_map(|f| f.to_le_bytes()).collect::<Vec<u8>>();
+        let m: [f32; 12] = [0.0, 1.0, 0.0, 4.0, -1.0, 0.0, 0.0, 0.5, 0.0, 0.0, 2.0, -8.0];
+        let m2: [f32; 12] = [2.0, 0.0, 0.0, 1.0, 0.0, 2.0, 0.0, -3.0, 0.0, 0.0, 2.0, 0.25];
+        fake.put(at, bytes(&m));
+        let moved = TitleGeometry { transform: at, ..prop };
+        let built = p.plan(&mut fake, vec![bottom(a, 0xa, vec![prop, moved])], 1);
+        // One check: the served transform (geometry 1) and its bytes.
+        assert_eq!(built.transforms.len(), 1);
+        let entry = p.structures[&built.transforms[0].id].sources.as_ref().unwrap()[1];
+        assert_eq!(entry.transform, Some(m.map(f32::to_bits)));
+        assert_eq!(built.transforms[0].at, [(1, Region::of(at, &bytes(&m)), entry)]);
+        p.plan(&mut fake, vec![top(t, &[instance(a)])], 1);
+        let id = p.names[&t];
+        let read_through = |p: &Planner, fake: &Fake| {
+            let record = p.record_bytes(p.names[&t]).unwrap();
+            let title = fake.title.clone();
+            let mut read = |at| title_dword(&title, at);
+            let plain = gr::triangle(&record, &mut read, 0, 0, 0).unwrap().positions;
+            (plain, gr::triangle(&record, &mut read, 0, 1, 0).map(|t| t.positions))
+        };
+        let (plain, through) = read_through(&p, &fake);
+        assert_eq!(through, Ok(plain.map(|v| gr::transformed(m, v))));
+        let none_written = &mut |_: u64, _: u64| false;
+        // The same bytes at the submission: nothing.
+        let title = fake.title.clone();
+        let mut read = |address: u64, out: &mut [u8]| {
+            title_bytes(&title, address, out.len()).map(|b| out.copy_from_slice(&b)).is_some()
+        };
+        assert!(late_transforms(&built.transforms, &mut read, none_written).is_empty());
+        // The title wrote the matrix between the record and the submission:
+        // the record gives it, as the card's build read it.
+        fake.put(at, bytes(&m2));
+        let title = fake.title.clone();
+        let mut read = |address: u64, out: &mut [u8]| {
+            title_bytes(&title, address, out.len()).map(|b| out.copy_from_slice(&b)).is_some()
+        };
+        let late = late_transforms(&built.transforms, &mut read, none_written);
+        let (bottom_id, build) = (built.transforms[0].id, built.transforms[0].build);
+        let moved_entry = gr::Geometry { transform: Some(m2.map(f32::to_bits)), ..entry };
+        assert_eq!(late, [LateTransforms { id: bottom_id, build, changed: vec![(1, moved_entry)] }]);
+        p.transforms_late(&late, &mut |gpu, b| fake.record_write(gpu, b));
+        assert_eq!(read_through(&p, &fake).1, Ok(plain.map(|v| gr::transformed(m2, v))));
+        assert!(record_whole(&fake, p.structures[&id].record.as_ref().unwrap()));
+        assert_eq!((p.window.records.late, p.window.records.late_unserved, p.window.records.late_entries), (1, 0, 1));
+        // The same news again: nothing more.
+        p.transforms_late(&late, &mut |gpu, b| fake.record_write(gpu, b));
+        assert_eq!((p.window.records.late, p.window.records.late_entries), (1, 1));
+        // A record written later (another top level) has the new matrix.
+        p.plan(&mut fake, vec![top(0x7100_0000, &[instance(a)])], 2);
+        let later = p.record_bytes(p.names[&0x7100_0000]).unwrap();
+        let title = fake.title.clone();
+        let mut dword = |at| title_dword(&title, at);
+        assert_eq!(gr::triangle(&later, &mut dword, 0, 1, 0).map(|t| t.positions), Ok(plain.map(|v| gr::transformed(m2, v))));
+        // Shaders may write it at the submission (or it is not there): the
+        // geometry is left unserved, in both records.
+        let late = late_transforms(&built.transforms, &mut read, &mut |address, _| address == at);
+        assert_eq!(late[0].changed, [(1, gr::Geometry { transform: None, why: gr::WHY_TRANSFORM, ..entry })]);
+        p.transforms_late(&late, &mut |gpu, b| fake.record_write(gpu, b));
+        assert_eq!(read_through(&p, &fake).1, Err(Miss::Unreadable(gr::WHY_TRANSFORM)));
+        let later = p.record_bytes(p.names[&0x7100_0000]).unwrap();
+        assert_eq!(gr::triangle(&later, &mut dword, 0, 1, 0), Err(Miss::Unreadable(gr::WHY_TRANSFORM)));
+        assert_eq!((p.window.records.late, p.window.records.late_unserved, p.window.records.late_entries), (2, 1, 3));
+        let line = p.line();
+        assert!(
+            line.contains("transforms changed before submission 2 (read again 1, unserved 1; record entries written again 3)"),
+            "{line}"
+        );
+        // A geometry with no transform has no check; nor one unserved.
+        let plain_only = p.plan(&mut fake, vec![bottom(0x4100_0000, 0xa, vec![prop])], 3);
+        assert!(plain_only.transforms.is_empty());
+    }
+
+    /// A build's late transforms go into that build's records, from its
+    /// own entries, even when the bottom level was built again (on a list
+    /// recorded later, submitted first) before its list's submission: the
+    /// record of build b keeps b's vertices, formats and count with the
+    /// matrix read there (not the later build's geometry), and is written
+    /// again when the later build's sources already hold that matrix; the
+    /// later build's sources and records are left to its own check. Only
+    /// the changed entry is written (80 bytes), the record copied once.
+    #[test]
+    fn late_transforms_go_into_their_own_builds_records() {
+        use record::late_transforms;
+        use victory_shader::georecord::{self as gr};
+        let bytes = |m: &[f32; 12]| m.iter().flat_map(|f| f.to_le_bytes()).collect::<Vec<u8>>();
+        let m: [f32; 12] = [0.0, 1.0, 0.0, 4.0, -1.0, 0.0, 0.0, 0.5, 0.0, 0.0, 2.0, -8.0];
+        let m2: [f32; 12] = [2.0, 0.0, 0.0, 1.0, 0.0, 2.0, 0.0, -3.0, 0.0, 0.0, 2.0, 0.25];
+        let (a, t, t2, at) = (0x4000_0000u64, 0x7000_0000u64, 0x7100_0000u64, 0x60_0000u64);
+        for rebuilt_as_mesh in [true, false] {
+            let mut fake = Fake::new();
+            let mut p = Planner::new(512 << 20);
+            p.georecord = true;
+            let (mesh, prop) = record_meshes(&mut fake);
+            fake.put(at, bytes(&m));
+            let moved = TitleGeometry { transform: at, ..prop };
+            // Build b of X and a top level on list L1.
+            let first = p.plan(&mut fake, vec![bottom(a, 0xa, vec![prop, moved])], 1);
+            let x = first.transforms[0].id;
+            let b = first.transforms[0].build;
+            let entry_b = p.structures[&x].sources.as_ref().unwrap()[1];
+            p.plan(&mut fake, vec![top(t, &[instance(a)])], 1);
+            let id = p.names[&t];
+            let place = p.structures[&id].record.as_ref().unwrap().tables[0];
+            assert_eq!((place.0, place.1), (x, b));
+            if !rebuilt_as_mesh {
+                // The title writes the matrix before build b+1 reads it.
+                fake.put(at, bytes(&m2));
+            }
+            // Build b+1 on list L2 (recorded first), and a top level of it.
+            let again = if rebuilt_as_mesh { TitleGeometry { transform: at, ..mesh } } else { moved };
+            p.plan(&mut fake, vec![bottom(a, 0xa, vec![prop, again])], 2);
+            assert_eq!(p.structures[&x].builds, b + 1);
+            let sources_b1 = p.structures[&x].sources.clone().unwrap();
+            assert_eq!(sources_b1[1].transform, Some(if rebuilt_as_mesh { m } else { m2 }.map(f32::to_bits)));
+            assert_eq!(sources_b1[1].vertex_format, if rebuilt_as_mesh { gr::QUANTIZED } else { gr::R32G32B32_FLOAT });
+            p.plan(&mut fake, vec![top(t2, &[instance(a)])], 2);
+            let later = p.record_bytes(p.names[&t2]).unwrap();
+            // At L1's submission the transform holds m2.
+            fake.put(at, bytes(&m2));
+            let title = fake.title.clone();
+            let mut read = |address: u64, out: &mut [u8]| {
+                title_bytes(&title, address, out.len()).map(|b| out.copy_from_slice(&b)).is_some()
+            };
+            let late = late_transforms(&first.transforms, &mut read, &mut |_, _| false);
+            let entry = gr::Geometry { transform: Some(m2.map(f32::to_bits)), ..entry_b };
+            assert_eq!(late[0].changed, [(1, entry)]);
+            let writes = fake.records.len();
+            p.transforms_late(&late, &mut |gpu, b| fake.record_write(gpu, b));
+            // Build b's record: b's entry with m2, all of it; one entry written.
+            let r = p.structures[&id].record.as_ref().unwrap();
+            let e = place.2 as usize + gr::GEOMETRY;
+            let mut want = [0u8; gr::GEOMETRY];
+            gr::put_geometry(&mut want, 0, &entry);
+            assert_eq!(r.bytes[e..e + gr::GEOMETRY], want);
+            assert_eq!(fake.records[writes..], [(r.gpu + e as u64, want.to_vec())]);
+            assert!(record_whole(&fake, r));
+            let record = p.record_bytes(id).unwrap();
+            let title = fake.title.clone();
+            let mut dword = |at| title_dword(&title, at);
+            let plain = gr::triangle(&record, &mut dword, 0, 0, 0).unwrap().positions;
+            assert_eq!(gr::triangle(&record, &mut dword, 0, 1, 0).map(|t| t.positions), Ok(plain.map(|v| gr::transformed(m2, v))));
+            // Build b+1's sources and record are its own.
+            assert_eq!(p.structures[&x].sources.as_deref(), Some(&sources_b1[..]));
+            assert_eq!(p.record_bytes(p.names[&t2]).unwrap(), later);
+            assert_eq!((p.window.records.late, p.window.records.late_unserved, p.window.records.late_entries), (1, 0, 1));
+        }
+    }
+
+    /// A record a list bound and that is let go of before the list's
+    /// submission (its top level built again in place, or let go of) is
+    /// still read by that list, against the card's build of the top level
+    /// it was written for: its build's late transforms go into it too,
+    /// while its memory is held (and into the record written since, with
+    /// the sources while that build is the last).
+    #[test]
+    fn late_transforms_go_into_records_let_go_of_before_the_submission() {
+        use record::{RecordBind, late_transforms};
+        use victory_shader::georecord::{self as gr};
+        let bytes = |m: &[f32; 12]| m.iter().flat_map(|f| f.to_le_bytes()).collect::<Vec<u8>>();
+        let m: [f32; 12] = [0.0, 1.0, 0.0, 4.0, -1.0, 0.0, 0.0, 0.5, 0.0, 0.0, 2.0, -8.0];
+        let m2: [f32; 12] = [2.0, 0.0, 0.0, 1.0, 0.0, 2.0, 0.0, -3.0, 0.0, 0.0, 2.0, 0.25];
+        let (a, t, at) = (0x4000_0000u64, 0x7000_0000u64, 0x60_0000u64);
+        for rebuilt in [true, false] {
+            let mut fake = Fake::new();
+            let mut p = Planner::new(512 << 20);
+            p.georecord = true;
+            let (_, prop) = record_meshes(&mut fake);
+            fake.put(at, bytes(&m));
+            let moved = TitleGeometry { transform: at, ..prop };
+            // Build b of X and build k of T on list L1: record R_k.
+            let first = p.plan(&mut fake, vec![bottom(a, 0xa, vec![prop, moved])], 1);
+            let (x, b) = (first.transforms[0].id, first.transforms[0].build);
+            let entry_b = p.structures[&x].sources.as_ref().unwrap()[1];
+            p.plan(&mut fake, vec![top(t, &[instance(a)])], 1);
+            let id = p.names[&t];
+            let rk = p.structures[&id].record.clone().unwrap();
+            assert_eq!((rk.tables[0].0, rk.tables[0].1), (x, b));
+            // A dispatch on L1 binds T: given R_k.
+            assert_eq!(p.record_bind(Some(p.structures[&id].gpu)), RecordBind::Record(rk.gpu));
+            // Before L1's submission T is built again in place, or let go of.
+            if rebuilt {
+                p.plan(&mut fake, vec![top(t, &[instance(a)])], 1);
+                assert_eq!(p.names[&t], id);
+                assert_ne!(p.structures[&id].record.as_ref().unwrap().span, rk.span);
+            } else {
+                p.retire(id);
+                assert!(p.structures.get(&id).and_then(|s| s.record.as_ref()).is_none());
+            }
+            assert!(p.records_held.iter().any(|h| h.2 == id && h.1.span == rk.span));
+            // At L1's submission the transform holds m2.
+            fake.put(at, bytes(&m2));
+            let title = fake.title.clone();
+            let mut read = |address: u64, out: &mut [u8]| {
+                title_bytes(&title, address, out.len()).map(|b| out.copy_from_slice(&b)).is_some()
+            };
+            let late = late_transforms(&first.transforms, &mut read, &mut |_, _| false);
+            let entry = gr::Geometry { transform: Some(m2.map(f32::to_bits)), ..entry_b };
+            assert_eq!(late[0].changed, [(1, entry)]);
+            p.transforms_late(&late, &mut |gpu, b| fake.record_write(gpu, b));
+            // R_k, held: b's entry with m2, in its memory.
+            let held = &p.records_held.iter().find(|h| h.1.span == rk.span).unwrap().1;
+            assert_eq!(held.gpu, rk.gpu);
+            let e = rk.tables[0].2 as usize + gr::GEOMETRY;
+            let mut want = [0u8; gr::GEOMETRY];
+            gr::put_geometry(&mut want, 0, &entry);
+            assert_eq!(held.bytes[e..e + gr::GEOMETRY], want);
+            assert!(record_whole(&fake, held));
+            let title = fake.title.clone();
+            let mut dword = |at| title_dword(&title, at);
+            let plain = gr::triangle(&held.bytes, &mut dword, 0, 0, 0).unwrap().positions;
+            let through = plain.map(|v| gr::transformed(m2, v));
+            assert_eq!(gr::triangle(&held.bytes, &mut dword, 0, 1, 0).map(|t| t.positions), Ok(through));
+            // R_{k+1}, if any, too; one geometry counted.
+            if rebuilt {
+                let now = p.record_bytes(id).unwrap();
+                assert_eq!(gr::triangle(&now, &mut dword, 0, 1, 0).map(|t| t.positions), Ok(through));
+                assert!(record_whole(&fake, p.structures[&id].record.as_ref().unwrap()));
+            }
+            let entries = if rebuilt { 2 } else { 1 };
+            assert_eq!((p.window.records.late, p.window.records.late_unserved, p.window.records.late_entries), (1, 0, entries));
+            check_planner(&p, "late into held");
+            // Its memory free: let go of whole, and no longer written.
+            p.frame(1 + KEEP_FRAMES);
+            assert!(p.records_held.iter().all(|h| h.1.span != rk.span) && record_free(&p, rk.span));
+            let writes = fake.records.len();
+            p.transforms_late(&late, &mut |gpu, b| fake.record_write(gpu, b));
+            assert_eq!(fake.records.len(), writes);
+        }
+    }
+
+    /// Record memory over `r`'s record: written whole last at its
+    /// address with a record's bytes, and since then only within it (an
+    /// entry written again, [`Planner::transforms_late`]), its own bytes
+    /// as those writes leave them.
+    fn record_whole(fake: &Fake, r: &record::RecordAt) -> bool {
+        let end = r.gpu + r.bytes.len() as u64;
+        let over = |(w, b): &&(u64, Vec<u8>)| *w < end && r.gpu < w + b.len() as u64;
+        let Some(whole) = fake.records.iter().rposition(|(w, b)| *w == r.gpu && b.len() == r.bytes.len()) else {
+            return false;
+        };
+        let mut memory = fake.records[whole].1.clone();
+        for (w, b) in fake.records[whole + 1..].iter().filter(|x| over(x)) {
+            if *w < r.gpu || w + b.len() as u64 > end {
+                return false;
+            }
+            let o = (w - r.gpu) as usize;
+            memory[o..o + b.len()].copy_from_slice(b);
+        }
+        memory[..] == r.bytes[..]
+    }
+
+    /// With a tidy pool and eviction (`VICTORY_HOST_RT_POOL=tidy`,
+    /// `VICTORY_HOST_RT_EVICT`): record memory is taken best fit; a record
+    /// lives exactly as long as its top level. Evicting the bottom level its
+    /// top levels name frees structure memory only (the records stay where
+    /// they were, whole and not free); a top level let go of takes its
+    /// record with it, dated alike by its last use (given back at once when
+    /// that is old), and a list that was given the top level holds both
+    /// until it is reset; a record written there later finds the range
+    /// free only then.
+    #[test]
+    fn records_go_with_their_top_levels_in_a_tidy_pool() {
+        let mut fake = Fake::new();
+        let mut p = Planner::new(CHUNK + (14 << 20));
+        p.set_tidy(true);
+        p.evict_after = Some(EVICT_FRAMES);
+        p.georecord = true;
+        assert!(p.pool.best && p.records.best);
+        let big = |dest| bottom(dest, 0xa, vec![tri(57, 6, 900_000, 10)]);
+        let (x, y, t, u) = (0x4000_0000u64, 0x4100_0000u64, 0x7000_0000u64, 0x7100_0000u64);
+        assert_eq!(p.plan(&mut fake, vec![big(x)], 1).ops.len(), 1);
+        assert_eq!(p.plan(&mut fake, vec![top(t, &[instance(x)]), top(u, &[instance(x)])], 10).ops.len(), 2);
+        let (tid, uid) = (p.names[&t], p.names[&u]);
+        let rt = p.structures[&tid].record.clone().unwrap();
+        let ru = p.structures[&uid].record.clone().unwrap();
+        let free = p.records.free();
+        // At the cap: x, named by no top level since, is evicted; the
+        // records stay.
+        let built = p.plan(&mut fake, vec![big(y)], 10 + EVICT_FRAMES + KEEP_FRAMES);
+        assert_eq!(built.ops.len(), 1);
+        assert_eq!((p.window.aged_out, p.window.aged_out_spared), (1, 1));
+        assert!(p.named(x).is_none() && p.tlas(t).is_none());
+        assert_eq!(p.structures[&tid].record.as_ref().map(|r| r.span), Some(rt.span));
+        assert_eq!(p.structures[&uid].record.as_ref().map(|r| r.span), Some(ru.span));
+        assert!(record_whole(&fake, &rt) && record_whole(&fake, &ru));
+        assert!(p.records_held.is_empty() && p.records.free() == free);
+        check_planner(&p, "evicted");
+        // u built again over y and given to a list: held (with y).
+        let now = 10 + EVICT_FRAMES + 2 * KEEP_FRAMES;
+        p.plan(&mut fake, vec![top(u, &[instance(y)])], now);
+        assert_eq!(p.names[&u], uid);
+        let ru2 = p.structures[&uid].record.clone().unwrap();
+        assert_ne!(ru2.span, ru.span);
+        let (gpu, hold, _) = p.bind(u, 99).unwrap();
+        assert_eq!(p.record_for(gpu), Some(ru2.gpu));
+        // t let go of: its record dated by t's last use, free at once.
+        let early = p.window.early;
+        p.retire(tid);
+        assert!(p.record_for(rt.gpu).is_none() && p.window.early == early + 1);
+        p.frame(now);
+        assert!(p.records_held.iter().all(|h| h.2 != tid), "{:?}", p.records_held);
+        // u let go of while the list holds it: its record stays with it (a
+        // top level keeps it), or waits for the list as u does; the one it
+        // had before, let go of when it was built again, waits for the list
+        // past KEEP_FRAMES.
+        p.retire(uid);
+        p.frame(now + KEEP_FRAMES);
+        let with_u = p.structures.get(&uid).and_then(|s| s.record.as_ref()).map(|r| r.span) == Some(ru2.span);
+        assert!(with_u || p.records_held.iter().any(|h| h.2 == uid && h.1.span == ru2.span));
+        assert!(p.records_held.iter().any(|h| h.2 == uid && h.1.span == ru.span), "{:?}", p.records_held);
+        assert!(!record_free(&p, ru2.span) && !record_free(&p, ru.span) && p.pins.contains_key(&uid));
+        check_planner(&p, "held");
+        // Record memory taken now finds the held range taken.
+        p.plan(&mut fake, vec![top(t, &[instance(y)])], now + KEEP_FRAMES);
+        let rt2 = p.structures[&p.names[&t]].record.clone().unwrap();
+        assert!(rt2.span.chunk != ru2.span.chunk || rt2.span.offset + rt2.span.len <= ru2.span.offset || ru2.span.offset + ru2.span.len <= rt2.span.offset);
+        assert!(record_whole(&fake, &ru2));
+        check_planner(&p, "taken");
+        // The list reset: free, unless u stays (kept), its record with it.
+        drop(hold);
+        p.frame(now + KEEP_FRAMES);
+        let live = p.structures.get(&uid).and_then(|s| s.record.as_ref()).map(|r| r.span);
+        assert_eq!(live.is_some(), !record_free(&p, ru2.span));
+        assert!(p.records_held.iter().all(|h| h.2 != uid) && record_free(&p, ru.span));
+        check_planner(&p, "reset");
+    }
+
+    /// Whether `span` of record memory lies in a free range.
+    fn record_free(p: &Planner, span: Span) -> bool {
+        p.records.chunks[span.chunk].free.iter().any(|(&at, &n)| at <= span.offset && span.offset + span.len <= at + n)
     }
 }

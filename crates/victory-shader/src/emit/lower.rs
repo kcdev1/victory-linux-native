@@ -29,6 +29,21 @@ pub(super) mod intersect;
 /// child module so it shares the emitter's state.
 #[path = "hosted.rs"]
 pub(super) mod hosted;
+/// The stand-ins of the distant sun shadow tracers' walks
+/// (`crate::splice::sun`).
+#[path = "hosted_sun.rs"]
+pub(super) mod hosted_sun;
+/// The stand-ins of the sun family's far walks (`crate::splice::walks`).
+#[path = "hosted_walks.rs"]
+pub(super) mod hosted_walks;
+/// The reflection tracer's in-loop alpha test run per candidate
+/// (`crate::splice::reflect`).
+#[path = "hosted_reflect.rs"]
+pub(super) mod hosted_reflect;
+/// The stand-in of the reflection tracer's normal blocks, through the
+/// geometry record (`crate::georecord`).
+#[path = "hosted_normal.rs"]
+pub(super) mod hosted_normal;
 
 type Why = &'static str;
 
@@ -87,6 +102,16 @@ pub(crate) struct Lowered {
     /// Test builds: the bits of every f32 constant the module holds.
     #[cfg(test)]
     pub floats: Vec<u32>,
+    /// Test builds: the predicate of every compare the lowering made, in
+    /// order (before the module's clean-up).
+    #[cfg(test)]
+    pub cmps: Vec<u8>,
+    /// Test builds: what every `dx.op` call and store was given, in order,
+    /// with the operands that are constant expressions worked out
+    /// (`bitcode::fold`): a program whose inputs are literals run on
+    /// numbers.
+    #[cfg(test)]
+    pub given: Vec<super::bitcode::fold::Given>,
 }
 
 pub(crate) struct Parts<'a> {
@@ -324,6 +349,10 @@ struct Lower<'a> {
     /// a cell of room 0 (`VICTORY_CACHE_ROOMS`, [`crate::rooms`]), by block
     /// and instruction.
     rooms: HashMap<(usize, usize), crate::rooms::Compare>,
+    /// The scalar loads of the cube arrays' descriptors, whose 2D-array
+    /// accesses are lowered as a cube array's (`VICTORY_CUBE_ARRAYS`,
+    /// [`crate::cube_arrays`]); empty without the rule.
+    cube_arrays: HashSet<Site>,
     /// How lane masks become data.
     mask_data: MaskData,
     /// The instruction being lowered may read lane masks as data.
@@ -1507,6 +1536,15 @@ pub fn host_max_wave() -> u32 {
 }
 
 #[cfg(test)]
+#[cfg(test)]
+thread_local! {
+    /// Tests only: what a test does with each module this thread lowers,
+    /// before it is written out.
+    #[allow(clippy::type_complexity)]
+    pub(super) static TEST_MODULE: std::cell::RefCell<Option<Box<dyn FnMut(&super::bitcode::Module)>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
 thread_local! {
     /// A test's host wave size, for its thread only ([`set_host_max_wave`] is the process's).
     pub(super) static TEST_HOST_WAVE: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
@@ -2297,6 +2335,11 @@ impl<'a> Lower<'a> {
             fence_only,
             half_outputs: half_outputs(&x.native.io, &x.outputs),
             rooms: if crate::rooms::on() { crate::rooms::compares(p, Some(x.st)) } else { HashMap::new() },
+            cube_arrays: if crate::cube_arrays::on() {
+                crate::cube_arrays::loads(p, &x.res.descriptors, &crate::cube_arrays::notes())
+            } else {
+                HashSet::new()
+            },
             mask_data: match x.native.stage {
                 HwStage::Cs => MaskData::Console,
                 HwStage::Ps | HwStage::Vs => MaskData::Host,
@@ -2326,6 +2369,22 @@ impl<'a> Lower<'a> {
         }
     }
 
+    /// The code bytes of the tables the stand-ins of the reflection
+    /// tracer's regions in this program read (`splice::reflect::Rays::
+    /// table`): none unless it is spliced.
+    fn reflect_tables(&self) -> Vec<u32> {
+        self.x
+            .p
+            .blocks
+            .iter()
+            .flat_map(|b| &b.insts)
+            .filter_map(|i| i.machine.hosted_region())
+            .filter_map(crate::splice::reflect::rays_of)
+            .filter_map(|d| d.table)
+            .map(|(at, literal)| (at as u32 + 4).wrapping_add(literal) & !3)
+            .collect()
+    }
+
     /// The dword of the program's code at byte `byte` (a constant table
     /// the compiler appends to the code), as an internal constant array.
     // shortcut: an index outside the table reads its last dword (the
@@ -2348,6 +2407,9 @@ impl<'a> Lower<'a> {
                     }))
                     .filter(|a| a.param == CODE)
                     .map(|a| a.offset & !3)
+                    // (and the normal blocks' tables the reflection
+                    // tracer's stand-ins read, whose loads they replace)
+                    .chain(self.reflect_tables())
                     .min()
                     .ok_or("a code table")?;
                 let code = &self.x.native.code;
@@ -2975,6 +3037,18 @@ impl<'a> Lower<'a> {
             depth_blocks: self.depth_blocks,
             #[cfg(test)]
             floats: self.s.m.float_consts(),
+            #[cfg(test)]
+            cmps: self.s.m.cmp_preds(),
+            #[cfg(test)]
+            given: {
+                // (a test's own look at the module: `TEST_MODULE`)
+                TEST_MODULE.with_borrow_mut(|f| {
+                    if let Some(f) = f.as_mut() {
+                        f(&self.s.m);
+                    }
+                });
+                super::bitcode::fold::given(&self.s.m)
+            },
             wave_size,
             cmp_samplers,
             root_cbvs,
@@ -4158,6 +4232,61 @@ impl<'a> Lower<'a> {
         self.s.m.cmp(c, pred::IUGT, abs, inf)
     }
 
+    /// Whether `a` or `b` is a NaN, by their bits ([`Self::is_nan_f32`]).
+    fn either_nan(&mut self, a: V, b: V) -> V {
+        let nan_a = self.is_nan_f32(a);
+        if a == b {
+            return nan_a;
+        }
+        let nan_b = self.is_nan_f32(b);
+        self.s.m.bin(self.cur, Bin::Or, nan_a, nan_b)
+    }
+
+    /// A float compare of `form` with its NaN case told by the operands'
+    /// bits (`VICTORY_NAN_EXACT`, [`crate::nan_exact`]; mechanism from
+    /// mandy a4fcebbf1): what the ordered compares say of two numbers,
+    /// held to "neither is a NaN" where the form is false for a NaN and
+    /// joined with "either is a NaN" where it is true for one. No
+    /// unordered `fcmp` is written, and no ordered one decides a NaN case
+    /// alone, so a driver that folds a compare's NaN case under fast math
+    /// changes nothing.
+    fn compare_exact(&mut self, form: crate::nan_exact::Form, a: V, b: V) -> V {
+        use crate::nan_exact::{Numbers, Relation};
+        let c = self.cur;
+        let nan = self.either_nan(a, b);
+        let numbers = match form.numbers {
+            Numbers::True => None,
+            Numbers::Any(relations) => Some(relations.iter().fold(None, |any, relation| {
+                let p = match relation {
+                    Relation::Less => pred::OLT,
+                    Relation::Equal => pred::OEQ,
+                    Relation::LessEqual => pred::OLE,
+                    Relation::Greater => pred::OGT,
+                    Relation::GreaterEqual => pred::OGE,
+                };
+                let r = self.s.m.cmp(c, p, a, b);
+                Some(match any {
+                    Some(any) => self.s.m.bin(c, Bin::Or, any, r),
+                    None => r,
+                })
+            })),
+        };
+        let yes = self.s.m.bool(true);
+        match (numbers, form.nan) {
+            // True for any two numbers: all that is left is the NaN case.
+            (None, true) => yes,
+            (None, false) => self.s.m.bin(c, Bin::Xor, nan, yes),
+            // Never true for two numbers.
+            (Some(None), true) => nan,
+            (Some(None), false) => self.s.m.bool(false),
+            (Some(Some(r)), true) => self.s.m.bin(c, Bin::Or, r, nan),
+            (Some(Some(r)), false) => {
+                let no_nan = self.s.m.bin(c, Bin::Xor, nan, yes);
+                self.s.m.bin(c, Bin::And, r, no_nan)
+            }
+        }
+    }
+
     /// The median of three. With a NaN among them the hardware gives the
     /// minimum of the three instead (the host's minimum skips NaNs, so that
     /// is the smallest number among them).
@@ -4905,7 +5034,14 @@ impl<'a> Lower<'a> {
         let (tie, width) = (self.s.m.i32(DEPTH_TIE_ULPS), self.s.m.i32(2 * DEPTH_TIE_ULPS));
         let steps = self.s.m.bin(c, Bin::Add, steps, tie);
         let within = self.s.m.cmp(c, pred::IULE, steps, width);
-        let ordered = self.s.m.cmp(c, pred::ORD, z, d);
+        // (By their bits with `VICTORY_NAN_EXACT`: [`crate::nan_exact`].)
+        let ordered = if crate::nan_exact::on() {
+            let nan = self.either_nan(z, d);
+            let yes = self.s.m.bool(true);
+            self.s.m.bin(c, Bin::Xor, nan, yes)
+        } else {
+            self.s.m.cmp(c, pred::ORD, z, d)
+        };
         let near = self.s.m.bin(c, Bin::And, within, ordered);
         let also = self.s.m.select(c, near, k2, zero);
         let outcome = self.s.m.bin(c, Bin::Or, outcome, also);
@@ -5685,6 +5821,22 @@ impl<'a> Lower<'a> {
         }
         // A region the host runs as ray queries (`crate::splice`), and
         // the material load it keeps (run inside its queries).
+        // (a distant sun walk's stand-in runs what it keeps itself)
+        if let Some(r) = self.hosted_reflect(inst, b, i) {
+            return r;
+        }
+        if self.kept_by_reflect(b, i) {
+            return Ok(());
+        }
+        if let Some(r) = self.hosted_sun(inst, b, i) {
+            return r;
+        }
+        if let Some(r) = self.hosted_far_walk(inst, b, i) {
+            return r;
+        }
+        if self.kept_by_sun(b, i) {
+            return Ok(());
+        }
         if inst.machine.hosted_region().is_some() {
             return self.hosted(inst, b, i).map_err(|why| unsupported(offset, why));
         }
@@ -6626,6 +6778,20 @@ impl<'a> Lower<'a> {
                         1 => 2,
                         2 => 4,
                         4 => 6,
+                        // A cube array's (`VICTORY_CUBE_ARRAYS`,
+                        // [`crate::cube_arrays`]): by the descriptor, not
+                        // by this use of it, which may be one the rule
+                        // leaves a 2D array's (a load) ahead of the sample
+                        // that is lowered as a cube array's. The words
+                        // are the descriptor's either way.
+                        5 if !uav
+                            && self
+                                .descriptors
+                                .get(&(at, false))
+                                .is_some_and(|d| crate::cube_arrays::among(&self.cube_arrays, d)) =>
+                        {
+                            crate::cube_arrays::KIND
+                        }
                         5 => 7,
                         _ => return Err("an image dimension (cube or MSAA)"),
                     };
@@ -6756,6 +6922,13 @@ impl<'a> Lower<'a> {
                     1 => (one, one),
                     2 => (field(self, 1), one),
                     6 => (one, field(self, 1)),
+                    // A cube array's layers are its faces (the host counts
+                    // its cubes).
+                    crate::cube_arrays::KIND => {
+                        let (h, cubes) = (field(self, 1), field(self, 2));
+                        let six = self.s.m.i32(6);
+                        (h, self.s.m.bin(c, Bin::Mul, cubes, six))
+                    }
                     _ => (field(self, 1), field(self, 2)),
                 };
                 let levels = if uav { one } else { field(self, 3) };
@@ -6779,7 +6952,8 @@ impl<'a> Lower<'a> {
                 let hi = self.s.m.bin(c, Bin::And, hi, mask);
                 let ht = self.s.m.bin(c, Bin::Shl, height, k14);
                 let d2 = self.s.m.bin(c, Bin::Or, hi, ht);
-                let ty = [0, 8, 9, 0, 10, 0, 12, 13][kind as usize];
+                // (a cube array's type is a cube's, 11)
+                let ty = [0, 8, 9, 0, 10, 0, 12, 13, 0, 11][kind as usize];
                 let base = k(self, 0xFAC | ty << 28);
                 let last = self.s.m.bin(c, Bin::Shl, levels, k16);
                 let d3 = self.s.m.bin(c, Bin::Or, base, last);
@@ -7240,7 +7414,11 @@ impl<'a> Lower<'a> {
                 let index = self.heap_index(*load, *first, sampler)?;
                 // A waterfall loop's load at the first lane's offset reads
                 // each lane's own entry (see `resource::Waterfall`).
-                let per_lane = self.x.res.waterfall.loads.contains(load);
+                // (so does one a distant sun walk's stand-in runs)
+                // (and one an alpha test's stand-in runs, `hosted_reflect.rs`)
+                let per_lane = self.x.res.waterfall.loads.contains(load)
+                    || self.sun_keeps(load.0, load.1)
+                    || self.reflect_keeps(load.0, load.1);
                 let h = self
                     .s
                     .heap_handle(self.cur, index, sampler, per_lane, props);
@@ -9283,7 +9461,12 @@ impl<'a> Lower<'a> {
             let t = self.binary(35, a, lo);
             let t = self.binary(36, t, hi);
             let r = self.s.m.cast(c, Cast::FpToSi, t, i32t);
-            let nan = self.s.m.cmp(c, pred::UNO, a, a);
+            // (By its bits with `VICTORY_NAN_EXACT`: [`crate::nan_exact`].)
+            let nan = if crate::nan_exact::on() {
+                self.is_nan_f32(a)
+            } else {
+                self.s.m.cmp(c, pred::UNO, a, a)
+            };
             let z = self.s.m.i32(0);
             let r = self.s.m.select(c, nan, z, r);
             return self.write_half(inst, r, guard);
@@ -10008,7 +10191,9 @@ impl<'a> Lower<'a> {
                 } else {
                     (self.fsrc(inst, 0)?, self.fsrc(inst, 1)?)
                 };
-                if op == "lg" {
+                if let Some(form) = crate::nan_exact::form(op).filter(|_| crate::nan_exact::on()) {
+                    self.compare_exact(form, a, b)
+                } else if op == "lg" {
                     // Ordered and not equal, false for a NaN, as `olt | ogt`.
                     // `fcmp one` means the same, but the AMD D3D12 driver
                     // runs it as unordered (true for a NaN) where NVIDIA
@@ -10489,7 +10674,9 @@ impl<'a> Lower<'a> {
             return Ok(());
         }
         // A waterfall loop's load reads each lane's own entry ([`Self::handle`]).
-        let uniform = !self.x.res.waterfall.loads.contains(&load);
+        let uniform = !self.x.res.waterfall.loads.contains(&load)
+            && !self.sun_keeps(load.0, load.1)
+            && !self.reflect_keeps(load.0, load.1);
         // Everything that can fail, in the current block.
         let index = self.heap_index(load, first, false)?;
         let mut guard = self.guard(b, i)?;
@@ -10761,6 +10948,27 @@ impl<'a> Lower<'a> {
             || self
                 .used_kind(src)
                 .is_some_and(|u| u.kind == ResourceType::Uav);
+        // A cube array's access, which the console compiler writes as a 2D
+        // array's (`VICTORY_CUBE_ARRAYS`, [`crate::cube_arrays`], after
+        // revictory f60e7a7).
+        let kind = if kind == 7
+            && !uav
+            && crate::cube_arrays::reads(name)
+            && crate::cube_arrays::among(&self.cube_arrays, src)
+        {
+            crate::cube_arrays::KIND
+        } else {
+            kind
+        };
+        let cube_array = kind == crate::cube_arrays::KIND;
+        if cube_array && crate::cube_arrays::why() {
+            eprintln!(
+                "CUBE-ARRAY {:016x} {:#x} {name} dmask {dmask:#x}: {}",
+                super::allow::program().unwrap_or(0),
+                inst.machine.offset,
+                crate::cube_arrays::told_by(self.x.p, &self.x.res.descriptors, &crate::cube_arrays::notes(), src)
+            );
+        }
         let props = (kind | if uav { 0x1000 } else { 0 }, 0x409);
         if let Some(op) = name.strip_prefix("image_atomic_") {
             // GLC returns the old value. DXIL implements subtraction by adding
@@ -10963,6 +11171,12 @@ impl<'a> Lower<'a> {
             for (k, ch) in (0..4u32).filter(|ch| dmask >> ch & 1 != 0).enumerate() {
                 let x = if ch == 3 && uav || !present[ch as usize] {
                     one
+                } else if ch == 2 && cube_array {
+                    // The console's size query counts a cube array's
+                    // layers (its faces); the host's its cubes.
+                    let cubes = self.s.m.extract(c, d, ch);
+                    let six = self.s.m.i32(6);
+                    self.s.m.bin(c, Bin::Mul, cubes, six)
                 } else {
                     self.s.m.extract(c, d, ch)
                 };
@@ -10995,8 +11209,9 @@ impl<'a> Lower<'a> {
                 + usize::from(cmp);
             // Coordinates the size divides (not the array slice); explicit
             // gradients (x then y) come before the coordinates.
-            let spatial = coords - usize::from(kind == 6 || kind == 7);
-            // A cube's gradients are the two of its face coordinates.
+            let spatial = coords - usize::from(kind == 6 || kind == 7 || cube_array);
+            // A cube's gradients are the two of its face coordinates (a
+            // cube array's too: `spatial`).
             let grads = if kind == 5 { 2 } else { spatial };
             // `VICTORY_SAMPLE_D_G16=1`: 16-bit derivatives come with the
             // `_g16` opcodes (refused here) only, a16 packs the coordinates
@@ -11027,6 +11242,9 @@ impl<'a> Lower<'a> {
             if kind == 5 && (*unorm || op == 81) {
                 return Err("a cube sample with texel coordinates or a level query");
             }
+            if cube_array && *unorm {
+                return Err("a cube array sample with texel coordinates");
+            }
             // Derivative `k` of direction `axis` (x, then y) as a float.
             let deriv = |l: &mut Self, axis: usize, k: usize| -> Result<V, Why> {
                 let base = first + axis * deriv_regs;
@@ -11042,8 +11260,17 @@ impl<'a> Lower<'a> {
                 let x = addr_packed(self, coord_base, k)?;
                 *slot = to_float(self, x);
             }
-            if kind == 5 {
-                let dir = self.cube_direction(cs[0], cs[1], cs[2]);
+            if kind == 5 || cube_array {
+                // A cube's third coordinate is the face; a cube array's
+                // holds the cube too, which goes fourth.
+                let face = if cube_array {
+                    let (cube, face) = self.slice_apart(cs[2]);
+                    cs[3] = cube;
+                    face
+                } else {
+                    cs[2]
+                };
+                let dir = self.cube_direction(cs[0], cs[1], face);
                 cs[..3].copy_from_slice(&dir);
             }
             if *unorm {
@@ -11081,7 +11308,7 @@ impl<'a> Lower<'a> {
                 }
                 return Ok(());
             }
-            let offsets = if kind == 5 {
+            let offsets = if kind == 5 || cube_array {
                 0
             } else {
                 (coords - usize::from(kind == 6 || kind == 7)).min(3)
@@ -11193,7 +11420,7 @@ impl<'a> Lower<'a> {
                         )
                     }
                 }
-                63 if kind == 5 => {
+                63 if kind == 5 || cube_array => {
                     // A cube with explicit gradients: the host wants them
                     // as changes of the direction, the console gives the
                     // changes of the face coordinates (the face is one
@@ -11469,8 +11696,10 @@ impl<'a> Lower<'a> {
     /// console takes s and t in [1, 2] (`v_cubesc`/`v_cubetc` over
     /// `|v_cubema|`, plus 1.5) and the face id (`v_cubeid`), which the
     /// host's cube sampling turns back into the same texel.
-    // shortcut: the view is taken as a cube, not a cube array (whose face
-    // operand adds 8 × the slice).
+    // shortcut: a cube array's access (a 2D array's to the console compiler,
+    // its slice the face plus 8 × the cube) stays a 2D array's against the
+    // title's cube array view; `VICTORY_CUBE_ARRAYS=1` takes it apart
+    // ([`Self::slice_apart`]).
     fn cube_direction(&mut self, s: V, t: V, face: V) -> [V; 3] {
         let c = self.cur;
         let k = |l: &mut Self, v: f32| l.s.m.f32(v.to_bits());
@@ -11501,6 +11730,24 @@ impl<'a> Lower<'a> {
             }
             r
         })
+    }
+
+    /// The cube and the face in a cube array access's slice operand, the
+    /// face plus 8 × the cube (`VICTORY_CUBE_ARRAYS`): the cube is the
+    /// slice's eighths rounded down, the face what is left, as
+    /// [`crate::cube_arrays::apart`] models it (a test runs the two against
+    /// each other). The host takes the face as part of the direction
+    /// ([`Self::cube_direction`]) and the cube as the fourth coordinate.
+    /// The arithmetic is revictory f60e7a7's (`emit/cube.rs`,
+    /// `cube_array_coords`).
+    fn slice_apart(&mut self, slice: V) -> (V, V) {
+        use crate::cube_arrays::{PER_STEP, STEP};
+        let c = self.cur;
+        let [per_step, step] = [PER_STEP, STEP].map(|k| self.s.m.f32(k.to_bits()));
+        let eighths = self.s.m.bin(c, Bin::Mul, slice, per_step);
+        let cube = self.unary(27, eighths); // rounded down
+        let before = self.s.m.bin(c, Bin::Mul, cube, step);
+        (cube, self.s.m.bin(c, Bin::Sub, slice, before))
     }
 
     fn buffer(&mut self, inst: &Inst, b: usize, i: usize) -> Result<(), Why> {
@@ -13753,6 +14000,318 @@ mod tests {
         }
     }
 
+    /// A compute program that samples a cube array as the console compiler
+    /// writes it (a 2D-array `image_sample_lz` through the cube array's
+    /// descriptor, its slice by `slice`: `crate::cube_arrays::words`), asks
+    /// its size with `size`, and stores the red channel (and the size's
+    /// third) to a raw UAV; lowered with `VICTORY_CUBE_ARRAYS` as `rule`
+    /// and `notes` as the compiler's of its descriptor loads.
+    fn cube_array(
+        slice: Option<crate::cube_arrays::words::Slice>,
+        size: bool,
+        rule: bool,
+        notes: &[crate::native::LoadNote],
+    ) -> Lowered {
+        cube_array_at([0.25, -1.0, 0.5], 2.0, slice, size, rule, notes)
+    }
+
+    /// [`cube_array`] sampling cube `cube` at the direction `dir` stands
+    /// for (`crate::cube_arrays::words::sample`).
+    fn cube_array_at(
+        dir: [f32; 3],
+        cube: f32,
+        slice: Option<crate::cube_arrays::words::Slice>,
+        size: bool,
+        rule: bool,
+        notes: &[crate::native::LoadNote],
+    ) -> Lowered {
+        use crate::cube_arrays::words;
+        let mut w = words::TABLES.to_vec();
+        w.extend([
+            0xF408_0302, 0xFA00_0020, // s_load_dwordx4 s[12:15], s[4:5], 32 (raw UAV)
+            0x7E1E_0280,              // v15 = 0
+        ]);
+        if let Some(slice) = slice {
+            w.extend(words::sample(dir, cube, slice));
+            // buffer_store_dword v10, v15, s[12:15], 0 offen
+            w.extend([0xE070_1000, 0x8003_0A0F]);
+        }
+        if size {
+            w.extend(words::SIZE);
+            // buffer_store_dword v13, v15, s[12:15], 0 offen offset:4
+            w.extend([0xE070_1004, 0x8003_0D0F]);
+        }
+        w.push(S_ENDPGM);
+        let (layout, mut used) = texture_tables();
+        used.push(UsedResource {
+            kind: ResourceType::Uav,
+            root: RootType::Table,
+            table_offset_dwords: 8,
+            lower_bound: 0,
+            stride: 0,
+            dwords: 4,
+            user_data: 0,
+            slot: 0,
+        });
+        crate::cube_arrays::TEST_ON.set(Some(rule));
+        let l = crate::cube_arrays::with_notes(notes.to_vec(), || lower_with(&w, layout, used));
+        crate::cube_arrays::TEST_ON.set(None);
+        l.unwrap()
+    }
+
+    /// The view kinds (DXIL's) of a lowered program's texture handles.
+    fn view_kinds(l: &Lowered) -> Vec<u32> {
+        let mut kinds: Vec<u32> = l.annotations.iter().map(|a| a.0 & 0xFF).filter(|k| (1..=9).contains(k)).collect();
+        kinds.sort_unstable();
+        kinds.dedup();
+        kinds
+    }
+
+    /// `VICTORY_CUBE_ARRAYS` (after revictory f60e7a7): the 2D-array sample
+    /// the console compiler writes for a `TextureCubeArray` is one of a
+    /// cube array (kind 9), its slice taken apart into the cube and the
+    /// face; without the rule it is a 2D array's, as before.
+    #[test]
+    fn a_cube_arrays_sample_is_a_cube_arrays_with_the_rule() {
+        use crate::cube_arrays::words::Slice;
+        let eighth = 0.125f32.to_bits();
+        let n = |l: &Lowered, name: &str| l.ops.iter().filter(|o| *o == name).count();
+        for slice in [Slice::Compiled, Slice::Fused, Slice::Face, Slice::Added] {
+            let unset = cube_array(Some(slice), false, false, &[]);
+            assert_eq!(view_kinds(&unset), [7], "{slice:?}: {:?}", unset.annotations);
+            assert!(!unset.floats.contains(&eighth), "{slice:?}");
+            let on = cube_array(Some(slice), false, true, &[]);
+            assert_eq!(view_kinds(&on), [9], "{slice:?}: {:?}", on.annotations);
+            assert!(on.annotations.contains(&(9, 0x409)), "{:?}", on.annotations);
+            // The cube: the slice's eighths, rounded down (one unary more);
+            // the same one sample, at level 0.
+            assert!(on.floats.contains(&eighth), "{slice:?}");
+            assert_eq!(n(&on, "unary.f32"), n(&unset, "unary.f32") + 1, "{slice:?}: {:?}", on.ops);
+            for name in ["sampleLevel.f32", "rawBufferStore.i32", "annotateHandle", "getDimensions"] {
+                assert_eq!(n(&on, name), n(&unset, name), "{slice:?} {name}: {:?}", on.ops);
+            }
+            assert_eq!(n(&on, "sampleLevel.f32"), 1);
+        }
+    }
+
+    /// The cube array form run on numbers (`bitcode::fold`; no test
+    /// before this one executed it): for a direction on each face and
+    /// several cubes, the program's own cube instructions make the face
+    /// coordinates and the slice, and the sample the lowering writes is
+    /// given, with the rule, that direction and, fourth, that cube. Without
+    /// the rule it is given the face coordinates and the slice as they are
+    /// (what a 2D array takes), and the slice comes apart into the same
+    /// cube and face by the model (`crate::cube_arrays::apart`).
+    #[test]
+    fn a_cube_arrays_sample_reads_its_cube_at_its_direction() {
+        use crate::cube_arrays::words::Slice;
+        // (opcode, view, sampler, then the four coordinates)
+        let coords = |l: &Lowered| -> [f32; 4] {
+            let samples: Vec<_> = l.given.iter().filter(|g| g.name == "sampleLevel.f32").collect();
+            assert_eq!(samples.len(), 1);
+            [3, 4, 5, 6].map(|k| samples[0].f32(k).unwrap_or(f32::NAN))
+        };
+        // The faces in the host's order: +x, -x, +y, -y, +z, -z; the major
+        // axis is 1 long, so the direction comes back as it went in.
+        let towards: [[f32; 3]; 6] = [
+            [1.0, 0.25, -0.5],
+            [-1.0, -0.75, 0.5],
+            [0.25, 1.0, 0.5],
+            [-0.5, -1.0, 0.125],
+            [0.5, -0.25, 1.0],
+            [-0.75, 0.5, -1.0],
+        ];
+        for (face, to) in towards.into_iter().enumerate() {
+            // (the test program's cube instructions negate the second)
+            let dir = [to[0], -to[1], to[2]];
+            for cube in [0.0f32, 1.0, 2.0, 5.0, 31.0, 255.0] {
+                for slice in [Slice::Compiled, Slice::Fused, Slice::Face, Slice::Added] {
+                    // (the last two programs read the first cube)
+                    let cube = if matches!(slice, Slice::Face | Slice::Added) { 0.0 } else { cube };
+                    let what = format!("face {face} cube {cube} {slice:?}");
+                    let unset = coords(&cube_array_at(dir, cube, Some(slice), false, false, &[]));
+                    assert_eq!(unset[2], face as f32 + 8.0 * cube, "{what}: the slice");
+                    assert_eq!(crate::cube_arrays::apart(unset[2]), (cube, face as f32), "{what}");
+                    assert!((1.0..=2.0).contains(&unset[0]) && (1.0..=2.0).contains(&unset[1]), "{what}: {unset:?}");
+                    let on = coords(&cube_array_at(dir, cube, Some(slice), false, true, &[]));
+                    assert_eq!(on[3], cube, "{what}: the cube is the fourth coordinate, {on:?}");
+                    for k in 0..3 {
+                        assert!((on[k] - to[k]).abs() < 1e-5, "{what}: {on:?} for {to:?}");
+                    }
+                    // The major axis is the face's, exactly.
+                    assert_eq!(on[face / 2], if face % 2 == 0 { 1.0 } else { -1.0 }, "{what}: {on:?}");
+                }
+            }
+        }
+    }
+
+    /// What is not a cube array's access stays what it was, bit for bit:
+    /// a slice no cube instruction makes, one behind a modifier, and any
+    /// access the compiler noted as another kind of view; a note of a cube
+    /// array makes one without the cube instructions.
+    #[test]
+    fn only_a_cube_arrays_accesses_change_with_the_rule() {
+        use crate::cube_arrays::words::{Slice, VIEW_LOAD};
+        let note = |kind| crate::native::LoadNote { at: VIEW_LOAD, class: 0, kind, register: 0, space: 0 };
+        for slice in [Slice::Number(21.0), Slice::Modified] {
+            let unset = cube_array(Some(slice), true, false, &[]);
+            let on = cube_array(Some(slice), true, true, &[]);
+            assert_eq!(view_kinds(&on), [7], "{slice:?}");
+            assert_eq!(on.dxil, unset.dxil, "{slice:?}");
+        }
+        let unset = cube_array(Some(Slice::Compiled), true, false, &[]);
+        let noted_2d = cube_array(Some(Slice::Compiled), true, true, &[note(7)]);
+        assert_eq!(noted_2d.dxil, unset.dxil);
+        // The notes alone change nothing without the rule.
+        assert_eq!(cube_array(Some(Slice::Number(21.0)), true, false, &[note(9)]).dxil, cube_array(Some(Slice::Number(21.0)), true, false, &[]).dxil);
+        let noted = cube_array(Some(Slice::Number(21.0)), true, true, &[note(9)]);
+        assert_eq!(view_kinds(&noted), [9], "{:?}", noted.annotations);
+    }
+
+    /// The words of a cube array's descriptor read as numbers are a cube
+    /// array's whichever access comes first: with a 2D-array load (which
+    /// the rule leaves a 2D array's) ahead of the sample, the descriptor's
+    /// own handle, made at its load, is still a cube array's, so its layers
+    /// are counted as the sample's are. Without the rule nothing is a cube
+    /// array's.
+    #[test]
+    fn a_cube_arrays_descriptor_words_do_not_depend_on_its_first_use() {
+        use crate::cube_arrays::words::{self, Slice};
+        let lowered = |rule: bool, load_first: bool| {
+            let mut w = words::TABLES.to_vec();
+            w.extend([
+                0xF408_0302, 0xFA00_0020, // s_load_dwordx4 s[12:15], s[4:5], 32 (raw UAV)
+                0x7E1E_0280,              // v15 = 0
+            ]);
+            if load_first {
+                // image_load v12, v[0:2], s[16:23] dmask:0x1 dim:2D_ARRAY
+                w.extend([0xF000_0128, 0x0004_0C00]);
+            }
+            w.extend(words::sample([0.25, -1.0, 0.5], 2.0, Slice::Compiled));
+            // buffer_store_dword v10, v15, s[12:15], 0 offen
+            w.extend([0xE070_1000, 0x8003_0A0F, S_ENDPGM]);
+            let (layout, mut used) = texture_tables();
+            used.push(UsedResource {
+                kind: ResourceType::Uav,
+                root: RootType::Table,
+                table_offset_dwords: 8,
+                lower_bound: 0,
+                stride: 0,
+                dwords: 4,
+                user_data: 0,
+                slot: 0,
+            });
+            crate::cube_arrays::TEST_ON.set(Some(rule));
+            let l = lower_with(&w, layout, used);
+            crate::cube_arrays::TEST_ON.set(None);
+            l.unwrap()
+        };
+        // The texture handles' kinds in the order they were made: the
+        // descriptor's own (for its words) first, at its load.
+        let kinds = |l: &Lowered| -> Vec<u32> {
+            l.annotations.iter().map(|a| a.0 & 0xFF).filter(|k| (1..=9).contains(k)).collect()
+        };
+        let n = |l: &Lowered, name: &str| l.ops.iter().filter(|o| *o == name).count();
+        assert_eq!(kinds(&lowered(true, false)), [9]);
+        let both = lowered(true, true);
+        assert_eq!(n(&both, "textureLoad.f32"), 1, "{:?}", both.ops);
+        assert_eq!(kinds(&both), [9, 7], "the descriptor's and the sample's, then the load's: {:?}", both.annotations);
+        assert_eq!(kinds(&lowered(false, true)), [7]);
+        assert_eq!(kinds(&lowered(false, false)), [7]);
+    }
+
+    /// A cube array's size query goes through the cube array's handle too
+    /// (the sample tells the descriptor's kind), and so does one of a
+    /// program that only asks the size, by the compiler's note.
+    #[test]
+    fn a_cube_arrays_size_query_is_a_cube_arrays_with_the_rule() {
+        use crate::cube_arrays::words::{Slice, VIEW_LOAD};
+        let n = |l: &Lowered, name: &str| l.ops.iter().filter(|o| *o == name).count();
+        let both = cube_array(Some(Slice::Compiled), true, true, &[]);
+        assert_eq!(view_kinds(&both), [9], "{:?}", both.annotations);
+        // (the query, and the words of the two views' descriptors rebuilt
+        // from their sizes, `Lower::descriptor_data`)
+        assert_eq!(n(&both, "getDimensions"), 3, "{:?}", both.ops);
+        assert_eq!(n(&cube_array(Some(Slice::Compiled), true, false, &[]), "getDimensions"), 3);
+        let note = crate::native::LoadNote { at: VIEW_LOAD, class: 0, kind: 9, register: 0, space: 0 };
+        let unset = cube_array(None, true, false, &[note]);
+        let on = cube_array(None, true, true, &[note]);
+        assert_eq!(view_kinds(&unset), [7]);
+        assert_eq!(view_kinds(&on), [9]);
+        assert_eq!(on.ops, unset.ops);
+        // (the layers: six times the cubes)
+        assert_ne!(on.dxil, cube_array(None, true, true, &[]).dxil);
+        assert_eq!(cube_array(None, true, true, &[]).dxil, cube_array(None, true, false, &[]).dxil);
+    }
+
+    /// dxil-spirv (vkd3d-proton's translator) takes the cube array form
+    /// with `--validate`: the SPIR-V samples an arrayed cube image and
+    /// multiplies the size's cubes by 6; without the rule the image is an
+    /// arrayed 2D one. Skipped without `VICTORY_DXIL_SPIRV`.
+    #[test]
+    fn dxil_spirv_takes_the_cube_array_form() {
+        use crate::cube_arrays::words::Slice;
+        let Some(tool) = std::env::var_os("VICTORY_DXIL_SPIRV") else {
+            eprintln!("VICTORY_DXIL_SPIRV names no dxil-spirv; skipped");
+            return;
+        };
+        let dir = std::env::temp_dir().join(format!("victory-cube-arrays-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for (name, rule) in [("unset", false), ("on", true)] {
+            let l = cube_array(Some(Slice::Compiled), true, rule, &[]);
+            let dwords = l.user_data.iter().map(|u| u.index + 1).max().unwrap_or(0).next_multiple_of(4).max(4).to_string();
+            let (input, spv) = (dir.join(format!("{name}.dxil")), dir.join(format!("{name}.spv")));
+            std::fs::write(&input, &l.dxil).unwrap();
+            let out = std::process::Command::new(&tool)
+                .arg(&input)
+                .args(["--validate", "--bindless", "--root-constant", "0", "0", "0", &dwords])
+                .arg("--output")
+                .arg(&spv)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "{name}: {}{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+            let words: Vec<u32> = std::fs::read(&spv)
+                .unwrap()
+                .chunks_exact(4)
+                .map(|w| u32::from_le_bytes(w.try_into().unwrap()))
+                .collect();
+            assert_eq!(words[0], 0x0723_0203, "{name}: not SPIR-V");
+            // (opcode, operands) of each instruction.
+            let mut insts = Vec::new();
+            let mut at = 5;
+            while at < words.len() {
+                let len = (words[at] >> 16) as usize;
+                assert!(len > 0 && at + len <= words.len(), "{name}: bad instruction at word {at}");
+                insts.push((words[at] & 0xffff, &words[at + 1..at + len]));
+                at += len;
+            }
+            // OpTypeImage: result, sampled type, dimension (1 2D, 3 cube),
+            // depth, arrayed, multisampled, sampled (1), format.
+            let images: Vec<(u32, u32)> =
+                insts.iter().filter(|i| i.0 == 25 && i.1[6] == 1).map(|i| (i.1[2], i.1[4])).collect();
+            assert_eq!(images, [if rule { (3, 1) } else { (1, 1) }], "{name}");
+            // OpConstant 6 of a 32-bit type, an operand of an OpIMul.
+            let sixes: Vec<u32> = insts.iter().filter(|i| i.0 == 43 && i.1.len() == 3 && i.1[2] == 6).map(|i| i.1[1]).collect();
+            let by_six = insts.iter().filter(|i| i.0 == 132 && i.1[2..].iter().any(|x| sixes.contains(x))).count();
+            assert_eq!(by_six > 0, rule, "{name}: {by_six} products of {sixes:?}");
+            // One sample at an explicit level (OpImageSampleExplicitLod),
+            // and the size asked (OpImageQuerySizeLod).
+            assert_eq!(insts.iter().filter(|i| i.0 == 88).count(), 1, "{name}");
+            assert!(insts.iter().any(|i| i.0 == 103), "{name}");
+            eprintln!(
+                "{name}: {} words, images (dimension, arrayed) {images:?}, products by 6: {by_six}, size queries {}",
+                words.len(),
+                insts.iter().filter(|i| i.0 == 103).count()
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// undeadhuman37 c62ce6f6 and 5b18c7ed (`waterfall_tests` runs it on
     /// a GPU): a waterfall loop over per-lane offsets reads only the size
     /// bits of each lane's image descriptor (`v_alignbit_b32 v1, s14, s13,
@@ -14435,5 +14994,193 @@ mod tests {
         assert_eq!(stores(&off), 4);
         assert_eq!(stores(&on), 4);
         assert!(on.dxil.len() > off.dxil.len(), "{} {}", on.dxil.len(), off.dxil.len());
+    }
+
+    /// `first` (one instruction's words, which leaves its result in s20 or
+    /// v0) in a compute program that keeps the result with an LDS store,
+    /// lowered with `VICTORY_NAN_EXACT` as `on`.
+    fn nan_tested(first: &[u32], mask: bool, on: bool) -> Lowered {
+        let mut words = first.to_vec();
+        if mask {
+            // v_cndmask_b32_e64 v0, 0, 1, s20
+            words.extend([0x35 << 26 | 0x101 << 16, 0x80 | 0x81 << 9 | 20 << 18]);
+        }
+        // ds_write_b32 v3, v0
+        words.extend([0xD834_0000, 0x0000_0003, S_ENDPGM]);
+        crate::nan_exact::TEST_ON.set(Some(on));
+        let l = lower_with(&words, vec![], vec![]);
+        crate::nan_exact::TEST_ON.set(None);
+        l.unwrap()
+    }
+
+    /// `v_cmp_<op> s20, v1, v2` by its VOPC opcode (the VOP3 form).
+    fn float_compare(opcode: u32, on: bool) -> Lowered {
+        nan_tested(&[0x35 << 26 | opcode << 16 | 20, 0x101 | 0x102 << 9], true, on)
+    }
+
+    /// The float compares of a lowering's predicates, and how many integer
+    /// "above" tests it has (a NaN test on the bits is one).
+    fn float_cmps(l: &Lowered) -> (Vec<u8>, usize) {
+        use super::pred;
+        let floats = l.cmps.iter().copied().filter(|&p| p < 16).collect();
+        (floats, l.cmps.iter().filter(|&&p| p == pred::IUGT).count())
+    }
+
+    /// `VICTORY_NAN_EXACT=1` (mandy a4fcebbf1's mechanism): every f32 and
+    /// f16 compare but `f` and `tru` is its ordered compares and a test of
+    /// both operands' bits, with no unordered compare left; without the
+    /// switch each is the one `fcmp` it was.
+    #[test]
+    fn float_compares_tell_a_nan_by_its_bits_with_the_switch() {
+        use super::pred;
+        // (name, f32 opcode, f16 opcode, the predicates without the rule,
+        // the ordered predicates with it)
+        let compares: [(&str, u32, u32, &[u8], &[u8]); 14] = [
+            ("lt", 0x01, 0xC9, &[pred::OLT], &[pred::OLT]),
+            ("eq", 0x02, 0xCA, &[pred::OEQ], &[pred::OEQ]),
+            ("le", 0x03, 0xCB, &[pred::OLE], &[pred::OLE]),
+            ("gt", 0x04, 0xCC, &[pred::OGT], &[pred::OGT]),
+            ("lg", 0x05, 0xCD, &[pred::OLT, pred::OGT], &[pred::OLT, pred::OGT]),
+            ("ge", 0x06, 0xCE, &[pred::OGE], &[pred::OGE]),
+            ("o", 0x07, 0xCF, &[pred::ORD], &[]),
+            ("u", 0x08, 0xE8, &[pred::UNO], &[]),
+            ("nge", 0x09, 0xE9, &[pred::ULT], &[pred::OLT]),
+            ("nlg", 0x0A, 0xEA, &[pred::UEQ], &[pred::OEQ]),
+            ("ngt", 0x0B, 0xEB, &[pred::ULE], &[pred::OLE]),
+            ("nle", 0x0C, 0xEC, &[pred::UGT], &[pred::OGT]),
+            ("neq", 0x0D, 0xED, &[pred::UNE], &[pred::OLT, pred::OGT]),
+            ("nlt", 0x0E, 0xEE, &[pred::UGE], &[pred::OGE]),
+        ];
+        for (name, f32_op, f16_op, before, exact) in compares {
+            for (ty, opcode) in [("f32", f32_op), ("f16", f16_op)] {
+                let (off, on) = (float_compare(opcode, false), float_compare(opcode, true));
+                let ((off_floats, off_above), (on_floats, on_above)) = (float_cmps(&off), float_cmps(&on));
+                assert_eq!(off_floats, before, "v_cmp_{name}_{ty} without the rule");
+                assert_eq!(on_floats, exact, "v_cmp_{name}_{ty} with the rule");
+                assert_eq!(on_above, off_above + 2, "v_cmp_{name}_{ty}: a test of each operand's bits");
+                assert_ne!(on.dxil, off.dxil, "v_cmp_{name}_{ty}");
+            }
+        }
+    }
+
+    /// Every float compare run on numbers (`bitcode::fold`; before this
+    /// only a test that needs a device ran them): each of the 16 forms,
+    /// f32 and f16, over every pair of eleven values (numbers, both zeros,
+    /// both infinities, a denormal, a quiet, a signalling and a negative
+    /// NaN) holds exactly where IEEE 754 says the form does, written here
+    /// with the CPU's own compares and not with the rule's table
+    /// (`crate::nan_exact::form`). Without the rule that is the one `fcmp`;
+    /// with it, the ordered compares joined with the tests of the bits: a
+    /// join of the wrong kind (an AND for an OR, a NaN case the wrong way
+    /// round) is a pair that fails here.
+    #[test]
+    fn float_compares_hold_where_ieee_says_with_and_without_the_nan_rule() {
+        use crate::cube_arrays::words::{LITERAL, V_MOV_B32, vop1};
+        // (name, f32 opcode, f16 opcode, whether it holds)
+        type Holds = fn(f32, f32) -> bool;
+        let compares: [(&str, u32, u32, Holds); 16] = [
+            ("f", 0x00, 0xC8, |_, _| false),
+            ("lt", 0x01, 0xC9, |a, b| a < b),
+            ("eq", 0x02, 0xCA, |a, b| a == b),
+            ("le", 0x03, 0xCB, |a, b| a <= b),
+            ("gt", 0x04, 0xCC, |a, b| a > b),
+            ("lg", 0x05, 0xCD, |a, b| a < b || a > b),
+            ("ge", 0x06, 0xCE, |a, b| a >= b),
+            ("o", 0x07, 0xCF, |a, b| !a.is_nan() && !b.is_nan()),
+            ("u", 0x08, 0xE8, |a, b| a.is_nan() || b.is_nan()),
+            ("nge", 0x09, 0xE9, |a, b| !(a >= b)),
+            ("nlg", 0x0A, 0xEA, |a, b| !(a < b || a > b)),
+            ("ngt", 0x0B, 0xEB, |a, b| !(a > b)),
+            ("nle", 0x0C, 0xEC, |a, b| !(a <= b)),
+            ("neq", 0x0D, 0xED, |a, b| !(a == b)),
+            ("nlt", 0x0E, 0xEE, |a, b| !(a < b)),
+            ("tru", 0x0F, 0xEF, |_, _| true),
+        ];
+        // The same eleven values as f32 and as f16 bits.
+        let values: [(u32, u16); 11] = [
+            (0x3F80_0000, 0x3C00), // 1
+            (0x4000_0000, 0x4000), // 2
+            (0xC000_0000, 0xC000), // -2
+            (0x0000_0000, 0x0000), // +0
+            (0x8000_0000, 0x8000), // -0
+            (0x7F80_0000, 0x7C00), // +infinity
+            (0xFF80_0000, 0xFC00), // -infinity
+            (0x0000_0001, 0x0001), // the least denormal
+            (0x7FC0_0000, 0x7E00), // a quiet NaN
+            (0x7F80_0001, 0x7C01), // a signalling NaN
+            (0xFFC0_0000, 0xFE00), // a negative NaN
+        ];
+        let pairs: Vec<(usize, usize)> = (0..values.len()).flat_map(|a| (0..values.len()).map(move |b| (a, b))).collect();
+        for (name, f32_op, f16_op, holds) in compares {
+            for (ty, opcode) in [("f32", f32_op), ("f16", f16_op)] {
+                let half = ty == "f16";
+                let bits = |k: usize| if half { u32::from(values[k].1) } else { values[k].0 };
+                let number = |k: usize| {
+                    if half { super::super::bitcode::fold::half_to_f32(values[k].1) } else { f32::from_bits(values[k].0) }
+                };
+                // Per pair: v1 and v2 the operands, `v_cmp_<name> s20, v1,
+                // v2`, v0 = 1 where it holds (else 0), kept by an LDS store.
+                let mut words = Vec::new();
+                for &(a, b) in &pairs {
+                    words.extend(vop1(V_MOV_B32, 1, LITERAL, Some(bits(a))));
+                    words.extend(vop1(V_MOV_B32, 2, LITERAL, Some(bits(b))));
+                    words.extend([0x35 << 26 | opcode << 16 | 20, 0x101 | 0x102 << 9]);
+                    words.extend([0x35 << 26 | 0x101 << 16, 0x80 | 0x81 << 9 | 20 << 18]);
+                    words.extend([0xD834_0000, 0x0000_0003]);
+                }
+                words.push(S_ENDPGM);
+                for on in [false, true] {
+                    crate::nan_exact::TEST_ON.set(Some(on));
+                    let l = lower_with(&words, vec![], vec![]);
+                    crate::nan_exact::TEST_ON.set(None);
+                    let l = l.unwrap();
+                    let kept: Vec<Option<u64>> = l.given.iter().filter(|g| g.name == "store").map(|g| g.args[0]).collect();
+                    assert_eq!(kept.len(), pairs.len(), "v_cmp_{name}_{ty}");
+                    for (&(a, b), kept) in pairs.iter().zip(kept) {
+                        let (x, y) = (number(a), number(b));
+                        assert_eq!(
+                            kept,
+                            Some(u64::from(holds(x, y))),
+                            "v_cmp_{name}_{ty} of {x:?} ({:#x}) and {y:?} ({:#x}), the rule {}",
+                            bits(a),
+                            bits(b),
+                            if on { "on" } else { "off" }
+                        );
+                    }
+                    // With the rule no unordered compare is left to a driver.
+                    if on && !matches!(name, "f" | "tru") {
+                        assert!(l.cmps.iter().all(|&p| !(8..15).contains(&p)), "v_cmp_{name}_{ty}: {:?}", l.cmps);
+                    }
+                }
+            }
+        }
+    }
+
+    /// The compares the rule leaves are the same bytes with and without
+    /// it: `f` and `tru` (constants), the class test (on the bits already)
+    /// and an integer compare.
+    #[test]
+    fn other_compares_are_as_before_with_the_nan_rule() {
+        for opcode in [0x00, 0x0F, 0xC8, 0xEF, 0x88, 0xC2] {
+            let (off, on) = (float_compare(opcode, false), float_compare(opcode, true));
+            assert_eq!(on.dxil, off.dxil, "{opcode:#x}");
+            assert_eq!(on.cmps, off.cmps, "{opcode:#x}");
+        }
+    }
+
+    /// `v_cvt_u16_f16` and `v_cvt_i16_f16` (NaN gives 0) find the NaN by
+    /// its bits with the rule, by an unordered compare without it.
+    #[test]
+    fn the_16_bit_conversions_tell_a_nan_by_its_bits_with_the_switch() {
+        use super::pred;
+        for opcode in [0x52u32, 0x53] {
+            // v_cvt_{u,i}16_f16 v0, v1
+            let word = 0x7E00_0000 | opcode << 9 | 0x101;
+            let (off, on) = (nan_tested(&[word], false, false), nan_tested(&[word], false, true));
+            let ((off_floats, off_above), (on_floats, on_above)) = (float_cmps(&off), float_cmps(&on));
+            assert_eq!(off_floats, [pred::UNO], "{opcode:#x}");
+            assert_eq!(on_floats, [] as [u8; 0], "{opcode:#x}");
+            assert_eq!(on_above, off_above + 1, "{opcode:#x}");
+        }
     }
 }

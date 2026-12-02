@@ -81,6 +81,18 @@ pub(crate) struct Shader {
     /// spatial filter, the light mixer; looked for only with
     /// `VICTORY_CACHE_ROOMS` set.
     pub(crate) cache_role: crate::cache_rooms::Role,
+    /// It writes, for the last time in a frame, a volume of light that
+    /// `crate::air_cap` holds afterwards; looked for only with
+    /// `VICTORY_AIR_CAP` or `VICTORY_VOLUME_CAP` set.
+    pub(crate) volume_role: crate::air_cap::Role,
+    /// How many of its image accesses are a cube array's
+    /// (`crate::cube_arrays`): counted when it is translated, only with
+    /// `VICTORY_CUBE_ARRAYS` set (0 otherwise).
+    pub(crate) cube_reads: std::sync::atomic::AtomicU32,
+    /// It is the title's reflection pre-pass for see-through surfaces
+    /// (`crate::glass_ssr`): the one that marches on screen (`true`) or
+    /// the other; looked for only with `VICTORY_GLASS_SSR` set.
+    pub(crate) glass_prepass: Option<bool>,
     translated: OnceLock<Option<Translated>>,
 }
 
@@ -189,6 +201,9 @@ fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
                 draws_sky: crate::ambient::draws_sky(&container),
                 keeps_bounce: crate::ambient::keeps_bounce(&container),
                 cache_role: crate::cache_rooms::role(&container),
+                volume_role: crate::air_cap::role(stage, &container),
+                cube_reads: std::sync::atomic::AtomicU32::new(0),
+                glass_prepass: crate::glass_ssr::prepass(stage, &container),
                 container,
                 translated: OnceLock::new(),
             })
@@ -203,6 +218,12 @@ pub(crate) struct Translated {
     /// Whether the shader's code can store to buffer memory ([`stores`]);
     /// true when its code is not known.
     pub(crate) stores: bool,
+    /// Whether its code can store to title memory by address
+    /// ([`stores_by_address`], `crate::memory`); true when its code is not
+    /// known. A shader that reads title memory by address and stores only
+    /// through its views (the spliced reflection tracer, which reads the
+    /// hit's vertices so) leaves the copies of that memory as they were.
+    pub(crate) address_stores: bool,
     /// Its code is a stand-in of ours ([`glass_prefilter`]), not the
     /// translation.
     #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
@@ -237,6 +258,13 @@ impl Shader {
                 if let Ok(t) = &done {
                     KEPT[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     KEPT[3].fetch_add(t.host.dxil.len() as u64, std::sync::atomic::Ordering::Relaxed);
+                    // With `VICTORY_NAN_EXACT`: counted for its 5 s line.
+                    crate::nan_exact::program();
+                    // With `VICTORY_CUBE_ARRAYS`: its cube array accesses.
+                    self.cube_reads.store(
+                        crate::cube_arrays::translated(&self.container, &self.hash, self.stage),
+                        std::sync::atomic::Ordering::Relaxed,
+                    );
                 }
                 match &done {
                     Ok(t) => tracing::info!(
@@ -302,6 +330,7 @@ fn translate_by(
     };
     let host = host_shader(container)?;
     let stores = programs.is_empty() || programs.iter().any(stores);
+    let address_stores = programs.is_empty() || programs.iter().any(stores_by_address);
     let used = programs
         .into_iter()
         .find(|p| {
@@ -316,6 +345,7 @@ fn translate_by(
         host,
         used,
         stores,
+        address_stores,
         stand_in: false,
     })
 }
@@ -625,6 +655,29 @@ fn stores(program: &victory_shader::NativeProgram) -> bool {
             | Encoding::Smem
             | Encoding::Flat
             | Encoding::Global => name.is_none_or(|n| {
+                (n.contains("store") || n.contains("atomic")) && !n.contains("scratch")
+            }),
+            Encoding::Sop1 => name.is_none_or(|n| matches!(n, "s_setpc_b64" | "s_swappc_b64")),
+            _ => false,
+        }
+    })
+}
+
+/// Whether a console program can store to memory by address, which the
+/// translation turns into stores through the directory of title memory
+/// (`crate::memory`): a global or flat store or atomic (not to scratch), a
+/// scalar-memory store or atomic, or code that is not all known (as
+/// [`stores`]). Stores through buffer descriptors (`buffer_*`, `tbuffer_*`)
+/// go to the views the descriptors name, never to that directory.
+fn stores_by_address(program: &victory_shader::NativeProgram) -> bool {
+    use victory_shader::gfx10::{Encoding, decode};
+    let Ok(code) = decode(&program.code) else {
+        return true;
+    };
+    code.iter().any(|i| {
+        let name = i.name();
+        match i.encoding {
+            Encoding::Smem | Encoding::Flat | Encoding::Global => name.is_none_or(|n| {
                 (n.contains("store") || n.contains("atomic")) && !n.contains("scratch")
             }),
             Encoding::Sop1 => name.is_none_or(|n| matches!(n, "s_setpc_b64" | "s_swappc_b64")),
@@ -1035,6 +1088,7 @@ mod make;
 mod prebuild;
 mod recipe;
 mod samplers;
+mod screen;
 
 /// Lets the pipeline library's mapped file go from memory when no pipeline
 /// has loaded for a while (`library::trim`); called by the host's sweep.
@@ -1071,6 +1125,33 @@ pub fn record_recipes(title: &str) {
 /// the default: nothing is done and no host device is made here.
 pub fn prebuild(title: &str) {
     prebuild::run(title);
+}
+
+pub use prebuild::Made;
+
+/// `victory prebuild --make`: the `VICTORY_PREBUILD=wait` prebuild of the
+/// recipes recorded for the title build whose executable has the BLAKE3
+/// `title` (hex), on the current console model, with no title after it:
+/// the same host device, plan, threads, pause and library save as a
+/// title's (`prebuild`), with no limit unless `VICTORY_PREBUILD_LIMIT_S`
+/// is set and nothing queued for the pipeline workers. `window`: its
+/// progress shown in a window too (Linux). `VICTORY_PREBUILD` is not read.
+/// The caller ends the process ([`end_prebuild_only`]).
+pub fn prebuild_only(title: &str, window: bool) -> Result<Made, String> {
+    prebuild::only(title, window)
+}
+
+/// After [`prebuild_only`]: waits for whatever went to the card and ends
+/// the process with `code` at once, as the title's ending does (no exit
+/// handlers: the host driver's faulted under threads still inside it).
+pub fn end_prebuild_only(code: i32) -> ! {
+    if let Some(host) = crate::host::host()
+        && let Ok(list) = host.new_list()
+    {
+        list.close();
+        host.execute(&[&list]);
+    }
+    victory_loader::ending::end(code)
 }
 
 pub use recipe::RecipeCheck;
@@ -1135,6 +1216,67 @@ pub(crate) fn stop_workers(limit: std::time::Duration, progress: &mut dyn FnMut(
 
 #[cfg(test)]
 mod tests {
+    fn program(words: &[u32]) -> victory_shader::NativeProgram {
+        victory_shader::NativeProgram {
+            stage: victory_shader::HwStage::Cs,
+            wave64: false,
+            vgprs: 256,
+            layout: Vec::new(),
+            used: Vec::new(),
+            io: victory_shader::native::StageIo::None,
+            code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+        }
+    }
+
+    /// A program stores by address (through the directory of title memory)
+    /// only with a global store or atomic, or code not all known; a store
+    /// through a buffer descriptor stores to buffers, not by address.
+    #[test]
+    fn stores_by_address_are_global_stores_and_unknown_code() {
+        use super::{stores, stores_by_address};
+        const S_ENDPGM: u32 = 0xBF81_0000;
+        // global_load_dword v2, v0, off
+        let load = program(&[0xDC30_8000, 0x027D_0000, S_ENDPGM]);
+        // global_store_dword v0, v2, off
+        let store = program(&[0xDC70_8000, 0x007D_0200, S_ENDPGM]);
+        // buffer_store_dword v2, off, s[0:3], 0
+        let buffer = program(&[0xE070_0000, 0x8000_0200, S_ENDPGM]);
+        // s_setpc_b64 s[0:1]
+        let jump = program(&[0xBE80_2000, S_ENDPGM]);
+        let unknown = program(&[0xFFFF_FFFF]);
+        assert_eq!((stores(&load), stores_by_address(&load)), (false, false));
+        assert_eq!((stores(&store), stores_by_address(&store)), (true, true));
+        assert_eq!((stores(&buffer), stores_by_address(&buffer)), (true, false));
+        assert_eq!((stores(&jump), stores_by_address(&jump)), (true, true));
+        assert!(stores_by_address(&unknown));
+    }
+
+    /// The title's reflection tracer (`VICTORY_REFLECT_RAYS_CONTAINER`, the
+    /// container of 6d7fe7745ab9c6d8) stores to buffers but not by address:
+    /// the copies of title memory its spliced form reads the hits'
+    /// vertices from are not declared written by its dispatches.
+    #[test]
+    fn the_reflection_tracer_does_not_store_by_address() {
+        let Some(path) = std::env::var_os("VICTORY_REFLECT_RAYS_CONTAINER") else {
+            eprintln!("VICTORY_REFLECT_RAYS_CONTAINER names no container; skipped");
+            return;
+        };
+        let host = victory_shader::emit::HostShader {
+            stage: victory_shader::HwStage::Cs,
+            dxil: Vec::new(),
+            user_data: Vec::new(),
+            samplers: Vec::new(),
+            static_samplers: Vec::new(),
+            root_cbvs: Vec::new(),
+            root_srvs: Vec::new(),
+            root_uavs: Vec::new(),
+            root_indexed_views: Vec::new(),
+        };
+        let t = super::translate_by(&std::fs::read(path).unwrap(), |_| Ok(host)).unwrap();
+        assert!(t.stores);
+        assert!(!t.address_stores);
+    }
+
     #[test]
     fn probe_rays_by_name_and_stage() {
         use super::{probe_rays, shader};
@@ -1193,6 +1335,7 @@ mod tests {
             },
             used: Vec::new(),
             stores: true,
+            address_stores: true,
             stand_in: false,
         }
     }
@@ -1201,6 +1344,16 @@ mod tests {
     /// immediate samplers of `words` (`s0..` in that order), made anew
     /// each call (not the shared one of its bytes).
     pub(super) fn with_samplers(words: &[[u32; 4]]) -> Arc<Shader> {
+        with_translation(words, Vec::new(), Vec::new(), Vec::new())
+    }
+
+    /// [`with_samplers`] with none, whose translation reads the root CBVs
+    /// `cbvs`, SRVs `srvs` and UAVs `uavs`.
+    pub(super) fn with_roots(cbvs: Vec<u8>, srvs: Vec<u8>, uavs: Vec<u8>) -> Arc<Shader> {
+        with_translation(&[], cbvs, srvs, uavs)
+    }
+
+    fn with_translation(words: &[[u32; 4]], cbvs: Vec<u8>, srvs: Vec<u8>, uavs: Vec<u8>) -> Arc<Shader> {
         use victory_shader::emit::{HostShader, StaticSampler};
         let t = Translated {
             host: HostShader {
@@ -1209,13 +1362,14 @@ mod tests {
                 user_data: Vec::new(),
                 static_samplers: words.iter().map(|w| StaticSampler::from_words(*w)).collect(),
                 samplers: words.to_vec(),
-                root_cbvs: Vec::new(),
-                root_srvs: Vec::new(),
-                root_uavs: Vec::new(),
+                root_cbvs: cbvs,
+                root_srvs: srvs,
+                root_uavs: uavs,
                 root_indexed_views: Vec::new(),
             },
             used: Vec::new(),
             stores: true,
+            address_stores: true,
             stand_in: false,
         };
         Arc::new(Shader {
@@ -1228,6 +1382,9 @@ mod tests {
             draws_sky: false,
             keeps_bounce: false,
             cache_role: crate::cache_rooms::Role::None,
+            volume_role: crate::air_cap::Role::None,
+            cube_reads: std::sync::atomic::AtomicU32::new(0),
+            glass_prepass: None,
             translated: OnceLock::from(Some(t)),
         })
     }

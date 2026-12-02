@@ -108,6 +108,126 @@ fn in_window(n: u64) -> bool {
     near_listed(n, crate::capture::listed)
 }
 
+fn parse_refresh_range(value: &str) -> Option<(usize, usize)> {
+    let (start, len) = value.split_once('+')?;
+    let number = |v: &str| {
+        let v = v.trim();
+        match v.strip_prefix("0x") {
+            Some(hex) => usize::from_str_radix(hex, 16).ok(),
+            None => v.parse().ok(),
+        }
+    };
+    let (start, len) = (number(start)?, number(len)?);
+    (len != 0).then_some((start, start.checked_add(len)?))
+}
+
+/// `VICTORY_GEO_CHECK_RANGE=<address>+<bytes>`: trace refreshes overlapping
+/// this range on and around the captured frames.
+fn refresh_trace(from: usize, to: usize) -> Option<(usize, usize, u64)> {
+    static RANGE: OnceLock<Option<(usize, usize)>> = OnceLock::new();
+    let (start, end) = (*RANGE.get_or_init(|| {
+        let value = std::env::var("VICTORY_GEO_CHECK_RANGE").ok()?;
+        let range = parse_refresh_range(&value);
+        if range.is_none() {
+            tracing::warn!(value, "VICTORY_GEO_CHECK_RANGE expects address+bytes");
+        }
+        range
+    }))?;
+    let (from, to) = (from.max(start), to.min(end));
+    let listing = listing_now();
+    (from < to && on() && (in_window(listing) || near_listed(listing, crate::capture::ops_requested)))
+        .then_some((from, to, listing))
+}
+
+pub(crate) fn trace_watch(from: usize, to: usize, asking: u64, cached: bool) {
+    let Some((from, to, listing)) = refresh_trace(from, to) else { return };
+    #[cfg(not(windows))]
+    let open: Vec<_> = (from / crate::watch::PAGE..to.div_ceil(crate::watch::PAGE))
+        .map(|page| page * crate::watch::PAGE)
+        .filter(|&at| !victory_loader::linux::watch::is_guarded(at) && !victory_loader::linux::watch::is_absent(at))
+        .map(|at| format!("{at:#x}"))
+        .collect();
+    #[cfg(windows)]
+    let open: Vec<String> = Vec::new();
+    tracing::info!(listing, submission = crate::host::started(), from = format_args!("{from:#x}"),
+        to = format_args!("{to:#x}"), asking, cached, ?open, "geometry refresh: watch answer");
+}
+
+pub(crate) fn trace_copy(event: &'static str, copy: u64, from: usize, to: usize, carded: bool) {
+    if let Some((from, to, listing)) = refresh_trace(from, to) {
+        tracing::info!(listing, submission = crate::host::started(), copy, from = format_args!("{from:#x}"),
+            to = format_args!("{to:#x}"), carded, event, "geometry refresh: copy range");
+    }
+}
+
+/// Fingerprint the same diagnostic window wherever it passes through a
+/// CPU-side refresh or copy-back. Full bytes are in the card snapshots.
+pub(crate) fn trace_copy_bytes(event: &'static str, copy: u64, address: usize, bytes: &[u8]) {
+    let Some((from, to, listing)) = refresh_trace(address, address + bytes.len()) else { return };
+    let bytes = &bytes[from - address..to - address];
+    let (hash, zeros) = fingerprint(bytes);
+    tracing::info!(listing, submission = crate::host::started(), copy,
+        from = format_args!("{from:#x}"), to = format_args!("{to:#x}"), event,
+        hash = format_args!("{hash:016x}"), zeros, "geometry refresh: bytes");
+}
+
+/// Fingerprint the slice of a CPU upload that overlaps the traced range.
+pub(crate) fn trace_card_upload(
+    copy: u64,
+    sent_as: u64,
+    address: usize,
+    len: usize,
+    read: impl FnOnce(usize, &mut [u8]),
+) {
+    let Some((from, to, listing)) = refresh_trace(address, address + len) else { return };
+    let mut bytes = vec![0; to - from];
+    read(from - address, &mut bytes);
+    let (hash, zeros) = fingerprint(&bytes);
+    tracing::info!(listing, submission = crate::host::started(), copy, sent_as,
+        from = format_args!("{from:#x}"), to = format_args!("{to:#x}"),
+        hash = format_args!("{hash:016x}"), zeros, "geometry refresh: upload");
+}
+
+fn fingerprint(bytes: &[u8]) -> (u64, usize) {
+    bytes.iter().fold((0xcbf29ce484222325u64, 0usize), |(hash, zeros), &byte| {
+        ((hash ^ u64::from(byte)).wrapping_mul(0x100000001b3), zeros + usize::from(byte == 0))
+    })
+}
+
+/// Attribute title bytes that still differ from the GPU after a relay
+/// merge. A processed byte can differ only if its reference matched the
+/// GPU; other differences are in ranges reserved for a CPU-side send.
+pub(crate) fn trace_relay_remainder(
+    copy: u64,
+    address: usize,
+    gpu: &[u8],
+    title: &[u8],
+    processed: impl Iterator<Item = (usize, usize)>,
+) {
+    let Some((from, to, listing)) = refresh_trace(address, address + gpu.len()) else { return };
+    let zeros = |from: usize, to: usize| {
+        let span = from - address..to - address;
+        gpu[span.clone()].iter().zip(&title[span]).filter(|(g, t)| **g != 0 && **t == 0).count()
+    };
+    let total = zeros(from, to);
+    if total == 0 {
+        return;
+    }
+    let unchanged = processed.map(|(a, b)| (a.max(from), b.min(to)))
+        .filter(|&(a, b)| a < b).map(|(a, b)| zeros(a, b)).sum::<usize>();
+    tracing::info!(listing, submission = crate::host::started(), copy,
+        from = format_args!("{from:#x}"), to = format_args!("{to:#x}"),
+        unchanged, skipped = total - unchanged, "geometry refresh: relay merge kept zeros");
+}
+
+pub(crate) fn trace_exact_merge(copy: u64, from: usize, to: usize, recovered: usize, ranges: usize) {
+    if ranges != 0 && let Some((from, to, listing)) = refresh_trace(from, to) {
+        tracing::info!(listing, submission = crate::host::started(), copy,
+            from = format_args!("{from:#x}"), to = format_args!("{to:#x}"), ranges, recovered,
+            "geometry refresh: exact GPU write merge");
+    }
+}
+
 #[derive(Clone, Copy)]
 enum N {
     Passes,

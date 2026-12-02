@@ -11,6 +11,8 @@ pub mod census;
 mod loops;
 pub mod opt;
 #[cfg(test)]
+pub(crate) mod fold;
+#[cfg(test)]
 pub(crate) mod simt;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -310,6 +312,17 @@ impl Module {
             .iter()
             .filter_map(|(_, c)| match c {
                 Const::Float(bits) => Some(*bits),
+                _ => None,
+            })
+            .collect()
+    }
+    /// Test builds: the predicate of every compare made, in order.
+    #[cfg(test)]
+    pub fn cmp_preds(&self) -> Vec<u8> {
+        self.insts
+            .iter()
+            .filter_map(|i| match i.op {
+                Op::Cmp(p, _, _) => Some(p),
                 _ => None,
             })
             .collect()

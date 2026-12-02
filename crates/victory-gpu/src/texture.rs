@@ -82,6 +82,25 @@ struct Last {
     /// Write-watched memory: what each of its blocks held when it was
     /// last detiled ([`Blocks`]).
     blocks: Blocks,
+    /// The digest of the memory the staging buffer was last detiled from
+    /// (`crate::same`); `None`: not detiled yet, or from bytes not hashed.
+    tiled: Option<blake3::Hash>,
+    /// The host copy whose last upload, noted as what it holds, reads this
+    /// staging buffer ([`note_held`]).
+    gave: Option<std::sync::Weak<crate::resource::HostTexture>>,
+}
+
+impl Last {
+    /// The staging buffer was detiled just now, from memory with `digest`
+    /// (`None`: not hashed, or not all of it detiled). A host copy noted as
+    /// holding what the buffer held is no longer known to (a submission
+    /// that has not run yet reads the new bytes).
+    fn detiled(&mut self, digest: Option<blake3::Hash>) {
+        self.tiled = digest;
+        if let Some(copy) = self.gave.take().and_then(|copy| copy.upgrade()) {
+            copy.redetiled();
+        }
+    }
 }
 
 /// Whether a write-watched texture whose written blocks hold the bytes
@@ -504,6 +523,15 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
             .ResourceBarrier(&[crate::host::transition(&through.buffer, read, common)]);
     }
     list.keep(&through.buffer);
+    // The view's host copy holds the source's texels once this list has
+    // run, no upload's bytes (`crate::same`): noted at its submission, in
+    // the order the lists run. (Only where what copies hold is noted.)
+    if crate::same::noting() {
+        let placed = placed as usize;
+        list.defer_host(move || {
+            crate::resource::while_live(placed, || crate::resource::nothing_held(placed as This));
+        });
+    }
     // A draw that also writes the source (a view of it handled before
     // this one) needs it in that state again; the next read of the alias
     // then copies once more, as it must after a write.
@@ -693,6 +721,9 @@ static HOST_WRITTEN: Mutex<Option<std::collections::HashSet<usize>>> = Mutex::ne
 
 /// A host copy or resolve writes `resource`.
 pub(crate) fn host_written(resource: This) {
+    // Its host copy holds no upload's bytes from now on (`crate::same`;
+    // noted again in submission order, [`commit_fill`]).
+    crate::resource::nothing_held(resource);
     let new = {
         let mut set = HOST_WRITTEN.lock().unwrap_or_else(|e| e.into_inner());
         set.get_or_insert_with(Default::default).insert(resource as usize)
@@ -818,6 +849,11 @@ pub(crate) fn last_upload(resource: This) -> Option<u64> {
 }
 
 pub(crate) fn upload(list: &HostList, resource: This, texture: &ID3D12Resource) {
+    // `VICTORY_TEXTURE_SAME` (`crate::same`): the pass's upload of the bytes
+    // the host copy holds is left out.
+    if crate::same::on() && crate::same::from_pass() && left_out_as_held(list, resource, texture) {
+        return;
+    }
     if crate::filled::on() {
         upload_filled(list, resource, texture);
         return;
@@ -921,8 +957,141 @@ pub(crate) fn upload(list: &HostList, resource: This, texture: &ID3D12Resource) 
         });
     }
     note_first_fill(list, resource, texture);
+    // What the host copy holds once this list has run (`crate::same`, with
+    // its rule or its counts on; neither: nothing is noted and no step
+    // added): every subresource from the staging buffer as just brought up
+    // to date. (No use of the copy: nothing is made or noted used by this.)
+    let noted = if crate::same::noting() {
+        crate::resource::made_copy_of(resource, texture).map(|copy| (copy, staging.clone()))
+    } else {
+        None
+    };
     // Once per submission however many of its lists sample the texture.
     list.defer_texture(staging);
+    if let Some((copy, staging)) = noted {
+        let pass = crate::same::from_pass();
+        // `VICTORY_TEXTURE_SAME`: pending from here until the list's steps
+        // go (`crate::same::Pending`); the step holds it.
+        let pending = crate::same::on().then(|| copy.pending.recorded());
+        list.defer_host(move || {
+            let _until_the_reset = &pending;
+            note_held(&copy, &staging, true, pass);
+        });
+    }
+}
+
+/// Where the upload of title texture `resource` into host texture
+/// `texture` reads: the address, the bytes ([`held_bytes`]), and the
+/// title's top levels the host texture lacks. `None`: no texture, or none
+/// with a console layout.
+fn title_read(resource: This, texture: &ID3D12Resource) -> Option<(*const u8, usize, u32)> {
+    let (memory, desc) = crate::resource::texture_memory(resource)?;
+    let layout = crate::resource::texture_layout(&desc)?.planes[0].layout.clone();
+    // SAFETY: a live resource.
+    let width = unsafe { texture.GetDesc() }.Width;
+    let dropped = crate::resource::dropped_mips(&desc, width);
+    Some((memory, held_bytes(&layout, dropped), dropped))
+}
+
+/// The bytes of title memory a staging buffer of a texture laid out as
+/// `layout` reads for a host copy without the title's top `dropped`
+/// levels: the layout's size, or with `VICTORY_TEXTURE_LEVELS`
+/// (`crate::levels`) and levels dropped only what the levels the copy has
+/// take (`Layout::held_bytes`): what lies past them is other textures'.
+fn held_bytes(layout: &victory_formats::texture::Layout, dropped: u32) -> usize {
+    (if crate::levels::on() && dropped > 0 { layout.held_bytes(dropped) } else { layout.size }) as usize
+}
+
+/// `VICTORY_TEXTURE_SAME` (`crate::same`), inside the pass over textures
+/// picked by index: whether the upload of `resource` into `texture` is left
+/// out, as the host copy was last filled, all of it, from the bytes title
+/// memory holds now. Then nothing is recorded, no staging buffer is made,
+/// and the pass is told where the memory is (`crate::same::left_out`).
+/// Never for a texture that has a staging buffer (a draw reads it through
+/// a table: checked at every submission), one a copy on the card wrote (on
+/// this list, or on one submitted: `crate::filled`), a view placed in a
+/// texture the host writes ([`alias`]), memory a DirectStorage request is
+/// writing, or a host copy an upload recorded on a list not reset yet will
+/// write (`crate::same::Pending`: the pass lets its staging buffer go
+/// right after recording, so [`is_staged`] does not tell, and what the copy
+/// holds is noted only at that list's submission).
+fn left_out_as_held(list: &HostList, resource: This, texture: &ID3D12Resource) -> bool {
+    use crate::same::{
+        LEFT_OUT, LEFT_OUT_BYTES, LOOK_BYTES, LOOK_OTHER, LOOK_PENDING, LOOK_UNREAD, LOOK_US, LOOKS, Look, count,
+    };
+    let key = resource as usize;
+    if is_staged(resource) || list.filled_here(key).is_some() || host_wrote(key) || crate::resource::alias_of(resource).is_some() {
+        return false;
+    }
+    // (A copy on the card recorded on another list and not submitted yet
+    // is in neither: its host copy holds nothing known from the moment it
+    // was recorded, [`host_written`], which the look below finds.)
+    let Some(copy) = crate::resource::made_copy_of(resource, texture) else {
+        return false;
+    };
+    let Some((memory, bytes, dropped)) = title_read(resource, texture) else {
+        return false;
+    };
+    if memory.is_null() || (crate::watch::title_writes_tracked() && crate::watch::being_written(memory as usize, bytes)) {
+        return false;
+    }
+    let found = crate::same::look(copy.holds(), copy.pending.count(), bytes, dropped, || {
+        // Pages that are not there read as zeros ([`with_title`]): no
+        // digest of them is taken for the memory's. Uploaded as without
+        // the rule (the pass then finds it not all there).
+        if !committed(memory, bytes) {
+            return None;
+        }
+        let began = std::time::Instant::now();
+        let digest = with_title(memory, bytes, blake3::hash);
+        count(LOOKS, 1);
+        count(LOOK_BYTES, bytes as u64);
+        count(LOOK_US, began.elapsed().as_micros() as u64);
+        Some(digest)
+    });
+    // An upload recorded on another thread while the memory was hashed.
+    let found = if found == Look::Same && copy.pending.count() != 0 { Look::Pending } else { found };
+    match found {
+        Look::Same => {
+            count(LEFT_OUT, 1);
+            count(LEFT_OUT_BYTES, bytes as u64);
+            crate::same::left_out(memory as u64, bytes as u64);
+            #[cfg(feature = "diagnostics")]
+            list.note_op(|| {
+                format!("texture upload {resource:?} left out: its host copy holds these {bytes} bytes (VICTORY_TEXTURE_SAME)")
+            });
+            true
+        }
+        Look::Other => {
+            count(LOOK_OTHER, 1);
+            false
+        }
+        Look::Unread => {
+            count(LOOK_UNREAD, 1);
+            false
+        }
+        Look::Pending => {
+            count(LOOK_PENDING, 1);
+            false
+        }
+        Look::Unknown => false,
+    }
+}
+
+/// An upload from `staging` into `copy` goes to the submission being
+/// prepared now, after the staging buffer was brought up to date for it;
+/// `whole`: of every subresource of the copy. What the copy holds from
+/// then on is noted and the upload counted (`crate::same::planned`);
+/// `pass`: recorded by the pass over textures picked by index for a
+/// texture with no staging buffer kept. Under the staging buffer's lock: a
+/// later detiling of it ends what was noted ([`Last::detiled`]).
+fn note_held(copy: &Arc<crate::resource::HostTexture>, staging: &Staging, whole: bool, pass: bool) {
+    let mut last = staging.last.lock().unwrap_or_else(|e| e.into_inner());
+    let staged = last.tiled.map(|digest| crate::same::Given { digest, bytes: staging.read, dropped: staging.dropped });
+    let (held, repeat) = crate::same::planned(copy.holds(), whole, staged);
+    copy.hold(held);
+    last.gave = matches!(held, crate::same::Held::Bytes(_)).then(|| Arc::downgrade(copy));
+    crate::same::count_planned(repeat, staging.bytes, pass);
 }
 
 /// `VICTORY_TEXTURE_STANDIN`: `list` records an upload into `texture`, the
@@ -935,6 +1104,13 @@ fn note_first_fill(list: &HostList, resource: This, texture: &ID3D12Resource) {
     // `VICTORY_TEXTURE_SWAP` changes a slot over to a fresh copy once its
     // first fill has run (`crate::swap::decide`).
     if !crate::standin::on() && !crate::swap::on() {
+        // The number alone, and only where it is read
+        // (`crate::show_after::counting`): otherwise nothing, as before.
+        if crate::show_after::counting()
+            && let Some(copy) = crate::resource::host_copy_now(resource).filter(|c| c.texture.as_raw() == texture.as_raw())
+        {
+            list.defer_host(move || copy.note_upload());
+        }
         return;
     }
     if let Some(copy) = crate::resource::host_copy_now(resource).filter(|c| c.texture.as_raw() == texture.as_raw()) {
@@ -1043,6 +1219,13 @@ pub(crate) struct PreludeUpload {
     subs: crate::filled::Subs,
     /// The frame it was recorded in.
     frame: u64,
+    /// Recorded by the pass over textures picked by index for a texture
+    /// with no staging buffer kept (`crate::same::in_pass`): for its count.
+    pass: bool,
+    /// `VICTORY_TEXTURE_SAME`: pending for the host copy from its record
+    /// until the list's steps go (`crate::same::Pending`); `None` unset.
+    #[allow(dead_code)]
+    pending: Option<Arc<crate::same::PendingUpload>>,
 }
 
 /// [`upload`] with `VICTORY_GPU_FILLED=1` (`crate::filled`). The copies
@@ -1154,13 +1337,20 @@ fn upload_filled(list: &HostList, resource: This, texture: &ID3D12Resource) {
                         copy.note_source(source);
                     }
                 });
+            } else if crate::show_after::counting() {
+                // The number alone, where it is read (`crate::show_after`).
+                let copy = copy.clone();
+                list.defer_host(move || copy.note_upload());
             }
+            let pending = crate::same::on().then(|| Arc::new(copy.pending.recorded()));
             list.prelude_upload(PreludeUpload {
                 resource: key,
                 copy,
                 staging: staging.clone(),
                 subs: open,
                 frame: listing_frame(),
+                pass: crate::same::from_pass(),
+                pending,
             });
         }
         // Not the texture's host copy now (not expected): here, as before.
@@ -1219,7 +1409,7 @@ pub(crate) fn plan_uploads(uploads: &[PreludeUpload], list: usize) -> Vec<(Prelu
     let late = crate::filled::keep_late();
     let frame = listing_frame();
     let mut told = Vec::new();
-    let planned = crate::filled::with(|t| {
+    let planned: Vec<(PreludeUpload, crate::filled::Subs)> = crate::filled::with(|t| {
         uploads
             .iter()
             .filter_map(|u| {
@@ -1239,6 +1429,15 @@ pub(crate) fn plan_uploads(uploads: &[PreludeUpload], list: usize) -> Vec<(Prelu
     });
     for (u, left_out) in told {
         tell_left_out(list, &u, left_out, frame);
+    }
+    // What each host copy holds once this prelude has run (`crate::same`,
+    // with its rule or its counts on): the staging buffers are up to date
+    // by now (the list's submission-time steps ran before its prelude is
+    // made).
+    if crate::same::noting() {
+        for (u, run) in &planned {
+            note_held(&u.copy, &u.staging, run.len() as usize == u.staging.footprints.len(), u.pass);
+        }
     }
     planned
 }
@@ -1384,6 +1583,12 @@ pub(crate) fn plan_ahead(
             continue;
         }
         let upload = uploads[a.last].1.clone();
+        // Planned before its staging buffer is brought up to date: what
+        // the copy holds is not noted (`crate::same`; nothing is left out
+        // with this switch).
+        if crate::same::noting() {
+            upload.copy.hold(crate::same::Held::Nothing);
+        }
         subs += u64::from(a.run.len());
         bytes += a.run.iter().map(|sub| upload.staging.sub_bytes(sub)).sum::<u64>();
         lists_ahead += a.first as u64;
@@ -1436,6 +1641,9 @@ pub(crate) fn record_upload(list: &ID3D12GraphicsCommandList, upload: &PreludeUp
 /// texture meanwhile (its address may be another's soon).
 pub(crate) fn commit_fill(resource: usize, subs: &crate::filled::Subs) {
     crate::resource::while_live(resource, || {
+        // The copy runs after every upload submitted before it: the host
+        // copy holds no upload's bytes from here on (`crate::same`).
+        crate::resource::nothing_held(resource as This);
         let mut memory = TitleMemory::of(resource as This);
         let made = crate::filled::with(|t| t.commit(resource, subs, &mut memory));
         crate::filled::count(crate::filled::COMMITS, 1);
@@ -1532,7 +1740,12 @@ impl Staging {
         }
         let look = probe::TextureLook { start, size, unreadable, title, copy, found };
         if probe::texture(look) {
-            self.detile(&tiled);
+            // Detiled outside a refresh: from bytes the refresh did not hash
+            // (told only where what copies hold is noted, `crate::same`).
+            if crate::same::noting() {
+                self.last.lock().unwrap_or_else(|e| e.into_inner()).detiled(None);
+            }
+            let _ = self.detile(&tiled);
         }
     }
 
@@ -1604,7 +1817,11 @@ impl Staging {
             // big pools is too slow to ask page by page.
             with_read(size, |read| {
                 crate::host::copy_mapped(read.as_mut_ptr(), self.memory, size, false);
-                self.detile(read);
+                let whole = self.detile(read);
+                // `VICTORY_TEXTURE_SAME` (`crate::same`): what the staging
+                // buffer holds now, for the host copy it is uploaded into
+                // (not hashed whole here without the switch).
+                last.detiled((whole && crate::same::on()).then(|| blake3::hash(read)));
                 // The hashes are of the bytes just detiled.
                 match plan {
                     Plan::Compare => last.blocks.found(false, start, read, &written),
@@ -1630,6 +1847,10 @@ impl Staging {
         // texture's address, so the textures take turns.
         // `VICTORY_TEXTURE_GUARD=0` hashes at every check, as before.
         static GUARD: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        // Hashed in its turn although the guard saw no write: a change the
+        // hash finds then is one the guard is blind to, shown up to eight
+        // frames late (counted, `crate::same::guard_turn`).
+        let mut blind = false;
         if *GUARD.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_GUARD").is_none_or(|v| v != "0"))
             && let Some((now, written)) = waited(1, || crate::watch::writes(start, start + size, true))
         {
@@ -1642,6 +1863,7 @@ impl Staging {
                 crate::replay::seen(start as u64, size);
                 return 0;
             }
+            blind = unwritten;
         }
         // From here on the texture's memory may be read in place. Held until
         // that read is done: the runtime changes what title memory shows
@@ -1654,7 +1876,7 @@ impl Staging {
             // texture is read through the kernel instead, whole or not at
             // all (`no_wait`).
             let Some(mapped) = crate::watch::title_memory_reading_now() else {
-                return self.refresh_unlocked(last, size);
+                return self.refresh_unlocked(last, size, blind);
             };
             mapped
         } else {
@@ -1680,6 +1902,9 @@ impl Staging {
             let changed = with_read(size, |read| {
                 crate::host::copy_mapped(read.as_mut_ptr(), self.memory, size, false);
                 let hash = blake3::hash(read);
+                if blind {
+                    crate::same::guard_turn(last.hash != Some(hash));
+                }
                 if last.hash == Some(hash) {
                     return false;
                 }
@@ -1687,7 +1912,8 @@ impl Staging {
                 if read.iter().all(|&b| b == 0) {
                     return false;
                 }
-                self.detile(read);
+                let whole = self.detile(read);
+                last.detiled(whole.then_some(hash));
                 true
             });
             #[cfg(feature = "diagnostics")]
@@ -1702,11 +1928,15 @@ impl Staging {
                 let hash = blake3::hash(tiled);
                 #[cfg(feature = "diagnostics")]
                 crate::copystat::add(crate::copystat::C::TexHashed, size as u64);
+                if blind {
+                    crate::same::guard_turn(last.hash != Some(hash));
+                }
                 if last.hash == Some(hash) {
                     return size;
                 }
                 last.hash = Some(hash);
-                self.detile(tiled);
+                let whole = self.detile(tiled);
+                last.detiled(whole.then_some(hash));
                 #[cfg(feature = "diagnostics")]
                 crate::copystat::add(crate::copystat::C::TexChanged, size as u64);
                 size
@@ -1720,11 +1950,15 @@ impl Staging {
         let hash = blake3::hash(tiled);
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::TexHashed, size as u64);
+        if blind {
+            crate::same::guard_turn(last.hash != Some(hash));
+        }
         if last.hash == Some(hash) {
             return size;
         }
         last.hash = Some(hash);
-        self.detile(tiled);
+        let whole = self.detile(tiled);
+        last.detiled(whole.then_some(hash));
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::TexChanged, size as u64);
         size
@@ -1735,17 +1969,22 @@ impl Staging {
     /// is not there at this moment. Then nothing is taken and the texture
     /// is looked at again at its next refresh (what was learnt about writes
     /// to it is forgotten, so that it is not passed over as unwritten).
-    /// Returns the bytes read.
-    fn refresh_unlocked(&self, last: &mut Last, size: usize) -> usize {
+    /// Returns the bytes read. `blind`: the guard saw no write (counted,
+    /// `crate::same::guard_turn`).
+    fn refresh_unlocked(&self, last: &mut Last, size: usize, blind: bool) -> usize {
         use std::sync::atomic::Ordering::Relaxed;
         let read = with_read(size, |read| {
             if !crate::host::read_into(self.memory, read) {
                 return false;
             }
             let hash = blake3::hash(read);
+            if blind {
+                crate::same::guard_turn(last.hash != Some(hash));
+            }
             if last.hash != Some(hash) {
                 last.hash = Some(hash);
-                self.detile(read);
+                let whole = self.detile(read);
+                last.detiled(whole.then_some(hash));
             }
             true
         });
@@ -1760,7 +1999,8 @@ impl Staging {
     }
 
     /// Detiles `tiled` (the texture's memory) into the staging buffer.
-    fn detile(&self, tiled: &[u8]) {
+    /// Whether every subresource was detiled.
+    fn detile(&self, tiled: &[u8]) -> bool {
         self.dirty.store(true, std::sync::atomic::Ordering::Relaxed);
         #[cfg(feature = "diagnostics")]
         if crate::stale_probe::textures_on() {
@@ -1789,9 +2029,10 @@ impl Staging {
                     .detile(tiled, mip, slice, linear, pitch, pitch * rows as usize)
             {
                 tracing::warn!(?e, mip, slice, "texture not detiled");
-                return;
+                return false;
             }
         }
+        true
     }
 }
 
@@ -2163,7 +2404,7 @@ fn new_staging(resource: This, texture: &ID3D12Resource) -> Option<Arc<Staging>>
     tracing::debug!(?desc, total, "texture contents uploaded from title memory");
     let dropped = crate::resource::dropped_mips(&desc, d.Width);
     // Only the mips the copy has (`VICTORY_TEXTURE_LEVELS`).
-    let read = if crate::levels::on() && dropped > 0 { layout.held_bytes(dropped) } else { layout.size } as usize;
+    let read = held_bytes(&layout, dropped);
     STAGED[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     STAGED[1].fetch_add(total, std::sync::atomic::Ordering::Relaxed);
     let s = Arc::new(Staging {

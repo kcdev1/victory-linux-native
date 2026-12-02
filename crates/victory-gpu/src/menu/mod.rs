@@ -22,6 +22,10 @@
 //! copied there, never into the title's own images. Closed, it costs an
 //! atomic load a frame: no rectangles are made and nothing is allocated.
 //!
+//! The capture key (F9, `crate::sighting`) is not the menu's: it is taken
+//! before the menu sees the keys and works with the menu open or closed;
+//! the menu only says so on a line of its own.
+//!
 //! `VICTORY_MENU=0` leaves it out entirely (F1 then reaches the title). In
 //! builds with diagnostics, `VICTORY_MENU_OPEN=1` opens it at the start.
 //! What the launcher passes: `VICTORY_SETTINGS_FILE` (where changes go),
@@ -251,6 +255,8 @@ pub(crate) struct Start {
     file: bool,
     /// The launcher starts the title again after RESTART NOW.
     restart: bool,
+    /// F9 saves the picture on screen (`crate::sighting`).
+    sightings: bool,
 }
 
 /// The menu's state; the keys and the drawing are outside it.
@@ -270,6 +276,7 @@ pub(crate) struct Menu {
     kept: bool,
     file: bool,
     restart: bool,
+    sightings: bool,
     /// Bumped by every key the menu takes: the drawing lays it out again.
     generation: u64,
 }
@@ -293,6 +300,7 @@ impl Menu {
             kept: start.kept,
             file: start.file,
             restart: start.restart,
+            sightings: start.sightings,
             generation: 0,
         }
     }
@@ -465,6 +473,8 @@ impl Menu {
         lines.push(format!("{:<44}{:>16}", "VICTORY SETTINGS", "F1 OR ESC: CLOSE"));
         lines.push("UP/DOWN: PICK   LEFT/RIGHT: CHANGE   ENTER: CHANGE OR DO".to_owned());
         lines.push(format!("THIS START: {status}"));
+        // The capture key works with the menu open or closed.
+        lines.push(if self.sightings { SIGHTING_HELP.to_owned() } else { String::new() });
         lines.push(String::new());
         let mut cursor = 0;
         for (i, setting) in SETTINGS.iter().enumerate() {
@@ -508,6 +518,9 @@ impl Menu {
     }
 }
 
+/// The capture key's line (`crate::sighting`).
+const SIGHTING_HELP: &str = "F9 (ANY TIME): SAVES THE PICTURE ON SCREEN AS EVIDENCE";
+
 const LABEL_WIDTH: usize = 21;
 const VALUE_WIDTH: usize = 12;
 
@@ -526,7 +539,7 @@ fn shown_text(text: &str, width: usize) -> String {
 
 /// The box: characters a line, lines.
 pub(crate) const COLUMNS: usize = 60;
-pub(crate) const LINES: usize = 24;
+pub(crate) const LINES: usize = 25;
 /// Font pixels from one line to the next, and around the text.
 const LINE_ADVANCE: i32 = font::GLYPH_HEIGHT + 2;
 const PAD: i32 = 4;
@@ -630,6 +643,7 @@ fn start() -> Option<Global> {
         kept,
         file: file.is_some(),
         restart: env("VICTORY_MENU_RESTART").is_some_and(|v| v.trim() == "1"),
+        sightings: crate::sighting::enabled(),
     };
     tracing::info!(
         file = file.as_ref().map(|f| f.display().to_string()).unwrap_or_default(),
@@ -744,6 +758,10 @@ impl crate::console::Console {
 mod tests {
     use super::*;
 
+    /// The line of the first setting: after the title, the keys, this
+    /// start, the capture key's line and an empty one.
+    const FIRST: usize = 5;
+
     fn start(kept: bool, restart: bool) -> Start {
         Start {
             now: SETTINGS.iter().map(|_| Now::Choice(0)).collect(),
@@ -753,6 +771,7 @@ mod tests {
             kept,
             file: true,
             restart,
+            sightings: true,
         }
     }
 
@@ -901,7 +920,7 @@ mod tests {
         assert_eq!(rig.menu.next[0], None);
         assert!(rig.writes.is_empty());
         assert_eq!(rig.menu.note, Note::Pinned);
-        assert!(rig.text()[4].ends_with("SET BY CALLER"));
+        assert!(rig.text()[FIRST].ends_with("SET BY CALLER"));
     }
 
     #[test]
@@ -912,7 +931,7 @@ mod tests {
         s.now[0] = Now::Choice(1);
         s.saved = vec![(0, 0)];
         let rig = Rig::new(s);
-        let line = &rig.text()[4];
+        let line = &rig.text()[FIRST];
         assert!(line.contains("< SERIES X") && line.ends_with("SET BY CALLER"), "{line}");
     }
 
@@ -921,7 +940,7 @@ mod tests {
         let mut s = start(true, true);
         s.now[1] = Now::Other("0.4".to_owned());
         let mut rig = Rig::new(s);
-        assert!(rig.text()[5].contains("< 0.4 "), "{}", rig.text()[5]);
+        assert!(rig.text()[FIRST + 1].contains("< 0.4 "), "{}", rig.text()[FIRST + 1]);
         rig.press(Key::F1);
         rig.press(Key::Down);
         rig.press(Key::Left);
@@ -1016,7 +1035,7 @@ mod tests {
         s.now[5] = Now::Choice(1);
         let mut rig = Rig::new(s);
         assert_eq!(rig.menu.next[0], Some(1));
-        assert!(!rig.text()[4].contains("NEXT"));
+        assert!(!rig.text()[FIRST].contains("NEXT"));
         rig.press(Key::F1);
         rig.menu.at = SETTINGS.len() + 1;
         rig.press(Key::Enter);
@@ -1025,7 +1044,7 @@ mod tests {
         assert_eq!(rig.writes, [Vec::<(usize, usize)>::new()]);
         assert!(rig.menu.next.iter().all(Option::is_none));
         assert_eq!(rig.menu.note, Note::DefaultsSaved);
-        assert!(rig.text()[4].ends_with("DEFAULT NEXT"), "{}", rig.text()[4]);
+        assert!(rig.text()[FIRST].ends_with("DEFAULT NEXT"), "{}", rig.text()[FIRST]);
         // Close closes.
         rig.menu.at = SETTINGS.len() + 2;
         rig.press(Key::Enter);
@@ -1158,6 +1177,21 @@ mod tests {
             }
         }
         out
+    }
+
+    #[test]
+    fn the_capture_key_has_a_line_when_it_is_in_the_run() {
+        let rig = Rig::new(start(true, true));
+        let with = rig.text();
+        assert_eq!(with[FIRST - 2], SIGHTING_HELP);
+        assert!(with[FIRST - 1].is_empty() && with[FIRST].starts_with('>'), "{with:?}");
+        // `VICTORY_SIGHTING=0`: the line is empty and nothing else moves.
+        let mut test = start(true, true);
+        test.sightings = false;
+        let without = Rig::new(test).text();
+        assert!(without[FIRST - 2].is_empty());
+        assert_eq!(without.len(), with.len());
+        assert_eq!(without[FIRST..], with[FIRST..]);
     }
 
     #[test]

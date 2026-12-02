@@ -45,6 +45,11 @@
 //!   art and empty texels look the same either way). The NVIDIA port's
 //!   default, straight, is the minority choice.
 //!
+//! - `VICTORY_NAN_EXACT` (default off; `1`: on; `crate::nan_exact`): a
+//!   NaN or +infinity texel of a plane is drawn as 1 and -infinity as 0,
+//!   told by the bits, instead of a NaN that the back buffer stores as
+//!   black.
+//!
 //! shortcut: colour spaces and plane flags are logged
 //! (`crate::queue`), not used.
 
@@ -234,17 +239,39 @@ Texture2DArray<float4> picture : register(t0);
 float4 corner(uint i : SV_VertexID) : SV_Position {
     return float4(float(i & 1) * 4.0 - 1.0, float(i >> 1) * 4.0 - 1.0, 0.0, 1.0);
 }
+// CLEAN (`VICTORY_NAN_EXACT`, [`source`]): a NaN or +infinity texel is 1,
+// -infinity 0, told by the bits (`victory_shader::emit::ours::present_clean`).
+// Without it the program is, token for token, the one it was.
+#if CLEAN
+float clean(float x) {
+    uint b = asuint(x);
+    return (b & 0x7FFFFFFFu) >= 0x7F800000u ? (b == 0xFF800000u ? 0.0 : 1.0) : x;
+}
+float4 texel(int4 at) {
+    float4 t = picture.Load(at);
+    return float4(clean(t.r), clean(t.g), clean(t.b), clean(t.a));
+}
+#define TEXEL(at) texel(at)
+#else
+#define TEXEL(at) picture.Load(at)
+#endif
 [RootSignature(RS)]
 float4 present(float4 p : SV_Position) : SV_Target {
     float2 u = min(max(p.xy * float2(sx, sy) + float2(ox, oy), float2(lx, ly)), float2(hx, hy));
     int2 a = int2(u);
     float2 f = u - float2(a);
     int2 b = min(a + 1, int2(hx, hy));
-    float4 top = lerp(picture.Load(int4(a.x, a.y, 0, 0)), picture.Load(int4(b.x, a.y, 0, 0)), f.x);
-    float4 bottom = lerp(picture.Load(int4(a.x, b.y, 0, 0)), picture.Load(int4(b.x, b.y, 0, 0)), f.x);
+    float4 top = lerp(TEXEL(int4(a.x, a.y, 0, 0)), TEXEL(int4(b.x, a.y, 0, 0)), f.x);
+    float4 bottom = lerp(TEXEL(int4(a.x, b.y, 0, 0)), TEXEL(int4(b.x, b.y, 0, 0)), f.x);
     return lerp(top, bottom, f.y);
 }
 "#;
+
+/// [`PRESENT`] with its setting in front.
+#[cfg(windows)]
+fn source(clean: bool) -> String {
+    format!("#define CLEAN {}\n{PRESENT}", u8::from(clean))
+}
 
 /// Views of presented textures, in a heap of ours used as a ring.
 /// shortcut: a view must last until its present has run; with a few
@@ -333,8 +360,9 @@ fn make(format: DXGI_FORMAT, blended: bool) -> windows::core::Result<Pipeline> {
     #[cfg(windows)]
     let (vs, ps, root) = {
         use windows::core::s;
-        let vs = crate::host::compile(PRESENT, s!("corner"), s!("vs_5_1"))?;
-        let ps = crate::host::compile(PRESENT, s!("present"), s!("ps_5_1"))?;
+        let source = source(crate::nan_exact::on());
+        let vs = crate::host::compile(&source, s!("corner"), s!("vs_5_1"))?;
+        let ps = crate::host::compile(&source, s!("present"), s!("ps_5_1"))?;
         // SAFETY: a root signature the compiler serialized.
         let root: ID3D12RootSignature = unsafe { device.CreateRootSignature(0, &ps[..])? };
         (vs, ps, root)
@@ -355,7 +383,7 @@ fn make(format: DXGI_FORMAT, blended: bool) -> windows::core::Result<Pipeline> {
         }];
         let flags = D3D12_ROOT_SIGNATURE_FLAG_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED;
         let root = crate::host::own_root(device, &params, flags, "present pass")?;
-        (ours::plane_corners_vs(), ours::present_ps(), root)
+        (ours::plane_corners_vs(), ours::present_ps(crate::nan_exact::on()), root)
     };
     let code = |bytes: &[u8]| D3D12_SHADER_BYTECODE {
         pShaderBytecode: bytes.as_ptr().cast(),
@@ -544,6 +572,8 @@ pub(crate) fn record(
             }]);
             list.RSSetScissorRects(&[scissor(d.dest, width, height)]);
             list.DrawInstanced(3, 1, 0, 0);
+            // With `VICTORY_NAN_EXACT`: counted for its 5 s line.
+            crate::nan_exact::plane_drawn(d.view.0);
         }
         let back_from: Vec<_> = moved.iter().map(|(t, s)| transition(t, READ, *s)).collect();
         if !back_from.is_empty() {

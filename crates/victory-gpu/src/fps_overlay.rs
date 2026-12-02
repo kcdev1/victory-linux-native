@@ -64,6 +64,14 @@ pub(crate) fn shot(frame: u64) -> bool {
         .contains(&frame)
 }
 
+/// Show the present number so a window recording can be joined to the
+/// corresponding command listing without forcing a synchronous readback.
+#[cfg(feature = "diagnostics")]
+fn frame_number() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_FPS_OVERLAY_FRAME").is_some_and(|value| value == "1"))
+}
+
 #[cfg(feature = "diagnostics")]
 fn shots(value: Option<&str>) -> Vec<u64> {
     value
@@ -300,9 +308,17 @@ impl Overlay {
     }
 
     /// Counts a present at `now`.
-    pub(crate) fn frame(&mut self, now: Instant) {
-        if self.rate.frame(now) {
+    pub(crate) fn frame(&mut self, now: Instant, _presented: u64) {
+        let new_rate = self.rate.frame(now);
+        #[cfg(feature = "diagnostics")]
+        let show_number = frame_number();
+        #[cfg(not(feature = "diagnostics"))]
+        let show_number = false;
+        if new_rate || show_number {
             text(self.rate.value(), &mut self.text);
+            if show_number {
+                let _ = write!(self.text, "  f{_presented}");
+            }
             self.text_generation += 1;
             self.laid = None;
         }

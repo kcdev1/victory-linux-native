@@ -38,9 +38,24 @@
 //!
 //! `VICTORY_SAMPLER_ORDER=1` (off by default) runs the sampler pass
 //! (`super::samplers`) first, in either mode.
+//!
+//! `victory prebuild --make` ([`only`]) is the `wait` prebuild with no
+//! title: the same host device, recipe file, pipelines (the one [`plan`]
+//! for every mode), sampler pass, threads, pause and library save, then
+//! the process ends. Unlike `wait` it has no limit unless
+//! `VICTORY_PREBUILD_LIMIT_S` is set, and what it did not make is not
+//! queued (no worker is ever started); its line every second adds an
+//! estimate of the time left, and with `--window` a window shows the
+//! progress (`super::screen`). `VICTORY_PREBUILD` is not read.
+//!
+//! `VICTORY_LOADING_SCREEN=1` (off when unset): the `wait` prebuild's
+//! progress shown in the title's window too, before the title's first
+//! instruction and only while it runs (`super::screen`, drawn with clears
+//! into the swap chain's back buffer and nothing else); the console line
+//! is as without it, and the title starts as before.
 
 use std::collections::{HashMap, HashSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
@@ -51,12 +66,13 @@ use super::library::{ADOPTED, LOAD_MAX_US, LOAD_US, LOADED, MADE};
 use super::make::{self, Pending};
 use super::recipe::{self, Kind};
 
-/// What `VICTORY_PREBUILD` asks for.
+/// What `VICTORY_PREBUILD` asks for; `Only`: `victory prebuild --make`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Mode {
     Off,
     Start,
     Wait,
+    Only,
 }
 
 impl Mode {
@@ -76,6 +92,16 @@ impl Mode {
 /// the value is a number of seconds.
 fn limit(value: Option<&str>) -> Duration {
     Duration::from_secs(value.and_then(|v| v.trim().parse().ok()).unwrap_or(300))
+}
+
+/// The limit of `mode` for the value `value` of `VICTORY_PREBUILD_LIMIT_S`:
+/// [`limit`]'s, but none for `Only` while the switch is unset (it is
+/// there to make every pipeline).
+fn limit_of(mode: Mode, value: Option<&str>) -> Duration {
+    match (mode, value) {
+        (Mode::Only, None) => Duration::MAX,
+        _ => limit(value),
+    }
 }
 
 /// How many threads make the pipelines (`VICTORY_PREBUILD_THREADS`): as
@@ -214,6 +240,151 @@ fn library_since(from: [u64; 2]) -> String {
     )
 }
 
+/// The recipe file a prebuild reads and the pipelines it makes from it.
+struct Plan {
+    file: PathBuf,
+    pipelines: Vec<Arc<Pending>>,
+    read: Read,
+    /// Pipelines `VICTORY_RT_LEAVE_OUT` leaves out.
+    left_out: usize,
+    /// The milliseconds the file took to read.
+    ms: u128,
+}
+
+/// Why a prebuild makes nothing.
+#[derive(Debug, PartialEq, Eq)]
+enum NoPlan {
+    /// `VICTORY_PREBUILD=0` or unset.
+    Off,
+    /// Said as `prebuild       none: <why>`.
+    Line(&'static str),
+    /// The recipe file gives none (why).
+    Recipes(String),
+}
+
+/// What a prebuild of `mode` makes for the title build `title` (BLAKE3
+/// hex, cut to 16 characters as the recipe files name it) on `console`,
+/// from the recipe file in the pipeline cache's folder `dir`. One plan
+/// for every mode that makes pipelines (`Start`, `Wait`, `Only`): a
+/// `victory prebuild --make` makes what a title's prebuild with the same
+/// switches makes. `swap`: `VICTORY_SHADER_SWAP` is set. `host`: whether
+/// there is a host device, asked before any recipe is read (the formats a
+/// state decodes to follow what the host can render to, as for the
+/// title's own). `left_out`: whether `VICTORY_RT_LEAVE_OUT` leaves out the
+/// pipeline of these shaders.
+fn plan(
+    mode: Mode,
+    title: &str,
+    console: crate::console::Console,
+    dir: Option<&Path>,
+    swap: bool,
+    host: &dyn Fn() -> bool,
+    left_out: &dyn Fn(&[Arc<Shader>]) -> bool,
+) -> Result<Plan, NoPlan> {
+    if mode == Mode::Off {
+        return Err(NoPlan::Off);
+    }
+    if swap {
+        return Err(NoPlan::Line("VICTORY_SHADER_SWAP replaces the recorded containers"));
+    }
+    let dir = dir.ok_or(NoPlan::Line("no pipeline cache"))?;
+    let title: String = title.chars().take(16).collect();
+    let file = dir.join(recipe::file_name(&title, console));
+    if !host() {
+        return Err(NoPlan::Line("no host device"));
+    }
+    let began = Instant::now();
+    let (mut pipelines, read) = pipelines(&file, dir).map_err(NoPlan::Recipes)?;
+    // Passes `VICTORY_RT_LEAVE_OUT` leaves out for the whole run are not
+    // made (`super::leave_out`).
+    let recorded = pipelines.len();
+    pipelines.retain(|p| !left_out(&p.shaders));
+    Ok(Plan {
+        file,
+        left_out: recorded - pipelines.len(),
+        pipelines,
+        read,
+        ms: began.elapsed().as_millis(),
+    })
+}
+
+/// The pipelines a prebuild of `mode` (not `Off`) makes, said on the
+/// console and kept for [`adopt`], after the sampler pass
+/// (`VICTORY_SAMPLER_ORDER=1`); `None` (said why) when it makes none.
+fn prepare(title: &str, mode: Mode) -> Option<Vec<Arc<Pending>>> {
+    let dir = super::library::dir();
+    let swap = std::env::var_os("VICTORY_SHADER_SWAP").is_some();
+    let host = || crate::host::host().is_some();
+    let title: String = title.chars().take(16).collect();
+    let plan = match plan(mode, &title, crate::console::current(), dir, swap, &host, &super::rt_left_out_shaders) {
+        Ok(plan) => plan,
+        Err(NoPlan::Off) => return None,
+        Err(NoPlan::Line(why)) => {
+            println!("prebuild       none: {why}");
+            return None;
+        }
+        Err(NoPlan::Recipes(why)) => {
+            println!("prebuild       none: {why}");
+            tracing::info!(%why, "no pipeline prebuild");
+            // The title's pipelines still meet the file's samplers after
+            // them.
+            if super::samplers::on()
+                && let Some(dir) = dir
+            {
+                super::samplers::place(dir, &title, &[]);
+            }
+            return None;
+        }
+    };
+    let Plan {
+        file,
+        pipelines,
+        read,
+        left_out,
+        ms,
+    } = plan;
+    let dir = dir.expect("a plan has a pipeline cache");
+    if left_out > 0 {
+        println!("prebuild       {left_out} ray-tracing passes not made: VICTORY_RT_LEAVE_OUT leaves them out");
+    }
+    println!(
+        "prebuild       {} pipelines of {} recipes in {} ({} with a container missing, {} damaged, \
+         {} states that do not decode, {} plain descriptions, {} keys given twice), read in {ms} ms",
+        pipelines.len(),
+        read.recipes,
+        file.display(),
+        read.missing,
+        read.damaged,
+        read.undecoded,
+        read.plain,
+        read.same,
+    );
+    tracing::info!(pipelines = pipelines.len(), ?read, ?mode, "pipeline prebuild");
+    keep(&pipelines);
+    // `VICTORY_SAMPLER_ORDER=1`: the sampler pass, before any pipeline of
+    // the recipes is made, in either mode (`super::samplers`). The recipes'
+    // translations are looked up first, on the prebuild's threads, for the
+    // samplers they add (the prebuild then finds them looked up).
+    if super::samplers::on() {
+        let looked = Instant::now();
+        let threads = threads(std::env::var("VICTORY_PREBUILD_THREADS").ok().as_deref());
+        let limit = limit_of(mode, std::env::var("VICTORY_PREBUILD_LIMIT_S").ok().as_deref());
+        let translate = |p: &Arc<Pending>| p.shaders.iter().all(|s| s.translated().is_some());
+        make_all(&pipelines, threads, limit, &translate, &|_, _| {});
+        // Each once, at its first place.
+        let mut seen = HashSet::new();
+        let shaders: Vec<&Arc<Shader>> =
+            pipelines.iter().flat_map(|p| &p.shaders).filter(|s| seen.insert(Arc::as_ptr(s))).collect();
+        println!(
+            "prebuild       translations of {} shaders looked up in {} ms for the sampler pass",
+            shaders.len(),
+            looked.elapsed().as_millis()
+        );
+        super::samplers::place(dir, &title, &shaders);
+    }
+    Some(pipelines)
+}
+
 /// Before the title starts (`super::prebuild`): the prebuild
 /// `VICTORY_PREBUILD` asks for, of the recipes of the title build whose
 /// executable has the BLAKE3 `title` (hex) on the current console model.
@@ -233,84 +404,9 @@ pub(super) fn run(title: &str) {
         }
         return;
     }
-    if std::env::var_os("VICTORY_SHADER_SWAP").is_some() {
-        println!("prebuild       none: VICTORY_SHADER_SWAP replaces the recorded containers");
-        return;
-    }
-    let Some(dir) = super::library::dir() else {
-        println!("prebuild       none: no pipeline cache");
-        return;
-    };
-    let title: String = title.chars().take(16).collect();
-    let file = dir.join(recipe::file_name(&title, crate::console::current()));
-    // First: the formats a state decodes to follow what the host can
-    // render to (`resource::target_format`), as for the title's own.
-    if crate::host::host().is_none() {
-        println!("prebuild       none: no host device");
-        return;
-    }
-    let began = Instant::now();
-    let (mut pipelines, read) = match pipelines(&file, dir) {
-        Ok(got) => got,
-        Err(why) => {
-            println!("prebuild       none: {why}");
-            tracing::info!(%why, "no pipeline prebuild");
-            // The title's pipelines still meet the file's samplers after
-            // them.
-            if super::samplers::on() {
-                super::samplers::place(dir, &title, &[]);
-            }
-            return;
-        }
-    };
-    // Passes `VICTORY_RT_LEAVE_OUT` leaves out for the whole run are not
-    // made (`super::leave_out`).
-    let recorded = pipelines.len();
-    pipelines.retain(|p| !super::rt_left_out_shaders(&p.shaders));
-    if pipelines.len() < recorded {
-        println!(
-            "prebuild       {} ray-tracing passes not made: VICTORY_RT_LEAVE_OUT leaves them out",
-            recorded - pipelines.len()
-        );
-    }
-    println!(
-        "prebuild       {} pipelines of {} recipes in {} ({} with a container missing, {} damaged, \
-         {} states that do not decode, {} plain descriptions, {} keys given twice), read in {} ms",
-        pipelines.len(),
-        read.recipes,
-        file.display(),
-        read.missing,
-        read.damaged,
-        read.undecoded,
-        read.plain,
-        read.same,
-        began.elapsed().as_millis()
-    );
-    tracing::info!(pipelines = pipelines.len(), ?read, ?mode, "pipeline prebuild");
-    keep(&pipelines);
-    // `VICTORY_SAMPLER_ORDER=1`: the sampler pass, before any pipeline of
-    // the recipes is made, in either mode (`super::samplers`). The recipes'
-    // translations are looked up first, on the prebuild's threads, for the
-    // samplers they add (the prebuild then finds them looked up).
-    if super::samplers::on() {
-        let looked = Instant::now();
-        let threads = threads(std::env::var("VICTORY_PREBUILD_THREADS").ok().as_deref());
-        let limit = limit(std::env::var("VICTORY_PREBUILD_LIMIT_S").ok().as_deref());
-        let translate = |p: &Arc<Pending>| p.shaders.iter().all(|s| s.translated().is_some());
-        make_all(&pipelines, threads, limit, &translate, &|_, _| {});
-        // Each once, at its first place.
-        let mut seen = HashSet::new();
-        let shaders: Vec<&Arc<Shader>> =
-            pipelines.iter().flat_map(|p| &p.shaders).filter(|s| seen.insert(Arc::as_ptr(s))).collect();
-        println!(
-            "prebuild       translations of {} shaders looked up in {} ms for the sampler pass",
-            shaders.len(),
-            looked.elapsed().as_millis()
-        );
-        super::samplers::place(dir, &title, &shaders);
-    }
+    let Some(pipelines) = prepare(title, mode) else { return };
     match mode {
-        Mode::Off => {}
+        Mode::Off | Mode::Only => {}
         Mode::Start => {
             for p in &pipelines {
                 make::queue_early(p);
@@ -320,36 +416,202 @@ pub(super) fn run(title: &str) {
         Mode::Wait => {
             let limit = limit(std::env::var("VICTORY_PREBUILD_LIMIT_S").ok().as_deref());
             let threads = threads(std::env::var("VICTORY_PREBUILD_THREADS").ok().as_deref());
-            wait(&pipelines, threads, limit);
+            let screen = if loading_screen(std::env::var("VICTORY_LOADING_SCREEN").ok().as_deref()) {
+                super::screen::Screen::start(super::screen::Kind::Title, Progress::begun(pipelines.len()))
+            } else {
+                None
+            };
+            let began = Instant::now();
+            let shown = |p: Progress| {
+                if let Some(screen) = &screen {
+                    screen.show(p);
+                }
+            };
+            let [made, refused, _] = wait(&pipelines, threads, limit, false, Some(&shown));
+            // The title starts once the last picture is on screen: its own
+            // presents then follow ours on the same swap chain.
+            if let Some(screen) = screen
+                && !screen.end(Progress { done: made, total: pipelines.len(), refused, elapsed: began.elapsed(), finished: true }, Duration::from_secs(10))
+            {
+                println!("prebuild       the loading screen's last picture is still waiting to be shown; the title starts");
+            }
         }
     }
 }
 
+/// Whether the title's `wait` prebuild shows its progress in the window
+/// (`super::screen`, `Kind::Title`), for the value `value` of
+/// `VICTORY_LOADING_SCREEN`: only when it is 1. Off by default: the card
+/// runs of the first progress window (`victory prebuild --make`,
+/// 2026-12-02) faulted, and the way it draws now has not run on the card.
+fn loading_screen(value: Option<&str>) -> bool {
+    value.map(str::trim) == Some("1")
+}
+
+/// Where a prebuild stands: pipelines done (made or refused) of `total`,
+/// those refused, and the time since it began making them.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct Progress {
+    pub(crate) done: usize,
+    pub(crate) total: usize,
+    pub(crate) refused: usize,
+    pub(crate) elapsed: Duration,
+    /// The prebuild is over.
+    pub(crate) finished: bool,
+}
+
+impl Progress {
+    /// Before the first of `total` pipelines.
+    pub(crate) fn begun(total: usize) -> Progress {
+        Progress {
+            done: 0,
+            total,
+            refused: 0,
+            elapsed: Duration::ZERO,
+            finished: false,
+        }
+    }
+
+    /// The time left at the pace so far; `None` before the first pipeline
+    /// is done.
+    pub(crate) fn left(&self) -> Option<Duration> {
+        if self.done >= self.total {
+            return Some(Duration::ZERO);
+        }
+        if self.done == 0 {
+            return None;
+        }
+        Some(self.elapsed.mul_f64((self.total - self.done) as f64 / self.done as f64))
+    }
+
+    /// The estimate as the console line says it.
+    fn left_text(&self) -> String {
+        match self.left() {
+            Some(left) => format!("about {} s left", left.as_secs()),
+            None => "the time left is not known yet".to_owned(),
+        }
+    }
+}
+
+/// What `victory prebuild --make` did ([`only`]).
+#[derive(Clone, Copy, Debug)]
+pub struct Made {
+    /// Pipelines of the plan, those made (with or without a host
+    /// pipeline), those refused among them, and those not begun within
+    /// `VICTORY_PREBUILD_LIMIT_S`.
+    pub pipelines: usize,
+    pub made: usize,
+    pub refused: usize,
+    pub left: usize,
+    pub seconds: f64,
+}
+
+/// `victory prebuild --make`: the `wait` prebuild of the title build whose
+/// executable has the BLAKE3 `title` (hex) on the current console model,
+/// with no title after it (module doc); `window`: its progress shown in a
+/// window too (`super::screen`). The library is saved at the end. `Err`
+/// when the plan makes nothing (said on the console).
+pub(super) fn only(title: &str, window: bool) -> Result<Made, String> {
+    let Some(pipelines) = prepare(title, Mode::Only) else {
+        return Err("no prebuild: the line above says why".to_owned());
+    };
+    let limit = limit_of(Mode::Only, std::env::var("VICTORY_PREBUILD_LIMIT_S").ok().as_deref());
+    let threads = threads(std::env::var("VICTORY_PREBUILD_THREADS").ok().as_deref());
+    let screen = if window {
+        super::screen::Screen::start(super::screen::Kind::Only, Progress::begun(pipelines.len()))
+    } else {
+        None
+    };
+    let began = Instant::now();
+    let shown = |p: Progress| {
+        if let Some(screen) = &screen {
+            screen.show(p);
+        }
+    };
+    let [made, refused, left] = wait(&pipelines, threads, limit, true, Some(&shown));
+    if let Some(screen) = screen {
+        screen.end(
+            Progress {
+                done: made,
+                total: pipelines.len(),
+                refused,
+                elapsed: began.elapsed(),
+                finished: true,
+            },
+            Duration::from_secs(3),
+        );
+    }
+    Ok(Made {
+        pipelines: pipelines.len(),
+        made,
+        refused,
+        left,
+        seconds: began.elapsed().as_secs_f64(),
+    })
+}
+
 /// Makes `pipelines` on `threads` threads of their own, a line on the
 /// console every second, for up to `limit`; then queues those not made
-/// for the workers and saves the library.
-fn wait(pipelines: &[Arc<Pending>], threads: usize, limit: Duration) {
+/// for the workers and saves the library. With `only` (`victory prebuild
+/// --make`): the line adds the time left, and those not made are not
+/// queued (the process ends). `shown` is given the progress every second
+/// (the window, `super::screen`). The pipelines done, those refused among
+/// them, and those not begun.
+fn wait(
+    pipelines: &[Arc<Pending>],
+    threads: usize,
+    limit: Duration,
+    only: bool,
+    shown: Option<&dyn Fn(Progress)>,
+) -> [usize; 3] {
     let began = Instant::now();
     let from = [LOADED.load(Ordering::Relaxed), MADE.load(Ordering::Relaxed)];
     let progress = |done: usize, refused: usize| {
-        println!(
-            "prebuild       {done} of {} in {} s: {refused} refused, {}",
-            pipelines.len(),
-            began.elapsed().as_secs(),
-            library_since(from)
-        );
+        let now = Progress {
+            done,
+            total: pipelines.len(),
+            refused,
+            elapsed: began.elapsed(),
+            finished: false,
+        };
+        if only {
+            println!(
+                "prebuild       {done} of {} in {} s: {refused} refused, {}, {}",
+                pipelines.len(),
+                now.elapsed.as_secs(),
+                library_since(from),
+                now.left_text()
+            );
+        } else {
+            println!(
+                "prebuild       {done} of {} in {} s: {refused} refused, {}",
+                pipelines.len(),
+                now.elapsed.as_secs(),
+                library_since(from)
+            );
+        }
+        if let Some(shown) = shown {
+            shown(now);
+        }
     };
     let [done, refused, threads] = make_all(pipelines, threads, limit, &make::now, &progress);
     // Those no thread took: to the workers, behind what the title asks for.
-    for p in pipelines {
-        make::queue_early(p);
+    if !only {
+        for p in pipelines {
+            make::queue_early(p);
+        }
     }
     let left = pipelines.len().saturating_sub(done);
     super::library::save(true);
     let seconds = began.elapsed().as_secs_f64();
+    let after = if only {
+        "not made (VICTORY_PREBUILD_LIMIT_S)"
+    } else {
+        "left to the workers"
+    };
     println!(
         "prebuild       done: {done} of {} made in {seconds:.1} s on {threads} threads, {refused} refused, \
-         {left} left to the workers, {}",
+         {left} {after}, {}",
         pipelines.len(),
         library_since(from)
     );
@@ -364,6 +626,7 @@ fn wait(pipelines: &[Arc<Pending>], threads: usize, limit: Duration) {
         compiled = MADE.load(Ordering::Relaxed).saturating_sub(from[1]),
         "pipeline prebuild done"
     );
+    [done, refused, left]
 }
 
 /// Makes `pipelines` in order with `make` (whether it gave a host
@@ -467,6 +730,13 @@ mod tests {
         assert_eq!(Mode::of(Some(" wait\n")), Some(Mode::Wait));
         assert_eq!(Mode::of(Some("1")), None);
         assert_eq!(Mode::of(Some("Wait")), None);
+        // The loading screen only when asked for (off when unset).
+        assert!(!loading_screen(None));
+        assert!(!loading_screen(Some("")));
+        assert!(!loading_screen(Some("0")));
+        assert!(!loading_screen(Some("yes")));
+        assert!(loading_screen(Some("1")));
+        assert!(loading_screen(Some(" 1\n")));
         assert_eq!(limit(None), Duration::from_secs(300));
         assert_eq!(limit(Some("soon")), Duration::from_secs(300));
         assert_eq!(limit(Some("0")), Duration::ZERO);
@@ -589,6 +859,61 @@ mod tests {
         assert!(pipelines(&dir.path().join("absent.bin"), dir.path()).is_err());
         std::fs::write(&file, b"VPRC and not much else").unwrap();
         assert!(pipelines(&file, dir.path()).err().unwrap().contains("damaged"));
+    }
+
+    /// `victory prebuild --make` (`Only`) makes what a title's `wait` (or
+    /// `start`) prebuild with the same switches makes: the same recipe file
+    /// for the title build and console model, the same pipelines in the
+    /// same order, the same left out by `VICTORY_RT_LEAVE_OUT`; and nothing
+    /// where the title's makes nothing.
+    #[test]
+    fn the_make_mode_plans_what_a_title_prebuild_does() {
+        use crate::console::Console;
+        let dir = tempfile::tempdir().unwrap();
+        let mut g = GraphicsState::default();
+        g.topology = windows::Win32::Graphics::Direct3D12::D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+        let a = pending(&[("compute", b"make plans a")], None);
+        let traced = pending(&[("compute", b"make plans left out")], None);
+        let c = pending(&[("vertex", b"make plans vs"), ("pixel", b"make plans ps")], Some(g));
+        let missing = pending(&[("compute", b"make plans missing")], None);
+        std::fs::create_dir_all(dir.path().join("containers")).unwrap();
+        for p in [&a, &traced, &c] {
+            for s in &p.shaders {
+                std::fs::write(recipe::container(dir.path(), &s.full), &s.container).unwrap();
+            }
+        }
+        // The title build's key, cut to 16 characters in the file's name.
+        let title = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        let records = [&a, &traced, &missing, &c].map(|p| recipe::Recipe::of(p).unwrap()).to_vec();
+        let file = dir.path().join(recipe::file_name(&title[..16], Console::SeriesS));
+        std::fs::write(&file, recipe::file_bytes(3, records)).unwrap();
+        let left_out = |s: &[Arc<Shader>]| s[0].full == traced.shaders[0].full;
+        let made = |mode: Mode, console: Console, dir: Option<&Path>, swap: bool, host: bool| {
+            plan(mode, title, console, dir, swap, &|| host, &left_out)
+                .map(|p| (p.file, p.pipelines.iter().map(|p| p.key.clone()).collect::<Vec<_>>(), p.read, p.left_out))
+        };
+        let title_run = made(Mode::Wait, Console::SeriesS, Some(dir.path()), false, true).unwrap();
+        assert_eq!(title_run.0, file);
+        assert_eq!(title_run.1, [a.key.clone(), c.key.clone()]);
+        assert_eq!((title_run.2.recipes, title_run.2.missing, title_run.3), (4, 1, 1));
+        assert_eq!(made(Mode::Only, Console::SeriesS, Some(dir.path()), false, true).unwrap(), title_run);
+        assert_eq!(made(Mode::Start, Console::SeriesS, Some(dir.path()), false, true).unwrap(), title_run);
+        // The other profile's recipes are another file (none here).
+        for mode in [Mode::Wait, Mode::Only] {
+            assert!(matches!(made(mode, Console::SeriesX, Some(dir.path()), false, true), Err(NoPlan::Recipes(_))));
+            assert_eq!(
+                made(mode, Console::SeriesS, Some(dir.path()), true, true).unwrap_err(),
+                NoPlan::Line("VICTORY_SHADER_SWAP replaces the recorded containers")
+            );
+            assert_eq!(made(mode, Console::SeriesS, None, false, true).unwrap_err(), NoPlan::Line("no pipeline cache"));
+            assert_eq!(made(mode, Console::SeriesS, Some(dir.path()), false, false).unwrap_err(), NoPlan::Line("no host device"));
+        }
+        assert_eq!(made(Mode::Off, Console::SeriesS, Some(dir.path()), false, true).unwrap_err(), NoPlan::Off);
+        // The make mode has no limit unless one is set.
+        assert_eq!(limit_of(Mode::Only, None), Duration::MAX);
+        assert_eq!(limit_of(Mode::Only, Some("45")), Duration::from_secs(45));
+        assert_eq!(limit_of(Mode::Wait, None), Duration::from_secs(300));
+        assert_eq!(limit_of(Mode::Start, Some("7")), Duration::from_secs(7));
     }
 
     /// A stream with a vertex and a pixel shader, the topology type

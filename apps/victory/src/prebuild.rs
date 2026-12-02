@@ -2,10 +2,53 @@
 //! (`victory_gpu::pipeline`'s recipe files) give their host pipelines,
 //! checked without the GPU, before a prebuild spends GPU time on them
 //! (tools/pipeline-prebuild-plan-2026-11-26.md, stage 3).
+//!
+//! `victory prebuild --make <exe>`: those host pipelines made on the card,
+//! as a title run's `VICTORY_PREBUILD=wait` prebuild makes them, and then
+//! the process ends: the title is never loaded.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
-use anyhow::Result;
+use anyhow::{Context, Result};
+
+use crate::Console;
+
+/// Makes the host pipelines of the recipes recorded for the title build
+/// `exe` (only read, for its key: never loaded), on the console model
+/// `console` (else `VICTORY_CONSOLE`), as a title run does before the
+/// title starts (`victory_gpu::pipeline::prebuild_only`): the configured
+/// cache, the environment's switches, the host device, the library saved
+/// at the end. `window`: the progress in a window too (`--window`; drawn
+/// with clears into the swap chain's back buffer only). Ends the process:
+/// 0 when every pipeline was made (some may be refused), 2 when
+/// `VICTORY_PREBUILD_LIMIT_S` left some unmade, 1 when nothing was made.
+pub fn make(exe: &Path, console: Option<Console>, window: bool) -> Result<()> {
+    let cfg = victory_core::Config::load()?;
+    let original = std::fs::read(exe).with_context(|| format!("reading {}", exe.display()))?;
+    let hash = crate::run::title_hash(&original);
+    drop(original);
+    match victory_game::identify(&hash) {
+        Some(build) => println!("build          {} ({hash})", build.label),
+        None => println!("build          unknown ({hash})"),
+    }
+    victory_hle::modules::d3d12x::use_shader_cache(cfg.cache_subdir("shaders")?);
+    victory_hle::console::set(crate::run::console_model(console));
+    println!("console        {}", victory_hle::console::current().name());
+    let code = match victory_hle::modules::d3d12x::prebuild_pipelines_only(&hash, window) {
+        Ok(made) => {
+            println!(
+                "prebuild only  {} of {} pipelines made in {:.1} s ({} refused, {} not made); the title was not started",
+                made.made, made.pipelines, made.seconds, made.refused, made.left
+            );
+            if made.left > 0 { 2 } else { 0 }
+        }
+        Err(why) => {
+            eprintln!("Error: {why}");
+            1
+        }
+    };
+    victory_gpu::pipeline::end_prebuild_only(code)
+}
 
 /// Checks the recipe files `recipes` (default: every one in the cache's
 /// `pipelines` folder) against the cache folder `cache` (default: the

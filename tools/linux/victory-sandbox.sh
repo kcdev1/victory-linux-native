@@ -259,7 +259,28 @@ args+=(
     --setenv VICTORY_SETTLE_ORDER "${VICTORY_SETTLE_ORDER:-fills,card_copies,aliased,copy_fills,chains,holders}"
     --setenv VICTORY_CLAMP_FOLD "${VICTORY_CLAMP_FOLD:-1}"
     # Ray-tracing passes left out while rays do not run.
-    --setenv VICTORY_RT_LEAVE_OUT "${VICTORY_RT_LEAVE_OUT:-skinning,resolves}"
+    # Ray tracing on: twelve of the title's fourteen ray programs run on the
+    # card's ray hardware (host ray queries), skinned geometry and hair from
+    # the card's own copies, the structure pool compacted, tidied and evicted
+    # by age, the newest structure a tracer asked for spared. About 7 fps
+    # instead of 11 in the cell on an RTX 3080. VICTORY_HOST_RT=0 turns it
+    # off (and the leave-out goes back to skinning,resolves).
+    --setenv VICTORY_HOST_RT "${VICTORY_HOST_RT-probes}"
+    --setenv VICTORY_HOST_RT_IC "${VICTORY_HOST_RT_IC-shadow,gather}"
+    --setenv VICTORY_HOST_RT_GATHERS "${VICTORY_HOST_RT_GATHERS-primary,alpha}"
+    --setenv VICTORY_HOST_RT_REFLECT "${VICTORY_HOST_RT_REFLECT-shadows,rays-lane}"
+    --setenv VICTORY_HOST_RT_GEORECORD "${VICTORY_HOST_RT_GEORECORD-1}"
+    --setenv VICTORY_HOST_RT_LAMPS "${VICTORY_HOST_RT_LAMPS-shadows,laser}"
+    --setenv VICTORY_HOST_RT_SUN "${VICTORY_HOST_RT_SUN-trace}"
+    --setenv VICTORY_HOST_RT_WALKS "${VICTORY_HOST_RT_WALKS-upsample,leak,leakup}"
+    --setenv VICTORY_HOST_RT_SKINNED "${VICTORY_HOST_RT_SKINNED-1}"
+    --setenv VICTORY_HOST_RT_COMPACT "${VICTORY_HOST_RT_COMPACT-1}"
+    --setenv VICTORY_HOST_RT_POOL "${VICTORY_HOST_RT_POOL-tidy}"
+    --setenv VICTORY_HOST_RT_EVICT "${VICTORY_HOST_RT_EVICT-1}"
+    --setenv VICTORY_HOST_RT_SPARE "${VICTORY_HOST_RT_SPARE-1}"
+    --setenv VICTORY_RT_LEAVE_OUT "${VICTORY_RT_LEAVE_OUT:-$( [ "${VICTORY_HOST_RT-probes}" = 0 ] && echo skinning,resolves || echo resolves )}"
+    # A loading screen while the GPU pipelines are built at start.
+    --setenv VICTORY_LOADING_SCREEN "${VICTORY_LOADING_SCREEN-1}"
     # Bounce light estimated from the last frame, in place of the rays.
     --setenv VICTORY_AMBIENT_GI "${VICTORY_AMBIENT_GI:-1}"
     --setenv VICTORY_SAMPLER_ORDER "${VICTORY_SAMPLER_ORDER:-1}"
@@ -291,6 +312,14 @@ args+=(
     # Readers of the lighting probe grid do not reject probes for their room
     # (the phone screen and other ambient-driven emissives light up).
     --setenv VICTORY_CACHE_ROOMS "${VICTORY_CACHE_ROOMS:-1}"
+    # Loading requests wait for the title's Submit (no data written into pages
+    # the title reassigned); BC7 streams unpacked with all 32 index slots;
+    # mesh draws of (n, 0, 0) groups run as (n, 1, 1); cube arrays read as
+    # cube arrays.
+    --setenv VICTORY_DSTORAGE_HALF "${VICTORY_DSTORAGE_HALF:-0}"
+    --setenv VICTORY_BCPACK_BC7 "${VICTORY_BCPACK_BC7:-1}"
+    --setenv VICTORY_MESH_X "${VICTORY_MESH_X:-1}"
+    --setenv VICTORY_CUBE_ARRAYS "${VICTORY_CUBE_ARRAYS:-1}"
     --setenv VICTORY_TEXTURE_WRITE_WAIT "${VICTORY_TEXTURE_WRITE_WAIT:-1}"
     --setenv VICTORY_GAME_DIR /game
     --setenv VICTORY_CACHE_DIR "$HOME/victory-native/cache"
@@ -452,7 +481,7 @@ settings_allowed=(
     'VICTORY_RENDER_SCALE 0.5 0.667 own'
     'VICTORY_FPS_OVERLAY 1 0'
     'VICTORY_HOST_RT off probes'
-    'VICTORY_SKIP_BINK 0 1'
+    'VICTORY_SKIP_BINK 0 intro'
     'VICTORY_AMBIENT_GI 1 0'
     'VICTORY_AMBIENT_REFLECT 0.5 off'
     'VICTORY_TEXTURE_STANDIN 1 0'

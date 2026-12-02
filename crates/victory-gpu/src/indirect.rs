@@ -38,6 +38,23 @@
 //! [`launch_guard`] (the default) are written wholly empty: no launch
 //! with a zero dimension and another not zero reaches the driver.
 //!
+//! With `VICTORY_MESH_X=1` ([`mesh_x`], off unless set) a mesh dispatch
+//! record counts by its first word alone: x groups, x from 1 to 65,535,
+//! run as x by 1 by 1 whatever the other two counts hold, as the title's
+//! direct mesh dispatches do (a record past 65,535 beside a 0 in y or z
+//! runs nothing, as without it). Clamps of their own
+//! (`victory_shader::emit::ours::clamp_mesh_x_cs`; with the system's
+//! compiler `source_mesh_x`): [`SOURCE`] and a clamp compiled from it
+//! ahead of time are what they were.
+//!
+//! With `VICTORY_DISPATCH_SPLIT=1` ([`dispatch_whole`], off unless set,
+//! and only on a host that names 2^20 groups or more as the widest row
+//! it runs) a dispatch record of one row, (x, 1, 1) with x from 65,536
+//! to 2^20, is written as asked, not cut to 65,535 groups. Nothing is
+//! split: the row runs whole. Clamps of their own too
+//! (`victory_shader::emit::ours::clamp_wide_cs`; with the system's
+//! compiler `source_rules`).
+//!
 //! shortcut: the bounds (2^24 vertices, 2^26 vertex instances, 65,535
 //! groups per dimension and 2^20 per dispatch, one-dimensional mesh
 //! dispatches, the budget) cut legitimate work beyond them; raise them if
@@ -239,6 +256,99 @@ void main(uint3 id : SV_DispatchThreadID) {
 }
 "#;
 
+/// The line of [`SOURCE`] that bounds a mesh record's counts: the rule of
+/// [`source_mesh_x`] goes right after it, before the zero dimension's.
+#[cfg(any(windows, test))]
+const MESH_BOUNDED: &str = "        g = uint3(min(g.x, 65535u), min(g.y, 1u), min(g.z, 1u));\n";
+
+/// The rule [`source_mesh_x`] adds (`VICTORY_MESH_X=1`, [`mesh_x`]), as
+/// `victory_shader::emit::ours::clamp_mesh_x_cs` has it (which says what
+/// stays as it was, and whose rule it is: revictory's `one_dim`, f165475,
+/// and mandy's indirect/batch.rs, 0eab02a8b): `g` is the record's counts
+/// bounded (x at most 65,535, and 0 if it was left empty as unfilled; y
+/// and z at most 1), `src_args[src_at]` the x the record asks for, `note`
+/// 15 the budget buffer's word that counts the records it changed
+/// (`CLAMP_MESH_X_AT`). A record that asks for more than 65,535 groups is
+/// not the rule's, as in both of them: beside a 0 in y or z it runs
+/// nothing, as without the rule, and never the 65,535 groups it is cut to.
+#[cfg(any(windows, test))]
+const MESH_X_RULE: &str = r#"        // By x alone: x groups run as x by 1 by 1 whatever y and z hold
+        // (the title's terrain tessellation writes (n, 0, 0)). A record of
+        // 0 groups in x, and one that asks for more than 65,535 (no count
+        // of the title's: cut, it would be the largest mesh launch there
+        // is), are left to the rule below, as before.
+        if (g.x != 0u && src_args[src_at] <= 65535u) {
+            if (g.y == 0u || g.z == 0u) {
+                note = 15;
+            }
+            g = uint3(g.x, 1u, 1u);
+        }
+"#;
+
+/// [`SOURCE`] with [`MESH_X_RULE`], for the system's compiler; none if
+/// [`SOURCE`] no longer has the one line the rule follows (a test holds
+/// that it has).
+#[cfg(any(windows, test))]
+fn source_mesh_x() -> Option<String> {
+    let mut parts = SOURCE.split(MESH_BOUNDED);
+    let (before, after) = (parts.next()?, parts.next()?);
+    parts.next().is_none().then(|| [before, MESH_BOUNDED, MESH_X_RULE, after].concat())
+}
+
+/// The lines of [`SOURCE`] that note a dispatch record cut to 65,535
+/// groups a dimension: the rule of [`source_wide`] goes right after them,
+/// before the bound of the groups in all.
+#[cfg(any(windows, test))]
+const DISPATCH_BOUNDED: &str = "        if (asked.x > 65535u || asked.y > 65535u || asked.z > 65535u) {
+            note = 6;
+        }
+";
+
+/// The rule [`source_wide`] adds (`VICTORY_DISPATCH_SPLIT=1`,
+/// [`dispatch_whole`]), as `victory_shader::emit::ours::clamp_wide_cs` has
+/// it (which says what stays as it was, and whose rule it is: revictory's
+/// and foxhound's `widest`, 1e9d2a8 and 4000506, and mandy's `runs_wide`,
+/// 95daf52a0): `asked` is the record's counts, `g` those bounded to 65,535
+/// a dimension, GROUPS 2^20 (`CLAMP_WIDE_MOST`). The record is counted in
+/// the budget buffer's word 31 (`CLAMP_WIDE_AT`) here, and not through
+/// `note`, which the launch guard's test below takes for a zero
+/// dimension's from 27 on.
+#[cfg(any(windows, test))]
+const WIDE_RULE: &str = r#"        // One row past 65,535 groups, to 2^20 (what a dispatch runs in
+        // all), is run whole: the host names that many groups a row as
+        // what it runs. Counted, in place of the cut's note.
+        if (asked.y == 1u && asked.z == 1u && asked.x > 65535u && asked.x <= GROUPS) {
+            g = uint3(asked.x, 1u, 1u);
+            note = 0;
+            uint ran;
+            InterlockedAdd(budget[31], 1u, ran);
+        }
+"#;
+
+/// `source` ([`SOURCE`], or [`source_mesh_x`]'s) with [`WIDE_RULE`], for
+/// the system's compiler; none if it has not the lines the rule follows
+/// once (a test holds that it has).
+#[cfg(any(windows, test))]
+fn source_wide(source: &str) -> Option<String> {
+    let mut parts = source.split(DISPATCH_BOUNDED);
+    let (before, after) = (parts.next()?, parts.next()?);
+    parts.next().is_none().then(|| [before, DISPATCH_BOUNDED, WIDE_RULE, after].concat())
+}
+
+/// The source the system's compiler is given: [`SOURCE`], with `mesh_x`
+/// the mesh records' rule ([`source_mesh_x`]), with `whole` the one-row
+/// dispatch records' ([`source_wide`]). None of the rules: none (the
+/// caller compiles [`SOURCE`] itself).
+#[cfg(any(windows, test))]
+fn source_rules(mesh_x: bool, whole: bool) -> Option<String> {
+    match (mesh_x, whole) {
+        (false, false) => None,
+        (true, false) => source_mesh_x(),
+        (false, true) => source_wide(SOURCE),
+        (true, true) => source_wide(&source_mesh_x()?),
+    }
+}
+
 struct Clamp {
     root: ID3D12RootSignature,
     pso: ID3D12PipelineState,
@@ -272,16 +382,44 @@ fn make() -> windows::core::Result<Clamp> {
     make_for(device)
 }
 
+/// Said with a clamp switch on ([`mesh_x`], [`dispatch_whole`]): the
+/// switch changes the clamp's program as well as its rule. Without it the
+/// launcher's run takes the clamp compiled from [`SOURCE`]
+/// (`VICTORY_CLAMP_DXBC`), with it every clamp is an emitted one, so a
+/// run with the switch against a run without measures both changes at
+/// once. The run to compare with is one without the switch and without a
+/// compiled clamp (the launcher's `CLAMP_COMPILE=0`): the emitted clamp
+/// without the rule.
+#[cfg(not(windows))]
+const CONTROL_ARM: &str = "to see the rule alone, compare with a run without the switch that has no compiled clamp either, \
+                           the launcher's CLAMP_COMPILE=0, and look for 'no argument clamp' and 'argument clamp: no fold' in both";
+
 fn make_for(device: &ID3D12Device) -> windows::core::Result<Clamp> {
     #[cfg(windows)]
     let (code, emitted) = (compiled()?, false);
     // Linux: the compiled clamp if there is one, else the emitted one.
     #[cfg(not(windows))]
-    let (code, emitted) = match compiled() {
-        Ok(code) => (code, false),
-        Err(_) => {
-            tracing::info!("argument clamp: emitted DXIL (no compiled clamp)");
-            (emitted(), true)
+    let (code, emitted) = if dispatch_whole() {
+        // As below: a compiled clamp has not the rows' rule either.
+        tracing::info!(
+            mesh_x = mesh_x(),
+            "argument clamp: emitted DXIL with the one-row dispatches' rule (VICTORY_DISPATCH_SPLIT=1: no compiled clamp is taken; {CONTROL_ARM})"
+        );
+        (victory_shader::emit::ours::clamp_wide_cs(false, false, mesh_x()), true)
+    } else if mesh_x() {
+        // A compiled clamp (`VICTORY_CLAMP_DXBC`, DXC) is of SOURCE, which
+        // has not the rule: the emitted clamp that has it.
+        tracing::info!(
+            "argument clamp: emitted DXIL with the mesh records' rule (VICTORY_MESH_X=1: no compiled clamp is taken; {CONTROL_ARM})"
+        );
+        (victory_shader::emit::ours::clamp_mesh_x_cs(false, false), true)
+    } else {
+        match compiled() {
+            Ok(code) => (code, false),
+            Err(_) => {
+                tracing::info!("argument clamp: emitted DXIL (no compiled clamp)");
+                (emitted(), true)
+            }
         }
     };
     let root = root_signature(device, emitted)?;
@@ -293,7 +431,11 @@ fn make_for(device: &ID3D12Device) -> windows::core::Result<Clamp> {
     let fold = clamp_fold()
         .then(|| {
             let root = root_signature(device, true)?;
-            let code = if clamp_wave() {
+            let code = if dispatch_whole() {
+                victory_shader::emit::ours::clamp_wide_cs(true, clamp_wave(), mesh_x())
+            } else if mesh_x() {
+                victory_shader::emit::ours::clamp_mesh_x_cs(true, clamp_wave())
+            } else if clamp_wave() {
                 victory_shader::emit::ours::clamp_fold_wave_cs()
             } else {
                 victory_shader::emit::ours::clamp_fold_cs()
@@ -402,16 +544,24 @@ pub(crate) fn compiled() -> windows::core::Result<Vec<u8>> {
     .ok_or_else(|| windows::core::Error::from_hresult(windows::Win32::Foundation::E_FAIL))
 }
 
-/// The clamp's DXBC.
+/// The clamp's DXBC: of [`SOURCE`], or with [`mesh_x`] or
+/// [`dispatch_whole`] of [`source_rules`].
 #[cfg(windows)]
 fn compiled() -> windows::core::Result<Vec<u8>> {
+    let with_rule;
+    let source = if mesh_x() || dispatch_whole() {
+        with_rule = source_rules(mesh_x(), dispatch_whole()).ok_or_else(windows::core::Error::empty)?;
+        with_rule.as_str()
+    } else {
+        SOURCE
+    };
     let mut code: Option<ID3DBlob> = None;
     let mut errors: Option<ID3DBlob> = None;
     // SAFETY: the source and names live through the call; out pointers ours.
     let compiled = unsafe {
         D3DCompile(
-            SOURCE.as_ptr().cast(),
-            SOURCE.len(),
+            source.as_ptr().cast(),
+            source.len(),
             s!("clamp"),
             None,
             None,
@@ -1199,6 +1349,160 @@ pub(crate) fn launch_guard() -> bool {
     })
 }
 
+/// Whether an indirect mesh dispatch record counts by its first word alone
+/// (`VICTORY_MESH_X=1`, off unless set): a record that asks for x groups,
+/// x from 1 to 65,535, runs as x by 1 by 1 whatever its other two counts
+/// hold, as the title's direct mesh dispatches do (`crate::draw`'s
+/// `dispatch_mesh`).
+/// Without it a record (n, 0, 0) runs nothing, and with [`launch_guard`]
+/// is written (0, 0, 0): the frame line counts 0.1 to 14.3 a frame of
+/// them ('indirect mesh dispatches of 0 groups in y or z and more in
+/// another'), and another project found the title's tessellated terrain in
+/// them (`victory_shader::emit::ours::clamp_mesh_x_cs`, which names it).
+/// That the console reads the first count alone there is inferred, not
+/// documented.
+///
+/// Every clamp is then one that has the rule ([`make_for`]): the emitted
+/// ones on Linux (a clamp compiled ahead of time is of [`SOURCE`] and is
+/// not taken), `source_mesh_x` with the system's compiler. The guards
+/// stay: 65,535 groups at most, unfilled records left empty (ahead, and
+/// strict past 2^22), 128 charged a group to the list's budget, and no
+/// launch with a zero dimension beside one that is not where
+/// [`launch_guard`] is on. A record that asks for more than 65,535 groups
+/// beside a 0 in y or z is not the rule's: it runs nothing, as without the
+/// switch (the rule runs no record that ran nothing for being past 65,535
+/// too: stale words there would be 65,535 groups of meshlets). Dispatch
+/// records are clamped as without it. The frame line counts the records it
+/// changed (`crate::host`'s `clamp_noted_line`).
+pub(crate) fn mesh_x() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("VICTORY_MESH_X").as_deref() == Ok("1");
+        if on {
+            tracing::info!(
+                "indirect mesh records count by x alone: x groups (1 to 65,535) beside a 0 in y or z run as x by 1 by 1, \
+                 not written 0x0x0 (VICTORY_MESH_X=1)"
+            );
+        }
+        on
+    })
+}
+
+/// Whether `VICTORY_DISPATCH_SPLIT=1` asks for indirect dispatch records
+/// of one row past 65,535 groups to run whole (off unless set; read once,
+/// and said by [`dispatch_rows`] at the host's start, with what the host
+/// answers). Named for the cut it lifts: nothing is split
+/// ([`dispatch_whole`]), so `VICTORY_DISPATCH_WHOLE=1` asks for the same
+/// under the name of what it does ([`rows_asked`]).
+fn dispatch_split() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let set = |name: &str| std::env::var(name).ok();
+        rows_asked(set("VICTORY_DISPATCH_SPLIT").as_deref(), set("VICTORY_DISPATCH_WHOLE").as_deref())
+    })
+}
+
+/// [`dispatch_split`] for what the two names of the switch hold: on with
+/// either set to 1, off with neither (any other value is not 1). Pure.
+fn rows_asked(split: Option<&str>, whole: Option<&str>) -> bool {
+    split == Some("1") || whole == Some("1")
+}
+
+/// The groups in x the host names as the most a dispatch of one row runs
+/// (`D3D12_FEATURE_D3D12_OPTIONS22`'s `Max1DDispatchSize`), set by
+/// [`dispatch_rows`]; 0 where it names none.
+static ROW_MOST: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+
+/// `D3D12_FEATURE_D3D12_OPTIONS22` and its data, which the bindings do not
+/// have yet: two booleans (shader execution reordering, byte offset
+/// views), then the most groups a dispatch and a mesh dispatch of one row
+/// run.
+const OPTIONS22: D3D12_FEATURE = D3D12_FEATURE(65);
+
+/// The groups in x `device` names as the most a dispatch of one row runs,
+/// 0 if it does not say. D3D12 named 65,535 a dimension for every device
+/// (`D3D12_CS_DISPATCH_MAX_THREAD_GROUPS_PER_DIMENSION`) until this
+/// feature; vkd3d-proton answers with Vulkan's `maxComputeWorkGroupCount[0]`
+/// (libs/vkd3d/device.c, `d3d12_device_caps_init_feature_options22`), the
+/// bound Vulkan itself puts on the x of a `vkCmdDispatchIndirect` record,
+/// which is what an indirect dispatch of ours becomes there.
+fn row_most(device: &ID3D12Device) -> u32 {
+    let mut data = [0u32; 4];
+    // SAFETY: the feature's data is these 16 bytes, written by the call.
+    let answered = unsafe { device.CheckFeatureSupport(OPTIONS22, (&raw mut data).cast(), size_of_val(&data) as u32) };
+    if answered.is_ok() { data[2] } else { 0 }
+}
+
+/// Whether a host that names `named` groups as its widest row
+/// ([`row_most`]) runs the rows the switch lets through: every one of
+/// them, to `CLAMP_WIDE_MOST`, so no row is ever asked of a host past
+/// what it names. Pure.
+fn rows_whole(asked: bool, named: u32) -> bool {
+    asked && named >= victory_shader::emit::ours::CLAMP_WIDE_MOST
+}
+
+/// Asks the host's `device`, once, for the widest row it runs, and says
+/// it: called at the host's start, before any clamp is made. With
+/// `VICTORY_DISPATCH_SPLIT=1` also says whether [`dispatch_whole`] is
+/// then on.
+pub(crate) fn dispatch_rows(device: &ID3D12Device) {
+    let named = *ROW_MOST.get_or_init(|| row_most(device));
+    tracing::info!(groups = named, "host dispatch rows: the most groups in x it names (0: it names none, 65535 is D3D12's)");
+    if !dispatch_split() {
+        return;
+    }
+    if rows_whole(true, named) {
+        tracing::info!(
+            "indirect dispatches of one row past 65535 groups, to 2^20, run whole: the host names {named} groups as the \
+             most of a row (VICTORY_DISPATCH_SPLIT=1, or VICTORY_DISPATCH_WHOLE=1; nothing is split)"
+        );
+    } else {
+        tracing::warn!(
+            "indirect dispatches stay cut at 65535 groups a dimension: the host names {named} groups as the most of a \
+             row, under 2^20 (VICTORY_DISPATCH_SPLIT=1 does nothing here)"
+        );
+    }
+}
+
+/// Whether an indirect dispatch record of one row past 65,535 groups runs
+/// whole (`VICTORY_DISPATCH_SPLIT=1`, off unless set, and only on a host
+/// that names 2^20 groups or more as the widest row it runs,
+/// [`dispatch_rows`]): a record (x, 1, 1) with x from 65,536 to 2^20 is
+/// written as asked. Without it the record is cut to (65535, 1, 1) and
+/// counted ('dispatches past 65535 a dimension, cut'): the title's tile
+/// lists are such records, one group a tile of the picture, under 65,535
+/// on Series S and 67,440 and more at Series X's 2560x1440, where the
+/// last tiles of a cut list (the lowest of the picture) got no final
+/// gather (`victory_shader::emit::ours::clamp_wide_cs`, which names who
+/// found it).
+///
+/// Exact for any program: no dispatch is split and no program is told an
+/// offset; the host runs the row as the console does, each group once
+/// under its own number, and only a host that names such a row as one it
+/// runs is given one. Every clamp is then one that has the rule
+/// ([`make_for`]): the emitted ones on Linux (a clamp compiled ahead of
+/// time is of [`SOURCE`] and is not taken), [`source_rules`] with the
+/// system's compiler. The guards stay: a dispatch of 2^20 groups in all at
+/// most (what a record of several rows could always ask for), a record
+/// past that cut to 65,535 as before and strict, past 2^22, left empty as
+/// before, the launch guard's rule, 64 charged a group to the list's
+/// budget (a whole row charges what it runs, so a list spends its budget
+/// sooner: the frame line's 'records a spent budget left empty' and 'the
+/// most one list charged' say if it does). Draw and mesh records are
+/// clamped as without it. The frame line counts the rows run whole
+/// (`crate::host`'s `clamp_noted_line`).
+pub(crate) fn dispatch_whole() -> bool {
+    rows_whole(dispatch_split(), ROW_MOST.get().copied().unwrap_or(0))
+}
+
+/// The budget buffer's words the host zeroes and reads back: those every
+/// clamp writes, and with [`dispatch_whole`] the word its clamps count
+/// the rows run whole in (`CLAMP_WIDE_AT`, the next).
+pub(crate) fn budget_words() -> usize {
+    use victory_shader::emit::ours::{CLAMP_ALL_WORDS, CLAMP_WIDE_AT};
+    if dispatch_whole() { CLAMP_WIDE_AT + 1 } else { CLAMP_ALL_WORDS }
+}
+
 /// The clamp's flag bit for [`launch_guard`].
 fn whole_bit() -> u32 {
     if launch_guard() { victory_shader::emit::ours::CLAMP_WHOLE } else { 0 }
@@ -1741,6 +2045,21 @@ mod tests {
     /// the budget's say, what it charges, and the budget buffer's word that
     /// counts why it was cut or left empty (0: neither).
     fn record(kind: u32, asked: [u32; 3], flags: u32, id: u32) -> ([u32; 3], u32, usize) {
+        record_as(kind, asked, flags, id, false)
+    }
+
+    /// [`record`], or with `mesh_x` the arithmetic of the clamps with the
+    /// mesh records' rule ([`source_mesh_x`],
+    /// `victory_shader::emit::ours::clamp_mesh_x_cs`; `VICTORY_MESH_X=1`).
+    fn record_as(kind: u32, asked: [u32; 3], flags: u32, id: u32, mesh_x: bool) -> ([u32; 3], u32, usize) {
+        record_with(kind, asked, flags, id, mesh_x, false)
+    }
+
+    /// [`record_as`], or with `whole` the arithmetic of the clamps with
+    /// the one-row dispatch records' rule too ([`source_wide`],
+    /// `victory_shader::emit::ours::clamp_wide_cs`;
+    /// `VICTORY_DISPATCH_SPLIT=1` on a host that runs such rows).
+    fn record_with(kind: u32, asked: [u32; 3], flags: u32, id: u32, mesh_x: bool, whole: bool) -> ([u32; 3], u32, usize) {
         let ahead = flags & 2 != 0;
         let strict = flags & CLAMP_STRICT != 0;
         let mut note = 0;
@@ -1766,6 +2085,13 @@ mod tests {
                 if asked.iter().any(|&a| a > 65535) {
                     note = 6;
                 }
+                // Counted in its own word, and not through `note`, which
+                // the zero dimension's rule below reads ([`WIDE_RULE`]).
+                let row = whole && asked[1] == 1 && asked[2] == 1 && asked[0] > 65535 && asked[0] <= 1 << 20;
+                if row {
+                    g = [asked[0], 1, 1];
+                    note = 0;
+                }
                 if g[2] != 0 && g[0] * g[1] > (1 << 20) / g[2] {
                     g = [0; 3];
                     note = 7;
@@ -1774,7 +2100,7 @@ mod tests {
                     g = [0; 3];
                 }
                 let (g, note) = zero_dimension(g, note, flags, 27);
-                (g, g[0] * g[1] * g[2] * 64, note)
+                (g, g[0] * g[1] * g[2] * 64, if row { victory_shader::emit::ours::CLAMP_WIDE_AT } else { note })
             }
             _ => {
                 let mut g = asked;
@@ -1784,7 +2110,13 @@ mod tests {
                 } else if g[0] > 65535 || g[1] > 1 || g[2] > 1 {
                     note = 9;
                 }
-                let g = [g[0].min(65535), g[1].min(1), g[2].min(1)];
+                let mut g = [g[0].min(65535), g[1].min(1), g[2].min(1)];
+                if mesh_x && g[0] != 0 && asked[0] <= 65535 {
+                    if g[1] == 0 || g[2] == 0 {
+                        note = victory_shader::emit::ours::CLAMP_MESH_X_AT;
+                    }
+                    g = [g[0], 1, 1];
+                }
                 let (g, note) = zero_dimension(g, note, flags, 29);
                 (g, g[0] * g[1] * g[2] * 128, note)
             }
@@ -1810,11 +2142,22 @@ mod tests {
     /// One pass of the clamp over `records` (lanes in order) against the
     /// list's budget `words`: the words written for each record.
     fn pass(words: &mut [u32; CLAMP_ALL_WORDS], kind: u32, records: &[[u32; 3]], flags: u32) -> Vec<[u32; 3]> {
+        pass_as(words, kind, records, flags, false)
+    }
+
+    /// [`pass`], each record as [`record_as`] clamps it.
+    fn pass_as(words: &mut [u32; CLAMP_ALL_WORDS], kind: u32, records: &[[u32; 3]], flags: u32, mesh_x: bool) -> Vec<[u32; 3]> {
+        pass_with(words, kind, records, flags, mesh_x, false)
+    }
+
+    /// [`pass`], each record as [`record_with`] clamps it; `words` has the
+    /// word of the rows run whole too when `whole`.
+    fn pass_with(words: &mut [u32], kind: u32, records: &[[u32; 3]], flags: u32, mesh_x: bool, whole: bool) -> Vec<[u32; 3]> {
         let power = (flags >> 8) & 31;
         let budget: u32 = 1 << if power == 0 { 27 } else { power };
         let mut out = Vec::new();
         for (id, &asked) in records.iter().enumerate() {
-            let (mut words_out, cost, note) = record(kind, asked, flags, id as u32);
+            let (mut words_out, cost, note) = record_with(kind, asked, flags, id as u32, mesh_x, whole);
             if note != 0 {
                 words[note] += 1;
             }
@@ -2022,6 +2365,394 @@ mod tests {
         assert_eq!(out, [[0; 3], [0; 3], [2, 2, 2]]);
         assert_eq!(words[CLAMP_ZERO_AT..], [1, 1, 0, 0]);
         assert_eq!(words[0], 8 * 64);
+    }
+
+    /// `VICTORY_MESH_X=1`: a mesh record counts by its first word alone.
+    /// (n, 0, 0), which without it runs nothing and the launch guard
+    /// writes (0, 0, 0), runs as (n, 1, 1) and charges n groups; so does
+    /// (n, 0, 5); (n, 1, 1) is what it was; (0, 0, 0) stays empty; x is
+    /// still cut to 65,535 where y and z are 1; a record that asks for
+    /// more than 65,535 beside a 0 in y or z ((70000, 0, 0), (2^22, 0, 0))
+    /// runs nothing, as without the rule, and never 65,535 groups; a
+    /// record ahead of its draw past 65,535 or, strict, past 2^22 is still
+    /// left empty at no cost, a record of 0 groups in x is still counted
+    /// and, with the launch guard's bit, written wholly empty. Strict on
+    /// and off, the guard's bit set or not: with the guard no record
+    /// leaves with a 0 beside a count that is not 0, as before.
+    #[test]
+    fn mesh_records_count_by_x_alone() {
+        use victory_shader::emit::ours::{CLAMP_MESH_X_AT, CLAMP_ZERO_AT};
+        let at = CLAMP_MESH_X_AT;
+        let x = |kind, asked, flags| record_as(kind, asked, flags, 0, true);
+        for strict in [0, CLAMP_STRICT] {
+            for whole in [0, CLAMP_WHOLE] {
+                for pool in [0, CLAMP_POOL] {
+                    let f = strict | whole | pool;
+                    let said = format!("flags {f:#x}");
+                    assert_eq!(x(10, [0, 0, 0], f), ([0; 3], 0, 0), "{said}");
+                    assert_eq!(x(10, [40, 0, 0], f), ([40, 1, 1], 40 * 128, at), "{said}");
+                    assert_eq!(x(10, [40, 1, 1], f), ([40, 1, 1], 40 * 128, 0), "{said}");
+                    assert_eq!(x(10, [40, 0, 5], f), ([40, 1, 1], 40 * 128, at), "{said}");
+                    assert_eq!(x(10, [40, 5, 0], f), ([40, 1, 1], 40 * 128, at), "{said}");
+                    assert_eq!(x(10, [40, 1, 0], f), ([40, 1, 1], 40 * 128, at), "{said}");
+                    assert_eq!(x(10, [40, 2, 1], f), ([40, 1, 1], 40 * 128, 9), "{said}");
+                    assert_eq!(x(10, [70000, 1, 1], f), ([65535, 1, 1], 65535 * 128, 9), "{said}");
+                    assert_eq!(x(10, [65535, 0, 0], f), ([65535, 1, 1], 65535 * 128, at), "{said}");
+                    // Past 65,535 beside a 0 in y or z: nothing runs, at no
+                    // cost, counted as the zero dimension it is (and never
+                    // the 65,535 groups its x is cut to).
+                    let w = |kept: [u32; 3]| if whole != 0 { [0; 3] } else { kept };
+                    let past = CLAMP_ZERO_AT + 3;
+                    assert_eq!(x(10, [70000, 0, 0], f), (w([65535, 0, 0]), 0, past), "{said}");
+                    assert_eq!(x(10, [65536, 0, 3], f), (w([65535, 0, 1]), 0, past), "{said}");
+                    assert_eq!(x(10, [65536, 1, 0], f), (w([65535, 1, 0]), 0, past), "{said}");
+                    assert_eq!(x(10, [1 << 22, 0, 0], f), (w([65535, 0, 0]), 0, past), "{said}");
+                    // Past 2^22: strict leaves it empty as unfilled.
+                    let far = if strict != 0 { ([0; 3], 0, 8) } else { (w([65535, 0, 0]), 0, past) };
+                    assert_eq!(x(10, [(1 << 22) + 1, 0, 0], f), far, "{said}");
+                    assert_eq!(x(10, [u32::MAX, 0, 0], f), far, "{said}");
+                    // Ahead of its draw: past 65,535 an unfilled slot, as before.
+                    assert_eq!(x(10, [70000, 0, 0], f | 2), ([0; 3], 0, 8), "{said}");
+                    assert_eq!(x(10, [u32::MAX; 3], f | 2), ([0; 3], 0, 8), "{said}");
+                    assert_eq!(x(10, [40, 0, 0], f | 2), ([40, 1, 1], 40 * 128, at), "{said}");
+                    // 0 groups in x: as before.
+                    assert_eq!(x(10, [0, 1, 1], f), (w([0, 1, 1]), 0, CLAMP_ZERO_AT + 2), "{said}");
+                    assert_eq!(x(10, [0, 5, 0], f), (w([0, 1, 0]), 0, CLAMP_ZERO_AT + 2), "{said}");
+                    // What each was without the rule: the same but where x
+                    // is from 1 to 65,535 beside a 0 in y or z.
+                    for asked in [
+                        [0, 0, 0],
+                        [40, 1, 1],
+                        [40, 2, 1],
+                        [70000, 1, 1],
+                        [0, 1, 1],
+                        [0, 5, 0],
+                        [u32::MAX; 3],
+                        [70000, 0, 0],
+                        [65536, 0, 3],
+                        [65536, 1, 0],
+                        [1 << 22, 0, 0],
+                        [(1 << 22) + 1, 0, 0],
+                        [u32::MAX, 0, 0],
+                    ] {
+                        for ahead in [0, 2] {
+                            assert_eq!(x(10, asked, f | ahead), record(10, asked, f | ahead, 0), "{said} {asked:?}");
+                        }
+                    }
+                    for (asked, kept) in [([40, 0, 0], [40, 0, 0]), ([40, 0, 5], [40, 0, 1]), ([70000, 0, 0], [65535, 0, 0])] {
+                        assert_eq!(record(10, asked, f, 0), (w(kept), 0, CLAMP_ZERO_AT + 3), "{said} {asked:?}");
+                    }
+                    // Never a 0 beside a count that is not 0 with the guard;
+                    // and nothing runs that asked for more than 65,535
+                    // beside a 0.
+                    for asked in [[40, 0, 0], [40, 0, 5], [0, 5, 0], [70000, 0, 0], [0, 0, 9], [3, 1, 0], [65536, 0, 0], [1 << 22, 5, 0]] {
+                        for ahead in [0, 2] {
+                            let (g, cost, _) = x(10, asked, f | ahead);
+                            assert!(whole == 0 || g == [0; 3] || g.iter().all(|&n| n != 0), "{said} {asked:?}");
+                            assert!(asked[0] <= 65535 || (cost == 0 && g[0] * g[1] * g[2] == 0), "{said} {asked:?}");
+                            assert!(g[0] == 0 || g[1..] == [1, 1] || (asked[0] > 65535 && whole == 0), "{said} {asked:?}");
+                        }
+                    }
+                }
+            }
+        }
+        // In a list, strict with the launcher's budget (2^28): the terrain's
+        // records run and charge their groups, and the word counts them;
+        // the record past 65,535 beside a 0 runs nothing and charges
+        // nothing, in the zero dimension's word as without the rule.
+        let list = [[40, 0, 0], [12, 1, 1], [70000, 0, 0], [0, 0, 0], [9, 0, 5]];
+        let flags = CLAMP_STRICT | CLAMP_WHOLE | (28 << 8);
+        let mut words = [0; CLAMP_ALL_WORDS];
+        let out = pass_as(&mut words, 10, &list, flags, true);
+        assert_eq!(out, [[40, 1, 1], [12, 1, 1], [0; 3], [0; 3], [9, 1, 1]]);
+        assert_eq!(words[0], (40 + 12 + 9) * 128);
+        assert_eq!((words[at], words[CLAMP_ZERO_AT + 3], words[9]), (2, 1, 0));
+        let mut words = [0; CLAMP_ALL_WORDS];
+        let out = pass(&mut words, 10, &list, flags);
+        assert_eq!(out, [[0; 3], [12, 1, 1], [0; 3], [0; 3], [0; 3]]);
+        assert_eq!((words[0], words[at], words[CLAMP_ZERO_AT + 3]), (12 * 128, 0, 3));
+        // The budget still holds: records of 65,535 groups (2^23 less 128
+        // each) past a budget of 2^27 run empty and are counted so.
+        let many = vec![[65535, 0, 0]; 20];
+        let mut words = [0; CLAMP_ALL_WORDS];
+        let out = pass_as(&mut words, 10, &many, CLAMP_WHOLE, true);
+        assert_eq!(out.iter().filter(|g| **g == [65535, 1, 1]).count(), 16);
+        assert_eq!(out.iter().filter(|g| **g == [0; 3]).count(), 4);
+        assert_eq!((words[0], words[CLAMP_WORDS - 1], words[at]), (1 << 27, 4, 20));
+    }
+
+    /// `VICTORY_MESH_X=1` leaves draw and dispatch records as they were:
+    /// every record, flag and place in a window clamps to the same words,
+    /// charge and note with the rule and without it, a dispatch with a
+    /// zero dimension among them (the launch guard still writes it wholly
+    /// empty: the rule is the mesh records' alone).
+    #[test]
+    fn x_alone_leaves_draw_and_dispatch_records_as_they_were() {
+        const WORDS: [u32; 12] = [0, 1, 2, 5, 600, 65535, 65536, 70000, 1 << 22, (1 << 22) + 1, 1 << 26, u32::MAX];
+        let mut compared = 0;
+        for kind in [0, 1, 2] {
+            for flags in 0..128u32 {
+                // Every bit the host sets but the fold's (32).
+                if flags & CLAMP_FOLD != 0 {
+                    continue;
+                }
+                for power in [0, 28 << 8] {
+                    for id in [0, 1, 63] {
+                        for a in WORDS {
+                            for b in WORDS {
+                                for c in [0, 1, 5, u32::MAX] {
+                                    let (asked, f) = ([a, b, c], flags | power);
+                                    assert_eq!(record_as(kind, asked, f, id, true), record(kind, asked, f, id), "kind {kind} {asked:?} flags {f:#x}");
+                                    compared += 1;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert!(compared > 100_000);
+        for whole in [0, CLAMP_WHOLE] {
+            let w = |kept: [u32; 3]| if whole != 0 { [0; 3] } else { kept };
+            assert_eq!(record_as(2, [5, 0, 0], whole, 0, true), (w([5, 0, 0]), 0, 28));
+            assert_eq!(record_as(2, [5, 0, 3], whole, 0, true), (w([5, 0, 3]), 0, 28));
+            assert_eq!(record_as(2, [5, 1, 1], whole, 0, true), ([5, 1, 1], 5 * 64, 0));
+        }
+        // A list of dispatches: the same slots and the same budget words.
+        let list = [[5, 0, 0], [7, 2, 1], [70000, 1, 1], [0, 4, 1], [64, 64, 64]];
+        let (mut with, mut without) = ([0; CLAMP_ALL_WORDS], [0; CLAMP_ALL_WORDS]);
+        assert_eq!(pass_as(&mut with, 2, &list, CLAMP_WHOLE, true), pass(&mut without, 2, &list, CLAMP_WHOLE));
+        assert_eq!(with, without);
+        assert_eq!(with[victory_shader::emit::ours::CLAMP_MESH_X_AT], 0);
+    }
+
+    /// The switch's clamps are programs of their own: [`SOURCE`], which
+    /// the launcher compiles ahead of time (`VICTORY_CLAMP_DXBC`), has
+    /// nothing of the rule, so that clamp is the one it was;
+    /// [`source_mesh_x`] is [`SOURCE`] with [`MESH_X_RULE`] after the line
+    /// that bounds a mesh record's counts and before the zero dimension's
+    /// rule, noting in the word the emitted clamps note in, which no other
+    /// rule of the source writes and the launch guard's test does not take
+    /// for a zero dimension's.
+    #[test]
+    fn the_x_alone_source_is_the_source_with_the_rule() {
+        use victory_shader::emit::ours::{CLAMP_MESH_X_AT, CLAMP_MESH_X_NOTE, CLAMP_TALLY_AT, CLAMP_WAVE_AT, CLAMP_WAVE_WORDS, CLAMP_ZERO_AT};
+        assert_eq!(SOURCE.matches(MESH_BOUNDED).count(), 1);
+        assert!(!SOURCE.contains("By x alone") && !SOURCE.contains("g = uint3(g.x, 1u, 1u);"));
+        assert!(!SOURCE.contains(&format!("budget[{CLAMP_MESH_X_AT}]")) && !SOURCE.contains(&format!("note = {CLAMP_MESH_X_AT};")));
+        let with = source_mesh_x().expect("the source has the line the rule follows");
+        assert_eq!(with.len(), SOURCE.len() + MESH_X_RULE.len());
+        assert_eq!(with.replacen(MESH_X_RULE, "", 1), SOURCE);
+        assert!(with.contains(&[MESH_BOUNDED, MESH_X_RULE, "        if (g.x == 0u && (g.y | g.z) != 0u) {\n            note = 29;"].concat()));
+        assert!(MESH_X_RULE.contains(&format!("note = {CLAMP_MESH_X_AT};")));
+        // By the x the record asks for, not the one cut to 65,535: the
+        // source reads it nowhere else after the bound.
+        assert!(MESH_X_RULE.contains("if (g.x != 0u && src_args[src_at] <= 65535u) {") && MESH_X_RULE.contains("if (g.y == 0u || g.z == 0u) {"));
+        assert!(SOURCE.contains("uint3 g = uint3(src_args[src_at], src_args[src_at + 1], src_args[src_at + 2]);"));
+        assert!(MESH_X_RULE.contains("g = uint3(g.x, 1u, 1u);"));
+        // What the system's compiler and the launcher's take.
+        assert!(with.ends_with("}\n") && !MESH_X_RULE.contains("Load(") && !MESH_X_RULE.contains(".Store"));
+        // The word: its own, below the zero dimension's (`note >= 29u`).
+        assert_eq!(CLAMP_MESH_X_AT, CLAMP_WAVE_AT + CLAMP_WAVE_WORDS);
+        assert!(CLAMP_MESH_X_AT < CLAMP_TALLY_AT && CLAMP_MESH_X_AT < CLAMP_ZERO_AT && !(3..CLAMP_WORDS).contains(&CLAMP_MESH_X_AT));
+        assert!(CLAMP_MESH_X_NOTE.contains("x by 1 by 1"));
+        // The emitted ones are others than today's, which are what they were.
+        #[cfg(not(windows))]
+        {
+            use victory_shader::emit::ours::{clamp_cs, clamp_fold_cs, clamp_fold_wave_cs, clamp_mesh_x_cs};
+            assert_eq!(emitted(), clamp_cs());
+            assert_ne!(clamp_mesh_x_cs(false, false), clamp_cs());
+            assert_ne!(clamp_mesh_x_cs(true, false), clamp_fold_cs());
+            assert_ne!(clamp_mesh_x_cs(true, true), clamp_fold_wave_cs());
+            assert!(clamp_mesh_x_cs(false, false).starts_with(b"DXBC"));
+        }
+    }
+
+    /// `VICTORY_DISPATCH_SPLIT=1` on a host that runs such rows: a
+    /// dispatch record of one row of 65,536 to 2^20 groups is written as
+    /// asked and charged 64 a group (67,440, the title's tile list at
+    /// 2560x1440, loses its last 1,905 groups without the rule). Past
+    /// 2^20 the row is cut to 65,535 as before and strict, past 2^22,
+    /// left empty as before; a record with another count than 1 in y or
+    /// z, or a zero count, is clamped as before; so is every draw and
+    /// mesh record. Strict on and off, ahead or not, the launch guard's
+    /// bit set or not, with the mesh records' rule and without.
+    #[test]
+    fn one_row_dispatches_run_whole() {
+        use victory_shader::emit::ours::{CLAMP_ALL_WORDS, CLAMP_WIDE_AT, CLAMP_WIDE_MOST};
+        const MOST: u32 = CLAMP_WIDE_MOST;
+        let at = CLAMP_WIDE_AT;
+        for mesh_x in [false, true] {
+            let x = |kind, asked, flags| record_with(kind, asked, flags, 0, mesh_x, true);
+            let was = |kind, asked, flags| record_as(kind, asked, flags, 0, mesh_x);
+            for strict in [0, CLAMP_STRICT] {
+                for whole in [0, CLAMP_WHOLE] {
+                    for ahead in [0, 2, 2 | CLAMP_POOL] {
+                        let f = strict | whole | ahead;
+                        let said = format!("mesh_x {mesh_x} flags {f:#x}");
+                        for n in [65536, 67440, 86544, 115_200, MOST] {
+                            assert_eq!(x(2, [n, 1, 1], f), ([n, 1, 1], n * 64, at), "{said}");
+                            assert_eq!(was(2, [n, 1, 1], f), ([65535, 1, 1], 65535 * 64, 6), "{said}");
+                        }
+                        // Past what a dispatch runs in all: as before.
+                        assert_eq!(x(2, [MOST + 1, 1, 1], f), ([65535, 1, 1], 65535 * 64, 6), "{said}");
+                        assert_eq!(x(2, [1 << 22, 1, 1], f), ([65535, 1, 1], 65535 * 64, 6), "{said}");
+                        let far = if strict != 0 { ([0; 3], 0, 6) } else { ([65535, 1, 1], 65535 * 64, 6) };
+                        assert_eq!(x(2, [(1 << 22) + 1, 1, 1], f), far, "{said}");
+                        assert_eq!(x(2, [u32::MAX, 1, 1], f), far, "{said}");
+                        // Not one row: as before.
+                        assert_eq!(x(2, [70000, 2, 1], f), ([65535, 2, 1], 65535 * 2 * 64, 6), "{said}");
+                        assert_eq!(x(2, [70000, 1, 2], f), ([65535, 1, 2], 65535 * 2 * 64, 6), "{said}");
+                        assert_eq!(x(2, [70000, 16, 1], f), ([65535, 16, 1], 65535 * 16 * 64, 6), "{said}");
+                        assert_eq!(x(2, [70000, 17, 1], f), ([0; 3], 0, 7), "{said}");
+                        assert_eq!(x(2, [1, 70000, 1], f), ([1, 65535, 1], 65535 * 64, 6), "{said}");
+                        let w = |kept: [u32; 3]| if whole != 0 { [0; 3] } else { kept };
+                        assert_eq!(x(2, [70000, 0, 1], f), (w([65535, 0, 1]), 0, 28), "{said}");
+                        assert_eq!(x(2, [70000, 1, 0], f), (w([65535, 1, 0]), 0, 28), "{said}");
+                        assert_eq!(x(2, [0, 1, 1], f), (w([0, 1, 1]), 0, 27), "{said}");
+                        // Up to 65,535 nothing was cut, and nothing changes.
+                        assert_eq!(x(2, [65535, 1, 1], f), ([65535, 1, 1], 65535 * 64, 0), "{said}");
+                        assert_eq!(x(2, [0, 0, 0], f), ([0; 3], 0, 0), "{said}");
+                    }
+                }
+            }
+            // Every record that is not such a row, of every kind, flag and
+            // place in a window: the same words, charge and note as the
+            // clamp without the rule; every such row: as asked, whatever
+            // the flags.
+            const WORDS: [u32; 14] =
+                [0, 1, 2, 5, 600, 65535, 65536, 67440, 1 << 20, (1 << 20) + 1, 1 << 22, (1 << 22) + 1, 1 << 26, u32::MAX];
+            let (mut same, mut rows) = (0, 0);
+            for kind in [0, 1, 2, 10] {
+                for flags in 0..128u32 {
+                    // Every bit the host sets but the fold's (32).
+                    if flags & CLAMP_FOLD != 0 {
+                        continue;
+                    }
+                    for power in [0, 28 << 8] {
+                        for id in [0, 63] {
+                            for a in WORDS {
+                                for b in WORDS {
+                                    for c in [0, 1, 5, u32::MAX] {
+                                        let (asked, f) = ([a, b, c], flags | power);
+                                        let got = record_with(kind, asked, f, id, mesh_x, true);
+                                        if kind == 2 && b == 1 && c == 1 && a > 65535 && a <= MOST {
+                                            assert_eq!(got, ([a, 1, 1], a * 64, at), "{asked:?} flags {f:#x}");
+                                            rows += 1;
+                                        } else {
+                                            assert_eq!(got, record_as(kind, asked, f, id, mesh_x), "kind {kind} {asked:?} flags {f:#x}");
+                                            same += 1;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            assert!(same > 100_000 && rows > 500, "{same} {rows}");
+            // In a list, strict with the launcher's budget (2^28): the tile
+            // lists run whole and charge what they run; the word counts
+            // them, and nothing is counted as cut.
+            let list = [[67440, 1, 1], [47760, 1, 1], [86544, 1, 1], [0, 0, 0], [9, 2, 1]];
+            let flags = CLAMP_STRICT | CLAMP_WHOLE | (28 << 8);
+            let mut words = [0; CLAMP_ALL_WORDS + 1];
+            let out = pass_with(&mut words, 2, &list, flags, mesh_x, true);
+            assert_eq!(out, [[67440, 1, 1], [47760, 1, 1], [86544, 1, 1], [0; 3], [9, 2, 1]]);
+            assert_eq!(words[0], (67440 + 47760 + 86544 + 18) * 64);
+            assert_eq!((words[at], words[6], words[CLAMP_WORDS - 1]), (2, 0, 0));
+            let mut words = [0; CLAMP_ALL_WORDS + 1];
+            let out = pass_with(&mut words, 2, &list, flags, mesh_x, false);
+            assert_eq!(out, [[65535, 1, 1], [47760, 1, 1], [65535, 1, 1], [0; 3], [9, 2, 1]]);
+            assert_eq!((words[0], words[at], words[6]), ((65535 + 47760 + 65535 + 18) * 64, 0, 2));
+            // The budget still holds: rows of 2^20 groups charge 2^26
+            // each, so a budget of 2^27 runs two and leaves the rest
+            // empty, counted so.
+            let mut words = [0; CLAMP_ALL_WORDS + 1];
+            let out = pass_with(&mut words, 2, &[[MOST, 1, 1]; 20], CLAMP_WHOLE, mesh_x, true);
+            assert_eq!(out.iter().filter(|g| **g == [MOST, 1, 1]).count(), 2);
+            assert_eq!(out.iter().filter(|g| **g == [0; 3]).count(), 18);
+            assert_eq!((words[0], words[CLAMP_WORDS - 1], words[at]), (1 << 27, 18, 20));
+            // No more work than a dispatch could always ask for: a row's
+            // charge is at most that of 65,535 by 16 groups, plus one row
+            // of 16 groups.
+            const { assert!(MOST * 64 <= 1 << 26 && MOST - 65535 * 16 == 16) };
+        }
+    }
+
+    /// The switch does nothing where the host does not name rows of 2^20
+    /// groups: with it unset no host's answer turns the rule on, and with
+    /// it set only an answer of 2^20 or more does (0: the host names
+    /// none; 65,535: D3D12's own bound, and an older Vulkan driver's).
+    /// The host then zeroes and reads back one word more of the budget
+    /// buffer, the rows', and no more than the buffer has.
+    #[test]
+    fn rows_run_whole_only_where_the_host_names_them() {
+        use victory_shader::emit::ours::{CLAMP_ALL_WORDS, CLAMP_WIDE_AT, CLAMP_WIDE_MOST};
+        for named in [0, 1, 65535, 65536, 262_144, CLAMP_WIDE_MOST - 1, CLAMP_WIDE_MOST, 0x7FFF_FFFF, u32::MAX] {
+            assert!(!rows_whole(false, named), "{named}");
+            assert_eq!(rows_whole(true, named), named >= 1 << 20, "{named}");
+        }
+        assert_eq!((CLAMP_WIDE_AT, CLAMP_WIDE_MOST), (CLAMP_ALL_WORDS, 1 << 20));
+        const { assert!((CLAMP_WIDE_AT + 1) * 4 <= 256) };
+        assert_eq!(OPTIONS22, D3D12_FEATURE(65));
+        // Either name of the switch, set to 1.
+        assert!(!rows_asked(None, None) && !rows_asked(Some("0"), Some("")) && !rows_asked(Some("yes"), None));
+        assert!(rows_asked(Some("1"), None) && rows_asked(None, Some("1")) && rows_asked(Some("0"), Some("1")));
+        // No host has named a row in the tests' process: off whatever the
+        // variable holds, and the words are those every clamp writes.
+        if ROW_MOST.get().is_none() {
+            assert!(!dispatch_whole());
+            assert_eq!(budget_words(), CLAMP_ALL_WORDS);
+        } else {
+            assert_eq!(dispatch_whole(), rows_whole(dispatch_split(), *ROW_MOST.get().unwrap()));
+        }
+    }
+
+    /// The switch's clamps are programs of their own: [`SOURCE`], which
+    /// the launcher compiles ahead of time (`VICTORY_CLAMP_DXBC`), has
+    /// nothing of the rule, so that clamp is the one it was;
+    /// [`source_wide`] is its source with [`WIDE_RULE`] after the lines
+    /// that note a dispatch cut to 65,535 a dimension and before the
+    /// bound of the groups in all, counting in the word the emitted
+    /// clamps note in and leaving `note` 0, so the launch guard's test
+    /// (`note >= 27u`) does not take the row for a zero dimension's.
+    #[test]
+    fn the_wide_source_is_the_source_with_the_rule() {
+        use victory_shader::emit::ours::{CLAMP_WIDE_AT, CLAMP_WIDE_MOST, CLAMP_ZERO_AT};
+        assert_eq!(SOURCE.matches(DISPATCH_BOUNDED).count(), 1);
+        assert!(!SOURCE.contains("One row past") && !SOURCE.contains("g = uint3(asked.x, 1u, 1u);"));
+        assert!(!SOURCE.contains(&format!("budget[{CLAMP_WIDE_AT}]")));
+        assert!(source_rules(false, false).is_none());
+        assert_eq!(source_rules(true, false), source_mesh_x());
+        let with = source_rules(false, true).expect("the source has the lines the rule follows");
+        assert_eq!(with.len(), SOURCE.len() + WIDE_RULE.len());
+        assert_eq!(with.replacen(WIDE_RULE, "", 1), SOURCE);
+        assert!(with.contains(&[DISPATCH_BOUNDED, WIDE_RULE, "        // x * y fits 32 bits; the whole count may not.\n"].concat()));
+        // With the mesh records' rule too: both, each where it goes.
+        let both = source_rules(true, true).expect("both rules");
+        assert_eq!(both.len(), SOURCE.len() + WIDE_RULE.len() + MESH_X_RULE.len());
+        assert_eq!(both.replacen(WIDE_RULE, "", 1), source_mesh_x().unwrap());
+        assert_eq!(both.replacen(MESH_X_RULE, "", 1), with);
+        // The rule: one row, past 65,535, to the clamp's GROUPS.
+        assert!(WIDE_RULE.contains("if (asked.y == 1u && asked.z == 1u && asked.x > 65535u && asked.x <= GROUPS) {"));
+        assert!(SOURCE.contains("static const uint GROUPS = 1u << 20;") && CLAMP_WIDE_MOST == 1 << 20);
+        assert!(WIDE_RULE.contains("g = uint3(asked.x, 1u, 1u);") && WIDE_RULE.contains("note = 0;"));
+        assert!(WIDE_RULE.contains(&format!("InterlockedAdd(budget[{CLAMP_WIDE_AT}], 1u, ran);")));
+        assert!(CLAMP_WIDE_AT >= CLAMP_ZERO_AT && !WIDE_RULE.contains(&format!("note = {CLAMP_WIDE_AT};")));
+        // What the system's compiler and the launcher's take.
+        assert!(with.ends_with("}\n") && !WIDE_RULE.contains("Load(") && !WIDE_RULE.contains(".Store"));
+        // The emitted ones are others than today's, which are what they were.
+        #[cfg(not(windows))]
+        {
+            use victory_shader::emit::ours::{clamp_cs, clamp_fold_cs, clamp_fold_wave_cs, clamp_mesh_x_cs, clamp_wide_cs};
+            assert_eq!(emitted(), clamp_cs());
+            assert_ne!(clamp_wide_cs(false, false, false), clamp_cs());
+            assert_ne!(clamp_wide_cs(true, false, false), clamp_fold_cs());
+            assert_ne!(clamp_wide_cs(true, true, false), clamp_fold_wave_cs());
+            assert_ne!(clamp_wide_cs(false, false, true), clamp_mesh_x_cs(false, false));
+            assert!(clamp_wide_cs(false, false, false).starts_with(b"DXBC"));
+        }
     }
 
     /// [`SOURCE`] has the rules [`record`] models, each with the word the

@@ -48,6 +48,27 @@
 //!   the driver does not count that pipeline's primitives: then `no-prims`
 //!   of the same pipelines is no evidence.
 //!
+//! - `VICTORY_PROBE_DRAW=<shader hash>[+<shader hash>...][,s<slot>+<dword>=<bytes>]`
+//!   limits these probes to matching draws. The optional binding matches a
+//!   buffer view of the given size at a particular descriptor-table entry.
+//!   `VICTORY_LIST_FRAMES` can select additional recording frames without
+//!   saving those presents. The probe reports the submission and changed
+//!   horizontal intervals for each sampled row.
+//!
+//! - `VICTORY_PROBE_LIST_TARGET=0x<guest address>[,<draws per sample>]` with `VICTORY_PROBE_BOX`
+//!   samples the named target at its first draw in each command list and
+//!   at the list's close. The optional interval adds samples between draws.
+//!   It uses the `mem=` address from the ops listing.
+//!   List probes cover the selected recording frames and report the stable
+//!   list recording ID. This mode replaces individual draw probes.
+//! - `VICTORY_PROBE_POINTS=x,y;x,y` prints the before and after bytes at
+//!   points on the rows the box already samples, in either selective mode.
+//! - `VICTORY_PROBE_UAV=0x<guest address>` samples a bound 2D texture
+//!   before and after compute dispatches that can write it.
+//! - `VICTORY_PROBE_SRV=s<slot>+<dword>,...` samples the box and points in
+//!   selected 2D texture inputs immediately before each filtered draw.
+//!   Coordinates are in each view's most detailed available mip.
+//!
 //! Once the lists have run (two presents after the frame at the earliest),
 //! `frame-<n>-probe.txt` in the capture folder holds one line per probed
 //! draw, in the order recorded per list:
@@ -138,13 +159,33 @@ fn probe_box() -> Option<ProbeBox> {
         let value = std::env::var("VICTORY_PROBE_BOX").ok()?;
         match parse_box(&value) {
             Ok(b) => {
-                tracing::info!(?b, "VICTORY_PROBE_BOX: the box's rows are probed around each draw of the captured frames");
+                tracing::info!(?b, "VICTORY_PROBE_BOX: sampling these rows on selected recording frames");
                 Some(b)
             }
             Err(why) => {
                 tracing::warn!(value, "VICTORY_PROBE_BOX not used: {why}");
                 None
             }
+        }
+    })
+}
+
+fn points() -> &'static [(u32, u32)] {
+    static POINTS: std::sync::OnceLock<Vec<(u32, u32)>> = std::sync::OnceLock::new();
+    POINTS.get_or_init(|| {
+        let Ok(value) = std::env::var("VICTORY_PROBE_POINTS") else { return Vec::new() };
+        let Some(b) = probe_box() else { return Vec::new() };
+        let rows = b.lines();
+        let parsed: Option<Vec<_>> = value.split(';').map(|pair| {
+            let (x, y) = pair.split_once(',')?;
+            let (x, y) = (x.trim().parse().ok()?, y.trim().parse().ok()?);
+            ((b.x0..b.x1).contains(&x) && rows.contains(&y)).then_some((x, y))
+        }).collect();
+        if let Some(parsed) = parsed.filter(|p| p.len() <= 32) {
+            parsed
+        } else {
+            tracing::warn!("VICTORY_PROBE_POINTS expects up to 32 x,y pairs separated by semicolons, on sampled rows");
+            Vec::new()
         }
     })
 }
@@ -163,9 +204,124 @@ fn samples_on() -> bool {
     })
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct DrawFilter {
+    pub hashes: Vec<String>,
+    pub binding: Option<(u8, u32, u64)>,
+}
+
+fn parse_filter(value: &str) -> Option<DrawFilter> {
+    let value = value.trim();
+    let (hashes, binding) = value.split_once(',').map_or((value, None), |(h, b)| (h, Some(b)));
+    let hashes = hashes.split('+').map(str::trim).map(|hash| {
+        (!hash.is_empty() && hash.len() <= 16 && hash.bytes().all(|b| b.is_ascii_hexdigit()))
+            .then(|| hash.to_ascii_lowercase())
+    }).collect::<Option<Vec<_>>>()?;
+    let binding = if let Some(binding) = binding {
+        let (label, bytes) = binding.trim().strip_prefix('s')?.split_once('=')?;
+        let (slot, dword) = label.split_once('+')?;
+        let bytes = bytes.parse().ok().filter(|&n| n > 0)?;
+        Some((slot.parse().ok()?, dword.parse().ok()?, bytes))
+    } else {
+        None
+    };
+    Some(DrawFilter { hashes, binding })
+}
+
+pub(crate) fn filter() -> Result<Option<&'static DrawFilter>, ()> {
+    static FILTER: std::sync::OnceLock<Result<Option<DrawFilter>, ()>> = std::sync::OnceLock::new();
+    match FILTER.get_or_init(|| {
+        let Some(value) = std::env::var_os("VICTORY_PROBE_DRAW") else { return Ok(None) };
+        let Some(filter) = value.to_str().and_then(parse_filter) else {
+            tracing::warn!(?value, "VICTORY_PROBE_DRAW expects hash[+hash...][,s<slot>+<dword>=<bytes>]; probes disabled");
+            return Err(());
+        };
+        tracing::info!(?filter, "VICTORY_PROBE_DRAW: probing only matching draws");
+        Ok(Some(filter))
+    }) {
+        Ok(filter) => Ok(filter.as_ref()),
+        Err(()) => Err(()),
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ListTarget {
+    address: usize,
+    interval: Option<u32>,
+}
+
+fn parse_list_target(value: &str) -> Option<ListTarget> {
+    let (address, interval) = match value.trim().split_once(',') {
+        Some((address, interval)) => (address, Some(interval.trim().parse().ok().filter(|&n| n > 0)?)),
+        None => (value.trim(), None),
+    };
+    let address = usize::from_str_radix(address.trim().strip_prefix("0x")?, 16).ok().filter(|&v| v != 0)?;
+    Some(ListTarget { address, interval })
+}
+
+pub(crate) fn list_target() -> Result<Option<ListTarget>, ()> {
+    static TARGET: std::sync::OnceLock<Result<Option<ListTarget>, ()>> = std::sync::OnceLock::new();
+    *TARGET.get_or_init(|| {
+        let Some(value) = std::env::var_os("VICTORY_PROBE_LIST_TARGET") else { return Ok(None) };
+        let Some(target) = value.to_str().and_then(parse_list_target) else {
+            tracing::warn!(?value, "VICTORY_PROBE_LIST_TARGET expects 0x<address>[,<draws per sample>]; probes disabled");
+            return Err(());
+        };
+        if probe_box().is_none() {
+            tracing::warn!("VICTORY_PROBE_LIST_TARGET needs VICTORY_PROBE_BOX; probes disabled");
+            return Err(());
+        }
+        tracing::info!(address = format_args!("{:#x}", target.address), interval = ?target.interval, "VICTORY_PROBE_LIST_TARGET: probing command lists");
+        Ok(Some(target))
+    })
+}
+
+pub(crate) fn uav_target() -> Option<usize> {
+    static TARGET: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+    *TARGET.get_or_init(|| {
+        let value = std::env::var("VICTORY_PROBE_UAV").ok()?;
+        let address = usize::from_str_radix(value.trim().strip_prefix("0x")?, 16).ok()?;
+        (address != 0).then_some(address)
+    })
+}
+
+pub(crate) fn source_bindings() -> &'static [(u8, u32)] {
+    static SOURCES: std::sync::OnceLock<Vec<(u8, u32)>> = std::sync::OnceLock::new();
+    SOURCES.get_or_init(|| {
+        let Ok(value) = std::env::var("VICTORY_PROBE_SRV") else { return Vec::new() };
+        let bindings: Option<Vec<_>> = value.split(',').map(|binding| {
+            let (slot, dword) = binding.trim().strip_prefix('s')?.split_once('+')?;
+            Some((slot.parse().ok()?, dword.parse().ok()?))
+        }).collect();
+        match bindings.filter(|bindings| bindings.len() <= 32) {
+            Some(mut bindings) if !points().is_empty() => {
+                bindings.sort_unstable();
+                bindings.dedup();
+                bindings
+            }
+            _ => {
+                tracing::warn!("VICTORY_PROBE_SRV expects up to 32 s<slot>+<dword> bindings and needs VICTORY_PROBE_POINTS");
+                Vec::new()
+            }
+        }
+    })
+}
+
 /// Whether the frame being built is probed.
-fn now() -> bool {
-    (samples_on() || stats_on() || probe_box().is_some()) && crate::capture::listed(crate::queue::presented() + 1)
+pub(crate) fn now() -> bool {
+    if !samples_on() && !stats_on() && probe_box().is_none() {
+        return false;
+    }
+    let selective = match list_target() {
+        Ok(Some(_)) => true,
+        Ok(None) => match filter() {
+            Ok(filter) => filter.is_some() || uav_target().is_some(),
+            Err(()) => return false,
+        },
+        Err(()) => return false,
+    };
+    let frame = crate::queue::presented() + 1;
+    crate::capture::listed(frame) || selective && crate::capture::ops_requested(frame)
 }
 
 /// Queries a frame takes at most.
@@ -217,6 +373,7 @@ struct Probed {
     stats: Option<u32>,
     resolved: bool,
     rows: Option<Rows>,
+    sources: Vec<SourceRows>,
     /// Its slot is not one the box is read from.
     off: bool,
 }
@@ -285,7 +442,34 @@ pub(crate) struct Pending {
     query: Option<u32>,
     stats: Option<u32>,
     before: Option<Taken>,
+    sources: Vec<SourceRows>,
     off: bool,
+}
+
+pub(crate) struct Source {
+    pub binding: (u8, u32),
+    pub resource: usize,
+    pub desc: Option<[u32; 10]>,
+}
+
+struct SourceRows {
+    binding: (u8, u32),
+    memory: Option<usize>,
+    format: DXGI_FORMAT,
+    rows: Vec<Loc>,
+    bytes: usize,
+    texel: usize,
+}
+
+/// The box at a target's first draw, held until the list closes.
+pub(crate) struct ListPending {
+    frame: u64,
+    copy: Arc<crate::resource::HostTexture>,
+    width: u32,
+    before: Taken,
+    /// Zero-based indices of draws to this target within this list.
+    sampled: u32,
+    draws: u32,
 }
 
 fn readback(device: &ID3D12Device, bytes: u64) -> Option<ID3D12Resource> {
@@ -313,7 +497,8 @@ fn frame_of(state: &mut State, frame: u64) -> Option<&mut Frame> {
         return Some(&mut state.frames[i]);
     }
     let device = &crate::host::host()?.device;
-    let (heap, results) = if samples_on() {
+    let per_draw = list_target().ok().flatten().is_none();
+    let (heap, results) = if per_draw && samples_on() {
         let mut heap: Option<ID3D12QueryHeap> = None;
         // SAFETY: plain creation.
         let made = unsafe {
@@ -332,7 +517,7 @@ fn frame_of(state: &mut State, frame: u64) -> Option<&mut Frame> {
     } else {
         (None, None)
     };
-    let stats = if stats_on() {
+    let stats = if per_draw && stats_on() {
         let mut heap: Option<ID3D12QueryHeap> = None;
         // SAFETY: plain creation.
         let made = unsafe {
@@ -462,6 +647,7 @@ fn copy_rows(
     sub: u32,
     width: u32,
     b: &ProbeBox,
+    state: D3D12_RESOURCE_STATES,
 ) -> Option<(Vec<Loc>, usize, usize)> {
     // SAFETY: a live resource.
     let d = unsafe { texture.GetDesc() };
@@ -480,17 +666,14 @@ fn copy_rows(
     let lines = b.lines();
     let at = room(f, step * lines.len() as u64)?;
     let back = &f.chunks[at.chunk];
-    // The list keeps its targets wholly in the render-target state for a
-    // draw (`crate::list::ensure_state`); only the view's subresource is
-    // moved for the copy.
-    let state = D3D12_RESOURCE_STATES(crate::host::legal_state(texture, 0x4) as i32);
     let mut offsets = Vec::with_capacity(lines.len());
-    // SAFETY: an open list with the texture in the render-target state the
-    // draw uses; locations naming live resources (the list keeps the
-    // read-back buffer).
+    // SAFETY: an open list with the texture in `state`. Only the view's
+    // subresource moves for the copy, and the list keeps the read-back buffer.
     unsafe {
         let l = &list.list;
-        l.ResourceBarrier(&[one_transition(texture, sub, state, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+        if state != D3D12_RESOURCE_STATE_COPY_SOURCE {
+            l.ResourceBarrier(&[one_transition(texture, sub, state, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+        }
         for (k, &y) in lines.iter().enumerate() {
             let offset = at.offset + k as u64 * step;
             let to = D3D12_TEXTURE_COPY_LOCATION {
@@ -518,10 +701,184 @@ fn copy_rows(
             l.CopyTextureRegion(&to, 0, 0, 0, &from, Some(&area));
             offsets.push(Loc { chunk: at.chunk, offset });
         }
-        l.ResourceBarrier(&[one_transition(texture, sub, D3D12_RESOURCE_STATE_COPY_SOURCE, state)]);
+        if state != D3D12_RESOURCE_STATE_COPY_SOURCE {
+            l.ResourceBarrier(&[one_transition(texture, sub, D3D12_RESOURCE_STATE_COPY_SOURCE, state)]);
+        }
     }
     list.keep(back);
     Some((offsets, bytes, texel))
+}
+
+/// The target state before and after a draw (`crate::list::ensure_state`).
+fn draw_target_state(texture: &ID3D12Resource) -> D3D12_RESOURCE_STATES {
+    D3D12_RESOURCE_STATES(crate::host::legal_state(texture, D3D12_RESOURCE_STATE_RENDER_TARGET.0 as u32) as i32)
+}
+
+fn copy_source(list: &HostList, frame: &mut Frame, source: Source, b: &ProbeBox) -> Option<SourceRows> {
+    let resource = source.resource as This;
+    let copy = crate::resource::host_copy_made(resource)?;
+    let state = list.probe_texture_state(&copy)?;
+    // SAFETY: a held host texture and a view with its union member selected by its dimension.
+    let d = unsafe { copy.texture.GetDesc() };
+    if !state.contains(D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE)
+        || d.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D
+        || d.SampleDesc.Count != 1
+        || d.Flags.contains(D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL)
+        // The box copies individual texels of a single-plane, unpacked format.
+        || !matches!(d.Format.0, 1..=65 | 67 | 85..=93 | 115)
+    {
+        return None;
+    }
+    let (mip, slice, plane, format) = match source.desc.as_ref().map(crate::descriptor::host::srv_desc) {
+        None => (0, 0, 0, d.Format),
+        Some(desc) if desc.ViewDimension == D3D12_SRV_DIMENSION_TEXTURE2D => {
+            let view = unsafe { desc.Anonymous.Texture2D };
+            (view.MostDetailedMip, 0, view.PlaneSlice, desc.Format)
+        }
+        Some(desc) if desc.ViewDimension == D3D12_SRV_DIMENSION_TEXTURE2DARRAY => {
+            let view = unsafe { desc.Anonymous.Texture2DArray };
+            (view.MostDetailedMip, view.FirstArraySlice, view.PlaneSlice, desc.Format)
+        }
+        _ => return None,
+    };
+    if plane != 0 {
+        return None;
+    }
+    let mip = mip.saturating_sub(copy.dropped);
+    let sub = subresource(mip, slice, plane, u32::from(d.MipLevels), u32::from(d.DepthOrArraySize))?;
+    let width = u32::try_from((d.Width >> mip).max(1)).ok()?;
+    if width < b.x1 || (d.Height >> mip).max(1) < b.y1 {
+        return None;
+    }
+    let (rows, bytes, texel) = copy_rows(list, frame, &copy.texture, sub, width, b, state)?;
+    let memory = crate::resource::texture_memory(resource).map(|(addr, _)| addr.addr());
+    Some(SourceRows { binding: source.binding, memory, format, rows, bytes, texel })
+}
+
+pub(crate) struct ComputeProbe {
+    frame: u64,
+    resource: usize,
+    copy: Arc<crate::resource::HostTexture>,
+    subresource: u32,
+    width: u32,
+    before: Vec<Loc>,
+}
+
+pub(crate) fn compute_before(list: &HostList, resource: usize, desc: Option<&[u32; 10]>) -> Option<ComputeProbe> {
+    let b = probe_box()?;
+    let copy = crate::resource::host_copy(resource as This)?;
+    let state_before = list.probe_texture_state(&copy)?;
+    if state_before != D3D12_RESOURCE_STATE_UNORDERED_ACCESS {
+        return None;
+    }
+    // SAFETY: a live resource. The union member below follows the view dimension.
+    let d = unsafe { copy.texture.GetDesc() };
+    if d.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || d.DepthOrArraySize != 1 || d.SampleDesc.Count != 1 {
+        return None;
+    }
+    let (mip, plane) = match desc.map(crate::descriptor::host::uav_desc) {
+        None => (0, 0),
+        Some(d) if d.ViewDimension == D3D12_UAV_DIMENSION_TEXTURE2D => {
+            let view = unsafe { d.Anonymous.Texture2D };
+            (view.MipSlice, view.PlaneSlice)
+        }
+        _ => return None,
+    };
+    let subresource = subresource(mip, 0, plane, u32::from(d.MipLevels.max(1)), 1)?;
+    let width = u32::try_from((d.Width >> mip).max(1)).ok()?;
+    if width < b.x1 || (d.Height >> mip).max(1) < b.y1 {
+        return None;
+    }
+    let frame = crate::queue::presented() + 1;
+    let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
+    let f = frame_of(&mut state, frame)?;
+    let (before, _, _) = copy_rows(list, f, &copy.texture, subresource, width, &b, state_before)?;
+    Some(ComputeProbe { frame, resource, copy, subresource, width, before })
+}
+
+pub(crate) fn compute_after(list: &HostList, p: ComputeProbe, how: impl FnOnce() -> String) -> Option<()> {
+    let b = probe_box()?;
+    let key = std::ptr::from_ref(list) as usize;
+    let op = crate::capture::last_op(key).filter(|&(frame, _)| frame == p.frame).map(|(_, op)| op);
+    let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
+    let (recording, submitted) = recording(&mut state, list);
+    let f = state.frames.iter_mut().find(|f| f.frame == p.frame)?;
+    let (after, bytes, texel) = copy_rows(list, f, &p.copy.texture, p.subresource, p.width, &b, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)?;
+    let rows = Rows { resource: p.resource, subresource: p.subresource, before: p.before, after, bytes, texel };
+    f.draws.push(Probed {
+        list: key, recording, op, why: how(), submitted, query: None, stats: None, resolved: false,
+        rows: Some(rows), sources: Vec::new(), off: false,
+    });
+    Some(())
+}
+
+pub(crate) fn list_draw(list: &HostList, slots: &[Slot], target: ListTarget) -> Option<()> {
+    let b = probe_box()?;
+    let (resource, _) = slots.get(b.target).copied().flatten()?;
+    if crate::resource::texture_memory(resource as This)?.0.addr() != target.address {
+        return None;
+    }
+    let mut pending = list.draw_probe.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(pending) = pending.as_mut() {
+        if resource != pending.before.resource {
+            return None;
+        }
+        if target.interval.is_some_and(|n| pending.draws.is_multiple_of(n))
+            && let Some((_, texture, sub, _)) = target_of(slots, &b)
+            && sub == pending.before.subresource
+        {
+            let _ = list_sample(list, pending, &b, draw_target_state(texture));
+        }
+        pending.draws += 1;
+        return Some(());
+    }
+    let (_, texture, subresource, width) = target_of(slots, &b)?;
+    let copy = crate::resource::host_copy(resource as This)?;
+    let frame = crate::queue::presented() + 1;
+    let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
+    let f = frame_of(&mut state, frame)?;
+    let Some((rows, _, _)) = copy_rows(list, f, texture, subresource, width, &b, draw_target_state(texture)) else {
+        f.no_room += 1;
+        return None;
+    };
+    *pending = Some(ListPending { frame, copy, width, before: Taken { resource, subresource, rows }, sampled: 0, draws: 1 });
+    Some(())
+}
+
+fn finish_list(list: &HostList) -> Option<()> {
+    let mut p = list.draw_probe.lock().unwrap_or_else(|e| e.into_inner()).take()?;
+    let b = probe_box()?;
+    let source_state = list.probe_texture_state(&p.copy)?;
+    list_sample(list, &mut p, &b, source_state)
+}
+
+fn list_sample(list: &HostList, p: &mut ListPending, b: &ProbeBox, source_state: D3D12_RESOURCE_STATES) -> Option<()> {
+    let key = std::ptr::from_ref(list) as usize;
+    let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
+    let (recording, submitted) = recording(&mut state, list);
+    let f = state.frames.iter_mut().find(|f| f.frame == p.frame)?;
+    let Taken { resource, subresource, .. } = p.before;
+    let Some((after, bytes, texel)) = copy_rows(list, f, &p.copy.texture, subresource, p.width, b, source_state) else {
+        f.no_room += 1;
+        return None;
+    };
+    let before = std::mem::replace(&mut p.before.rows, after.clone());
+    let rows = Some(Rows { resource, subresource, before, after, bytes, texel });
+    let start = std::mem::replace(&mut p.sampled, p.draws);
+    f.draws.push(Probed {
+        list: key,
+        recording,
+        op: None,
+        why: format!("list recording {} target {} {resource:#x} draws {start}..{}", list.recording(), b.target, p.draws),
+        submitted,
+        query: None,
+        stats: None,
+        resolved: false,
+        rows,
+        sources: Vec::new(),
+        off: false,
+    });
+    Some(())
 }
 
 /// [`crate::host::transition`] of one subresource.
@@ -540,20 +897,19 @@ fn one_transition(
 /// Right before a draw of a captured frame (`slots`: its render targets by
 /// the title's slot): begins its query and takes the box's rows as they
 /// are.
-pub(crate) fn before(list: &HostList, slots: &[Slot]) -> Option<Pending> {
-    if !now() {
-        return None;
-    }
+pub(crate) fn before(list: &HostList, slots: &[Slot], inputs: Vec<Source>) -> Option<Pending> {
     let frame = crate::queue::presented() + 1;
     let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
     let f = frame_of(&mut state, frame)?;
     // The rows first: the query brackets the draw alone, with no copy in
     // it.
     let (mut before, mut off) = (None, false);
+    let mut sources = Vec::new();
     if let Some(b) = probe_box() {
+        sources.extend(inputs.into_iter().filter_map(|input| copy_source(list, f, input, &b)));
         match target_of(slots, &b) {
             None => off = true,
-            Some((resource, texture, sub, width)) => match copy_rows(list, f, texture, sub, width, &b) {
+            Some((resource, texture, sub, width)) => match copy_rows(list, f, texture, sub, width, &b, draw_target_state(texture)) {
                 Some((rows, _, _)) => before = Some(Taken { resource, subresource: sub, rows }),
                 None => f.no_room += 1,
             },
@@ -589,7 +945,7 @@ pub(crate) fn before(list: &HostList, slots: &[Slot]) -> Option<Pending> {
         }
         None => None,
     };
-    Some(Pending { frame, query, stats, before, off })
+    Some(Pending { frame, query, stats, before, sources, off })
 }
 
 /// Right after the draw [`before`] began (`how`: the draw, as its listing
@@ -625,7 +981,7 @@ pub(crate) fn after(list: &HostList, pending: Option<Pending>, slots: &[Slot], h
         && let Some((resource, texture, sub, width)) = target_of(slots, &b)
         && (resource, sub) == (taken.resource, taken.subresource)
     {
-        match copy_rows(list, f, texture, sub, width, &b) {
+        match copy_rows(list, f, texture, sub, width, &b, draw_target_state(texture)) {
             Some((after, bytes, texel)) => {
                 rows = Some(Rows { resource, subresource: sub, before: taken.rows, after, bytes, texel });
             }
@@ -642,6 +998,7 @@ pub(crate) fn after(list: &HostList, pending: Option<Pending>, slots: &[Slot], h
         stats: p.stats,
         resolved: false,
         rows,
+        sources: p.sources,
         off: p.off,
     });
     if let Some(q) = p.stats {
@@ -659,6 +1016,10 @@ pub(crate) fn after(list: &HostList, pending: Option<Pending>, slots: &[Slot], h
 /// a render pass: after each draw, the card would wait for each probed
 /// draw in turn. At the list's end it waits once.
 pub(crate) fn list_closing(list: &HostList) {
+    if list_target().ok().flatten().is_some() {
+        let _ = finish_list(list);
+        return;
+    }
     if !stats_on() {
         return;
     }
@@ -906,6 +1267,7 @@ fn lines_of(
         f.row_bytes() >> 10
     ));
     let (mut passed, mut changed, mut between, mut not_run) = (0u32, 0u32, 0u32, 0u32);
+    let selective = list_target().ok().flatten().is_some() || filter().ok().flatten().is_some() || uav_target().is_some();
     // Draws by where they were lost (`VICTORY_PROBE_STATS`), in
     // [`VERDICTS`]' order.
     let mut lost = [0u32; VERDICTS.len()];
@@ -964,6 +1326,42 @@ fn lines_of(
             None => "box -".to_owned(),
         };
         lines.push(format!("op {op} list {:#x} samples {samples} {boxed}{pipeline} [{}]", d.list, d.why));
+        if selective {
+            lines.push(format!("    submission {}", d.submitted.load(Ordering::Acquire)));
+            if let Some(b) = probe_box() {
+                let sampled = b.lines();
+                for source in &d.sources {
+                    let (slot, dword) = source.binding;
+                    let address = source.memory.map_or("-".to_owned(), |address| format!("{address:#x}"));
+                    for ((x, y), loc) in points().iter().filter_map(|&(x, y)| {
+                        sampled.binary_search(&y).ok().map(|line| ((x, y), source.rows[line]))
+                    }) {
+                        let bytes = row(&[loc], source.bytes);
+                        let start = (x - b.x0) as usize * source.texel;
+                        let hex = bytes[start..start + source.texel].iter().map(|byte| format!("{byte:02x}")).collect::<String>();
+                        lines.push(format!("    source s{slot}+{dword} {address} f{} point {x},{y}: {hex}", source.format.0));
+                    }
+                }
+            }
+            if let (Some(r), Some(b)) = (&d.rows, probe_box()) {
+                for ((y, before), after) in b.lines().into_iter().zip(&r.before).zip(&r.after) {
+                    let before = row(std::slice::from_ref(before), r.bytes);
+                    let after = row(std::slice::from_ref(after), r.bytes);
+                    for &(x, _) in points().iter().filter(|&&(_, row)| row == y) {
+                        let start = (x - b.x0) as usize * r.texel;
+                        let range = start..start + r.texel;
+                        let hex = |b: &[u8]| b.iter().map(|byte| format!("{byte:02x}")).collect::<String>();
+                        lines.push(format!("    point {x},{y}: {} -> {}", hex(&before[range.clone()]), hex(&after[range])));
+                    }
+                    let changed: Vec<u32> = before.chunks_exact(r.texel).zip(after.chunks_exact(r.texel))
+                        .enumerate().filter(|(_, (a, b))| a != b).map(|(x, _)| b.x0 + x as u32).collect();
+                    if !changed.is_empty() {
+                        let spans: Vec<String> = runs(&changed).into_iter().map(|(x, n)| format!("{x}..{}", x + n)).collect();
+                        lines.push(format!("    changed row {y}: {}", spans.join(", ")));
+                    }
+                }
+            }
+        }
     }
     owners.sort_by_key(|o| std::cmp::Reverse(o.0));
     let top: Vec<String> = owners
@@ -1145,6 +1543,27 @@ mod tests {
         // Never more rows than the box is high.
         let thin = parse_box("0,7,10,9,8").unwrap();
         assert_eq!(thin.lines(), vec![7, 8]);
+    }
+
+    #[test]
+    fn a_draw_filter_can_match_one_buffer_view() {
+        let filter = parse_filter("80E6426BCCE9CEB7,s1+24=4032").unwrap();
+        assert_eq!(filter.hashes, ["80e6426bcce9ceb7"]);
+        assert_eq!(filter.binding, Some((1, 24, 4032)));
+        assert_eq!(parse_filter("80e6").unwrap().binding, None);
+        assert_eq!(parse_filter("2358+3C58").unwrap().hashes, ["2358", "3c58"]);
+        assert!(parse_filter("80e6++3c58").is_none());
+        assert!(parse_filter("80e6,s1+24=0").is_none());
+        assert!(parse_filter("80e6,s1=4032").is_none());
+        assert!(parse_filter("not-a-hash").is_none());
+    }
+
+    #[test]
+    fn a_list_target_allows_an_optional_nonzero_draw_interval() {
+        assert_eq!(parse_list_target("0xcf3330000").unwrap().interval, None);
+        assert_eq!(parse_list_target("0xcf3330000,64"), Some(ListTarget { address: 0xcf3330000, interval: Some(64) }));
+        assert!(parse_list_target("0x0,64").is_none());
+        assert!(parse_list_target("0xcf3330000,0").is_none());
     }
 
     #[test]

@@ -168,18 +168,41 @@ pub const USER_DEPTH_FAIL_WAVE: u32 = 0x106;
 pub const USER_HOST_TLAS: u32 = 0x107;
 /// The top levels the spliced programs trace ([`USER_HOST_TLAS`],
 /// [`SLOT_TLAS`]): views 0-2 the probe tracer's, 3-4 the irradiance cache
-/// shadow trace's, 5-7 its gather's (`crate::splice::PROGRAMS`).
+/// shadow trace's, 5-7 its gather's, 8-10 the primary gather's, 11-12 the
+/// alpha gather's, 13-14 the reflections' sun shadow trace's, 15 the lamp
+/// shadow tracer's, 16 the laser's, 17-18 the distant sun shadow trace's
+/// (`crate::splice::PROGRAMS`).
 pub const HOST_TLAS_VIEWS: u8 = crate::splice::VIEWS;
 /// The first of the [`HOST_TLAS_VIEWS`] root SRVs `t<SLOT_TLAS + k>` in
 /// [`ROOT_CBV_SPACE`] of host top levels (`RaytracingAccelerationStructure`,
 /// see [`USER_HOST_TLAS`]). Ours, not the title's: root descriptors whose
 /// address the host gives (a live address that is not traced where the
-/// dword says 0).
-pub const SLOT_TLAS: u8 = 244;
+/// dword says 0). It was 244 while the views were 8 (t244-t251): t252 is
+/// [`SLOT_VIEW_KINDS`], so more views start lower, with room for 40. No
+/// title root parameter is numbered that high (a root signature has 64
+/// dwords), and the shader cache key holds this number.
+pub const SLOT_TLAS: u8 = 212;
+const _: () = assert!(SLOT_TLAS as u32 + HOST_TLAS_VIEWS as u32 <= SLOT_VIEW_KINDS as u32);
+/// The geometry records of host top levels (`crate::georecord`,
+/// `VICTORY_HOST_RT_GEORECORD=1`): the root SRV `t<SLOT_GEORECORD + j>` in
+/// [`ROOT_CBV_SPACE`] is the record of the top level bound as
+/// `t<SLOT_TLAS + GEORECORD_VIEWS.start + j>`. The next registers after
+/// the top levels'; only the reflection tracer's views have one
+/// (`crate::splice::REFLECT_VIEWS`), so they end below
+/// [`SLOT_VIEW_KINDS`] (t248-t250 stay free; u251 and u253 are UAVs).
+pub const SLOT_GEORECORD: u8 = SLOT_TLAS + HOST_TLAS_VIEWS;
+/// The views whose top levels have a record bound ([`SLOT_GEORECORD`]).
+pub const GEORECORD_VIEWS: std::ops::Range<u8> = crate::splice::REFLECT_VIEWS;
+const _: () = assert!(
+    SLOT_GEORECORD as u32 >= SLOT_TLAS as u32 + HOST_TLAS_VIEWS as u32
+        && SLOT_GEORECORD as u32 + (GEORECORD_VIEWS.end - GEORECORD_VIEWS.start) as u32 <= SLOT_VIEW_KINDS as u32
+        && GEORECORD_VIEWS.end <= HOST_TLAS_VIEWS
+);
 /// Diagnostics (`crate::splice::hits_on`): the root UAV `u<SLOT_HITS>` in
 /// [`ROOT_CBV_SPACE`] of the spliced probe tracer's counts,
-/// [`HITS_DWORDS`] dwords: per count `c` ([`HITS_COUNTS`]) and top level
-/// `k`, 32 dwords (dword `32 * (c * HOST_TLAS_VIEWS + k) + (lane & 31)`,
+/// [`HITS_DWORDS`] dwords: per count `c` ([`HITS_COUNTS`]) and counted
+/// view `k` ([`HITS_VIEWS`]), 32 dwords (dword `32 * (c * HITS_VIEWS + k)
+/// + (lane & 31)`,
 /// spread over lanes so that the atomics of one wave do not all meet on
 /// one dword). Ours, a device buffer the host gives.
 pub const SLOT_HITS: u8 = 251;
@@ -189,8 +212,16 @@ pub const SLOT_HITS: u8 = 251;
 /// not opaque, which the title's candidate code sees) facing front, and
 /// facing back.
 pub const HITS_COUNTS: u32 = 5;
+/// The views the [`SLOT_HITS`] buffer counts: the [`HOST_TLAS_VIEWS`]
+/// top levels', then two that only count (no top level is bound as
+/// them): the reflection tracer's second half (`crate::splice::reflect`,
+/// loops 3, 4 and 6, a dispatch's half by its pass) on t355
+/// ([`REFLECT_SECOND_MAIN`]) and on t354 (the one after), apart from its
+/// first half's on the same top levels.
+pub const HITS_VIEWS: u8 = HOST_TLAS_VIEWS + 2;
+pub const REFLECT_SECOND_MAIN: u8 = HOST_TLAS_VIEWS;
 /// Dwords of the [`SLOT_HITS`] buffer.
-pub const HITS_DWORDS: u32 = 32 * HOST_TLAS_VIEWS as u32 * HITS_COUNTS;
+pub const HITS_DWORDS: u32 = 32 * HITS_VIEWS as u32 * HITS_COUNTS;
 
 /// `ShaderFlags` bits (metadata) and their `SFI0` feature bits.
 pub(crate) mod flags {

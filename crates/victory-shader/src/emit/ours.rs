@@ -44,7 +44,17 @@
 //! - the sampler pass ([`sampler_place_cs`], `victory-gpu`'s
 //!   `pipeline/samplers.rs`): no root parameters, one static sampler at
 //!   `s0` in [`super::SAMPLER_SPACE`] (as a translated shader's first),
-//!   the texture and the image from the heap (slots 0 and 1).
+//!   the texture and the image from the heap (slots 0 and 1);
+//! - the volume cap ([`volume_cap_cs`], `victory-gpu`'s `air_cap.rs`):
+//!   [`VOLUME_CAP_DWORDS`] root constants at `b0` in
+//!   [`super::USER_DATA_SPACE`], the first the view heap slot of the
+//!   volume's view, and the root UAV [`VOLUME_CAP_COUNTS`] of counters in
+//!   [`super::ROOT_CBV_SPACE`], at the register of its root parameter.
+//! - the card indices pass ([`rt_indices_cs`], `victory-gpu`'s
+//!   `host_rt.rs`): [`RT_INDICES_DWORDS`] root constants at `b0` in
+//!   [`super::USER_DATA_SPACE`], the root SRV [`RT_INDICES_FROM`] and the
+//!   root UAVs [`RT_INDICES_OUT`] and [`RT_INDICES_COUNTS`] in
+//!   [`super::ROOT_CBV_SPACE`], at the registers of their root parameters.
 
 use super::bitcode::{Attr, Bin, Cast, Term, V, pred};
 use super::container::SigElement;
@@ -208,6 +218,35 @@ pub const CLAMP_WAVE_AT: usize = CLAMP_WORDS;
 pub const CLAMP_WAVE_WORDS: usize = 4;
 // In the notes' unused words, before the tally.
 const _: () = assert!(CLAMP_WAVE_AT + CLAMP_WAVE_WORDS <= CLAMP_TALLY_AT);
+/// The budget buffer's word that counts the mesh dispatch records a clamp
+/// of [`clamp_mesh_x_cs`] ran by their first count alone
+/// ([`CLAMP_MESH_X_NOTE`]): the one word between the wave counts and the
+/// tally, inside [`CLAMP_ALL_WORDS`], so the host zeroes and reads it back
+/// as it did; no other clamp writes it.
+pub const CLAMP_MESH_X_AT: usize = CLAMP_WAVE_AT + CLAMP_WAVE_WORDS;
+/// What [`CLAMP_MESH_X_AT`] counts: the records the rule of
+/// [`clamp_mesh_x_cs`] changed. Each would have been counted as the last
+/// of [`CLAMP_ZERO_NOTES`] and, with [`CLAMP_WHOLE`], written (0, 0, 0).
+pub const CLAMP_MESH_X_NOTE: &str = "mesh dispatches of 0 groups in y or z run as x by 1 by 1";
+// Its own word: after the wave counts, before the tally.
+const _: () = assert!(CLAMP_MESH_X_AT == 15 && CLAMP_MESH_X_AT < CLAMP_TALLY_AT && CLAMP_MESH_X_AT < CLAMP_ALL_WORDS);
+/// The most groups a dispatch record of one row runs whole in a clamp of
+/// [`clamp_wide_cs`]: the most groups any dispatch record runs (2^20 in
+/// all, the clamps' bound), so the rule lets through no more work than a
+/// record of several rows already could ask for.
+pub const CLAMP_WIDE_MOST: u32 = 1 << 20;
+/// The budget buffer's word that counts the dispatch records a clamp of
+/// [`clamp_wide_cs`] ran whole ([`CLAMP_WIDE_NOTE`]): the first word past
+/// those every clamp writes ([`CLAMP_ALL_WORDS`]), which the host zeroes
+/// and reads back only when it runs those clamps; no other clamp writes
+/// it.
+pub const CLAMP_WIDE_AT: usize = CLAMP_ALL_WORDS;
+/// What [`CLAMP_WIDE_AT`] counts: the records the rule of
+/// [`clamp_wide_cs`] changed. Each would have been cut to 65,535 groups
+/// and counted as the fourth of [`CLAMP_NOTES`].
+pub const CLAMP_WIDE_NOTE: &str = "dispatches of one row past 65535 groups, to 2^20, run whole";
+// Its own word, inside the budget buffer's 256 bytes.
+const _: () = assert!(CLAMP_WIDE_AT == 31 && (CLAMP_WIDE_AT + 1) * 4 <= 256);
 
 /// The float nearest 1/65535, by which a twin's 16-bit step becomes the
 /// depth the title's lighting computes (see the pass in `victory-gpu`).
@@ -331,6 +370,25 @@ pub fn plane_ps(steps: bool) -> Vec<u8> {
 /// to whole rows of four (the shader loads the third row whole).
 pub const PRESENT_DWORDS: u32 = 12;
 
+/// The bits of -infinity.
+const NEGATIVE_INFINITY: u32 = 0xFF80_0000;
+
+/// What [`present_ps`] with `clean` makes of a texel channel of bits
+/// `bits`: 1.0 for a NaN or +infinity, 0.0 for -infinity (the bounds a
+/// UNORM target would clamp a number that large to, a NaN taken for the
+/// brightest as an overflowed highlight is), any number as it is.
+/// shortcut: on a float back buffer too, where an infinity was the
+/// brightest value and is 1.0 here.
+pub fn present_clean(bits: u32) -> u32 {
+    if bits & crate::nan_exact::MAGNITUDE < crate::nan_exact::INFINITY {
+        bits
+    } else if bits == NEGATIVE_INFINITY {
+        0
+    } else {
+        1f32.to_bits()
+    }
+}
+
 /// The present pass's pixel shader (`victory-gpu`'s `present.rs`, drawn
 /// with [`plane_corners_vs`] over a viewport the size of the destination):
 /// a presented texture's source rectangle scaled into the destination,
@@ -355,7 +413,23 @@ pub const PRESENT_DWORDS: u32 = 12;
 ///     return lerp(top, bottom, f.y);
 /// }
 /// ```
-pub fn present_ps() -> Vec<u8> {
+///
+/// With `clean` (`VICTORY_NAN_EXACT`, [`crate::nan_exact`]) each texel
+/// read goes through [`present_clean`] first: a NaN or +infinity is 1, a
+/// -infinity 0, told by the float's bits, which a compiler cannot fold away
+/// as it may `x != x`. Without it a NaN texel of a float picture makes NaN
+/// of the up to four window pixels that blend it, and a UNORM back buffer
+/// stores a NaN as 0: black specks. A texel of a UNORM picture is never
+/// changed. (From mandy a8d2f48e3, `leonida-gpu/src/compose.rs`, after
+/// aki-runtime 33c21b9: its composer clamps the same way.)
+///
+/// ```hlsl
+/// float clean(float x) {
+///     uint b = asuint(x);
+///     return (b & 0x7FFFFFFFu) >= 0x7F800000u ? (b == 0xFF800000u ? 0.0 : 1.0) : x;
+/// }
+/// ```
+pub fn present_ps(clean: bool) -> Vec<u8> {
     let mut s = Shader::new(true);
     s.inputs = vec![element("SV_Position", 3, 9, 4, Some(0), 4, 3)];
     s.outputs = vec![element("SV_Target", 16, 9, 0, Some(0), 4, 15)];
@@ -398,7 +472,22 @@ pub fn present_ps() -> Vec<u8> {
     let load = |s: &mut Shader, x: V, y: V| {
         let args = [view, zero, x, y, zero, iu, iu, iu];
         let r = s.op(b, "textureLoad.f32", Attr::ReadOnly, ret, 66, &args);
-        [0, 1, 2, 3].map(|k| s.m.extract(b, r, k))
+        [0, 1, 2, 3].map(|k| {
+            let x = s.m.extract(b, r, k);
+            if !clean {
+                return x;
+            }
+            // [`present_clean`], on the bits.
+            let bits = s.m.cast(b, Cast::Bitcast, x, i32t);
+            let magnitude = s.m.i32(crate::nan_exact::MAGNITUDE);
+            let abs = s.m.bin(b, Bin::And, bits, magnitude);
+            let (infinity, below) = (s.m.i32(crate::nan_exact::INFINITY), s.m.i32(NEGATIVE_INFINITY));
+            let bad = s.m.cmp(b, pred::IUGE, abs, infinity);
+            let least = s.m.cmp(b, pred::EQ, bits, below);
+            let (none, full) = (s.m.f32(0), s.m.f32(1f32.to_bits()));
+            let bound = s.m.select(b, least, none, full);
+            s.m.select(b, bad, bound, x)
+        })
     };
     let corners = [load(&mut s, ax, ay), load(&mut s, bx, ay), load(&mut s, ax, by), load(&mut s, bx, by)];
     // lerp(x, y, t) = x + (y - x) * t
@@ -1056,6 +1145,77 @@ pub fn clamp_fold_wave_cs() -> Vec<u8> {
     clamp_for(true, true)
 }
 
+/// [`clamp_cs`] (with `fold` [`clamp_fold_cs`], with `wave` too
+/// [`clamp_fold_wave_cs`]) whose mesh dispatch records count by their first
+/// word alone (`VICTORY_MESH_X=1`): a record that asks for x groups, x
+/// from 1 to 65,535, runs as x by 1 by 1 whatever its other two counts
+/// hold, as the title's direct mesh dispatches always have
+/// (`victory-gpu`'s `dispatch_mesh`). The title's terrain tessellation
+/// writes its records (n, 0, 0); multiplied out they ran nothing, and with
+/// [`CLAMP_WHOLE`] were written (0, 0, 0).
+///
+/// Nothing else differs from the clamp it is made from: draw and dispatch
+/// records, a mesh record of 0 groups in x (counted, and with
+/// [`CLAMP_WHOLE`] written wholly empty, as before), one left empty as
+/// unfilled (ahead past 65,535 groups, strict past 2^22), the cut to
+/// 65,535 groups, the charge (128 a group, so x by 1 by 1 charges what an
+/// (x, 1, 1) record did: at most 65,535 * 128, under 2^23) and the
+/// budget. A record that asks for more than 65,535 groups beside a 0 in y
+/// or z is not the rule's either: it runs nothing, as without the rule
+/// (counted as a zero dimension, and with [`CLAMP_WHOLE`] written wholly
+/// empty). Such an x is no count the title wrote for its terrain, and the
+/// rule would make of it the largest mesh launch there is, 65,535 groups
+/// reading through whatever lies beside it. The records the rule changed
+/// (a 0 in y or z beside an x that runs) are counted in
+/// [`CLAMP_MESH_X_AT`] in place of their other note. Programs of their
+/// own, so that without the switch every clamp is the one it was, word for
+/// word.
+///
+/// The rule is revictory's (crates/victory-gpu/src/indirect.rs `one_dim`,
+/// f165475) and mandy's (d3d12/crates/leonida-gpu/src/indirect/batch.rs,
+/// 0eab02a8b), written afresh here; both leave a record past 65,535 groups
+/// empty before it, whatever the list.
+pub fn clamp_mesh_x_cs(fold: bool, wave: bool) -> Vec<u8> {
+    clamp_shader_as(fold, wave, true).finish()
+}
+
+/// [`clamp_cs`] (with `fold` [`clamp_fold_cs`], with `wave` too
+/// [`clamp_fold_wave_cs`]; with `mesh_x` those of [`clamp_mesh_x_cs`])
+/// that runs a dispatch record of one row whole past 65,535 groups
+/// (`VICTORY_DISPATCH_SPLIT=1`, and only where the host names 2^20 groups
+/// or more as the widest row it runs: `victory-gpu`'s
+/// `indirect::dispatch_whole`). A record (x, 1, 1) with x from 65,536 to
+/// [`CLAMP_WIDE_MOST`] is written as asked, where the clamp it is made
+/// from cuts it to (65535, 1, 1): the title's tile lists are such records
+/// (one group a tile of the picture, 67,440 and more at 2560x1440), and
+/// cut, the last tiles of the list, the lowest of the picture, got no
+/// final gather. Nothing is split and no program is told an offset: the
+/// host runs the row as the console does, each group once under its own
+/// number, so it is exact for any program.
+///
+/// Nothing else differs: draw and mesh dispatch records; a dispatch
+/// record with another count than 1 in y or z (cut to 65,535 a dimension
+/// as before, 2^20 groups in all), one of more than [`CLAMP_WIDE_MOST`]
+/// groups in x (cut to 65,535 as before; strict, past 2^22, left empty as
+/// before), the zero dimension's rule, the charge of 64 a group (a whole
+/// row charges what it runs: at most 2^26, what a record of 65,535 by 16
+/// charges today) and the list's budget, which leaves a record it has no
+/// room for empty as before. The records the rule changed are counted in
+/// [`CLAMP_WIDE_AT`] in place of their other note. Programs of their own,
+/// so that without the switch every clamp is the one it was, word for
+/// word.
+///
+/// The others give the card what the title asks too, where the card runs
+/// it: revictory and foxhound an AMD card (`widest` in their
+/// crates/victory-gpu/src/indirect.rs; revictory 1e9d2a8, foxhound
+/// 4000506), mandy any card that runs a probe dispatch of 2^20 groups
+/// whole (d3d12/crates/leonida-gpu/src/indirect.rs `runs_wide`,
+/// 95daf52a0). Written afresh here, on what the host names instead of a
+/// probe.
+pub fn clamp_wide_cs(fold: bool, wave: bool, mesh_x: bool) -> Vec<u8> {
+    clamp_shader_with(fold, wave, mesh_x, true).finish()
+}
+
 /// [`clamp_cs`], or with `fold` [`clamp_fold_cs`], with `wave` too
 /// [`clamp_fold_wave_cs`].
 fn clamp_for(fold: bool, wave: bool) -> Vec<u8> {
@@ -1064,6 +1224,18 @@ fn clamp_for(fold: bool, wave: bool) -> Vec<u8> {
 
 /// The shader of [`clamp_for`], not yet finished (tests run its module).
 fn clamp_shader(fold: bool, wave: bool) -> Shader {
+    clamp_shader_as(fold, wave, false)
+}
+
+/// [`clamp_shader`], or with `mesh_x` the shader of [`clamp_mesh_x_cs`]:
+/// the same but for the mesh records' rule and its count.
+fn clamp_shader_as(fold: bool, wave: bool, mesh_x: bool) -> Shader {
+    clamp_shader_with(fold, wave, mesh_x, false)
+}
+
+/// [`clamp_shader_as`], or with `rows` the shader of [`clamp_wide_cs`]:
+/// the same but for the one-row dispatch records' rule and its count.
+fn clamp_shader_with(fold: bool, wave: bool, mesh_x: bool, rows: bool) -> Shader {
     const GROUPS: u32 = 1 << 20;
     let mut s = Shader::new(false);
     s.threads = Some([64, 1, 1]);
@@ -1192,6 +1364,14 @@ fn clamp_shader(fold: bool, wave: bool) -> Shader {
     // Dispatches: 65,535 groups a dimension, GROUPS in all.
     let dimension = k(&mut s, 65535);
     let g: [V; 3] = std::array::from_fn(|n| umin(&mut s, c, a[n], dimension));
+    // One row past 65,535 groups, whole ([`clamp_wide_cs`]): before the
+    // bound of the groups in all, which such a row is within.
+    let (g, row) = if rows {
+        let (g, row) = one_row(&mut s, c, a, g);
+        (g, Some(row))
+    } else {
+        (g, None)
+    };
     let z = umax(&mut s, c, g[2], one);
     let groups = k(&mut s, GROUPS);
     let most = s.m.bin(c, Bin::UDiv, groups, z);
@@ -1213,6 +1393,13 @@ fn clamp_shader(fold: bool, wave: bool) -> Shader {
     let (n6, n7) = (k(&mut s, 6), k(&mut s, 7));
     let dispatch_note = s.m.select(c, wide, n6, zero);
     let dispatch_note = s.m.select(c, too_many, n7, dispatch_note);
+    let dispatch_note = match row {
+        Some(row) => {
+            let at = k(&mut s, CLAMP_WIDE_AT as u32);
+            s.m.select(c, row, at, dispatch_note)
+        }
+        None => dispatch_note,
+    };
     // A zero count beside one that is not: counted, and with CLAMP_WHOLE
     // written wholly empty (it runs nothing either way).
     let whole = flag(&mut s, c, flags, CLAMP_WHOLE);
@@ -1243,6 +1430,10 @@ fn clamp_shader(fold: bool, wave: bool) -> Shader {
     let (n8, n9) = (k(&mut s, 8), k(&mut s, 9));
     let mesh_note = s.m.select(c, mesh_cut, n9, zero);
     let mesh_note = s.m.select(c, unfilled, n8, mesh_note);
+    // By x alone ([`clamp_mesh_x_cs`]): before the zero dimension's rule,
+    // which then finds a record of 0 groups in x, or one that asks for
+    // more than 65,535 beside a 0 in y or z.
+    let (mg, mesh_note) = if mesh_x { x_alone(&mut s, c, a[0], mg, mesh_note) } else { (mg, mesh_note) };
     let (mg, mesh_note) = zero_dimension(&mut s, c, mg, whole, mesh_note, CLAMP_ZERO_AT as u32 + 2);
     let xy = s.m.bin(c, Bin::Mul, mg[0], mg[1]);
     let xyz = s.m.bin(c, Bin::Mul, xy, mg[2]);
@@ -1289,6 +1480,8 @@ fn clamp_shader(fold: bool, wave: bool) -> Shader {
                 drawn: [draw_count, draw_instances],
                 full,
                 tally_on,
+                mesh_x,
+                rows,
             },
         )
     } else {
@@ -1425,6 +1618,58 @@ fn zero_dimension(s: &mut Shader, c: usize, g: [V; 3], whole: V, note: V, at: u3
     (g.map(|v| s.m.select(c, empty, zero, v)), note)
 }
 
+/// [`clamp_mesh_x_cs`]'s rule for a mesh record that asks for `asked_x`
+/// groups, whose bounded group counts are `g` (x at most 65,535 and 0 if
+/// the record was left empty, y and z at most 1), in block `c`: with an x
+/// that is not 0 and that the record itself asked for (not one cut to
+/// 65,535) the record runs as x by 1 by 1, and one that had a 0 in y or z
+/// is noted in word [`CLAMP_MESH_X_AT`] in place of `note`. A record of 0
+/// groups in x, and one that asked for more than 65,535, keep their counts
+/// and note (for [`zero_dimension`]).
+///
+/// ```hlsl
+/// if (g.x != 0 && asked_x <= 65535) {
+///     if (g.y == 0 || g.z == 0) note = 15;
+///     g = uint3(g.x, 1, 1);
+/// }
+/// ```
+fn x_alone(s: &mut Shader, c: usize, asked_x: V, g: [V; 3], note: V) -> ([V; 3], V) {
+    let (zero, one, dimension) = (s.m.i32(0), s.m.i32(1), s.m.i32(65535));
+    let some_x = s.m.cmp(c, pred::NE, g[0], zero);
+    let within = s.m.cmp(c, pred::IULE, asked_x, dimension);
+    let some_x = s.m.bin(c, Bin::And, some_x, within);
+    let none_y = s.m.cmp(c, pred::EQ, g[1], zero);
+    let none_z = s.m.cmp(c, pred::EQ, g[2], zero);
+    let flat = s.m.bin(c, Bin::Or, none_y, none_z);
+    let changed = s.m.bin(c, Bin::And, some_x, flat);
+    let at = s.m.i32(CLAMP_MESH_X_AT as u32);
+    let note = s.m.select(c, changed, at, note);
+    ([g[0], s.m.select(c, some_x, one, g[1]), s.m.select(c, some_x, one, g[2])], note)
+}
+
+/// [`clamp_wide_cs`]'s rule for a dispatch record that asks for `a`,
+/// whose counts bounded to 65,535 a dimension are `g`, in block `c`: a
+/// record of one row (1 in y and in z) of 65,536 to [`CLAMP_WIDE_MOST`]
+/// groups keeps the x it asks for. The counts, and whether the record is
+/// such a row (noted then in word [`CLAMP_WIDE_AT`]). Other records keep
+/// their bounded counts.
+///
+/// ```hlsl
+/// bool row = a.y == 1 && a.z == 1 && a.x > 65535 && a.x <= (1 << 20);
+/// if (row) g = uint3(a.x, 1, 1);   // g.y and g.z are 1 already
+/// ```
+fn one_row(s: &mut Shader, c: usize, a: [V; 3], g: [V; 3]) -> ([V; 3], V) {
+    let (one, dimension, most) = (s.m.i32(1), s.m.i32(65535), s.m.i32(CLAMP_WIDE_MOST));
+    let flat_y = s.m.cmp(c, pred::EQ, a[1], one);
+    let flat_z = s.m.cmp(c, pred::EQ, a[2], one);
+    let flat = s.m.bin(c, Bin::And, flat_y, flat_z);
+    let past = s.m.cmp(c, pred::IUGT, a[0], dimension);
+    let within = s.m.cmp(c, pred::IULE, a[0], most);
+    let wide = s.m.bin(c, Bin::And, past, within);
+    let row = s.m.bin(c, Bin::And, flat, wide);
+    ([s.m.select(c, row, a[0], g[0]), g[1], g[2]], row)
+}
+
 /// What [`clamp_wave_tail`] takes from [`clamp_shader`]: the block the
 /// record was read and bounded in (not yet ended), the blocks it ends in
 /// (`mesh`, `noting`, `noted`, `charge`, `start`, `head`, `cas`,
@@ -1445,6 +1690,12 @@ struct WaveTail {
     drawn: [V; 2],
     full: V,
     tally_on: V,
+    /// Whether the record's note may be [`CLAMP_MESH_X_AT`]
+    /// ([`clamp_mesh_x_cs`]): summed over the wave as the others.
+    mesh_x: bool,
+    /// Whether the record's note may be [`CLAMP_WIDE_AT`]
+    /// ([`clamp_wide_cs`]): summed over the wave as the others.
+    rows: bool,
 }
 
 /// The charge of [`clamp_fold_wave_cs`], once a wave, from the end of the
@@ -1516,6 +1767,8 @@ fn clamp_wave_tail(s: &mut Shader, w: WaveTail) -> V {
     let meshes = lanes(s, c, is_mesh);
     let notes: Vec<(u32, V)> = (3..CLAMP_WORDS as u32 - 1)
         .chain(CLAMP_ZERO_AT as u32..CLAMP_ALL_WORDS as u32)
+        .chain(w.mesh_x.then_some(CLAMP_MESH_X_AT as u32))
+        .chain(w.rows.then_some(CLAMP_WIDE_AT as u32))
         .map(|n| {
             let word = s.m.i32(n);
             let noting = s.m.cmp(c, pred::EQ, w.note, word);
@@ -2144,6 +2397,14 @@ pub const GI_REGIONS: u8 = 1;
 pub const GI_REGION_BYTES: u32 = 16;
 /// The apply pass's threads in each direction of a group (8x8).
 pub const GI_GROUP: u32 = 8;
+/// With `VICTORY_AMBIENT_GI_FOLLOW` ([`ambient_gi_gather_follow_cs`]): the
+/// weights of the regions around one (itself in the middle; a region past
+/// the screen's edge counts as the edge's), sixteenths: what a region
+/// takes for the picture's light near it.
+pub const GI_NEAR: [[u32; 3]; 3] = [[1, 2, 1], [2, 4, 2], [1, 2, 1]];
+/// The follow gather's group shared words: the plain gather's
+/// ([`GI_LDS`]), then each region's mean colour (three words a region).
+pub const GI_LDS_FOLLOW: u32 = GI_LDS + 3 * GI_CELLS[0] * GI_CELLS[1];
 
 /// The texel along an axis of `size` texels where point `n` of region
 /// `cell` (of `cells` regions on that axis) reads the history: the centres
@@ -2180,9 +2441,16 @@ fn gi_luma(v: [f32; 3]) -> f32 {
 /// brightness, not past it. No lit region at all
 /// ([`GI_LEAST`]): `colour` everywhere.
 pub fn gi_regions(texel: impl Fn(u32, u32) -> [f32; 3], width: u32, height: u32, colour: [f32; 3]) -> Vec<[f32; 3]> {
+    gi_held(&gi_means(texel, width, height), colour)
+}
+
+/// Each region's mean colour of the history image ([`GI_CELLS`], row by
+/// row): [`GI_POINTS`]^2 texels a region, negatives and NaN as 0,
+/// infinities as [`GI_MOST`].
+fn gi_means(texel: impl Fn(u32, u32) -> [f32; 3], width: u32, height: u32) -> Vec<[f32; 3]> {
     let [across, down] = GI_CELLS;
     let share = 1.0 / (GI_POINTS * GI_POINTS) as f32;
-    let mut roots = Vec::new();
+    let mut means = Vec::new();
     for cy in 0..down {
         for cx in 0..across {
             let mut sum = [0.0f32; 3];
@@ -2196,9 +2464,15 @@ pub fn gi_regions(texel: impl Fn(u32, u32) -> [f32; 3], width: u32, height: u32,
                     }
                 }
             }
-            roots.push(sum.map(|s| (s * share).sqrt()));
+            means.push(sum.map(|s| s * share));
         }
     }
+    means
+}
+
+/// [`gi_regions`] from the regions' mean colours ([`gi_means`]).
+fn gi_held(means: &[[f32; 3]], colour: [f32; 3]) -> Vec<[f32; 3]> {
+    let roots: Vec<[f32; 3]> = means.iter().map(|mean| mean.map(f32::sqrt)).collect();
     let mut lit: Vec<f32> =
         roots.iter().map(|&root| gi_luma(root)).filter(|&l| l > GI_LEAST).collect();
     lit.sort_by(f32::total_cmp);
@@ -2208,6 +2482,66 @@ pub fn gi_regions(texel: impl Fn(u32, u32) -> [f32; 3], width: u32, height: u32,
     let norm = (lit[(lit.len() - 1) / 2] + high) * 0.5;
     let part = |v: f32| (v / norm).max(GI_FLOOR).min(GI_CAP);
     roots.iter().map(|root| std::array::from_fn(|n| colour[n] * part(root[n]))).collect()
+}
+
+/// The light of each region as [`ambient_gi_gather_follow_cs`] makes it
+/// (`VICTORY_AMBIENT_GI_FOLLOW`), on the CPU: [`gi_regions`]' light, raised
+/// to `gain` times the mean colour of the history image near the region
+/// ([`GI_NEAR`]: the region and the eight around it), and that held to
+/// `most` times `colour`.
+///
+/// [`gi_regions`] alone keeps every region within [`GI_FLOOR`]..[`GI_CAP`]
+/// of one constant, whatever lights the picture: right in a room the
+/// constant was chosen for, and 20 to 60 times too dark in the shade of a
+/// sunlit street (the diner's view of the shop front: the sunlit wall at
+/// 16, the light in the shade under the canopy 0.6 to 0.9, where the real
+/// game's shade is a third to a fifth of the sun). Here the picture gives
+/// the level too: what the surfaces around a region sent out in the
+/// previous frame, times `gain`, is the light they bounce onto it, so the
+/// shade beside a sunlit wall is lit by that wall and a room's wall beside
+/// its window by the window, in their colours. Never less than
+/// [`gi_regions`]' light: a dark room keeps what it had.
+///
+/// The light feeds on itself only through surfaces that reflect it: a
+/// history lit by this light alone is the surfaces' colour times it, so
+/// with `gain` times that colour below 1 it settles (`gain` 0.5 and
+/// surfaces reflecting 0.6: a third more than one bounce), and `most`
+/// holds it whatever the history holds. The history is taken to be in the
+/// light's own units (at the shop front the light 0.88 on a wall
+/// reflecting 0.6 gave a colour of 0.2 to 0.5).
+pub fn gi_regions_follow(
+    texel: impl Fn(u32, u32) -> [f32; 3],
+    width: u32,
+    height: u32,
+    colour: [f32; 3],
+    gain: f32,
+    most: f32,
+) -> Vec<[f32; 3]> {
+    let [across, down] = GI_CELLS;
+    let means = gi_means(texel, width, height);
+    let held = gi_held(&means, colour);
+    let mut light = Vec::with_capacity(held.len());
+    for cy in 0..down {
+        for cx in 0..across {
+            let mut near = [0.0f32; 3];
+            for (j, row) in GI_NEAR.iter().enumerate() {
+                let y = (cy + j as u32).max(1).min(down) - 1;
+                for (i, &weight) in row.iter().enumerate() {
+                    let x = (cx + i as u32).max(1).min(across) - 1;
+                    let mean = means[(y * across + x) as usize];
+                    for n in 0..3 {
+                        near[n] += weight as f32 * mean[n];
+                    }
+                }
+            }
+            let was = held[(cy * across + cx) as usize];
+            light.push(std::array::from_fn(|n| {
+                let raised = (gain * (near[n] * (1.0 / 16.0))).min(most * colour[n]);
+                was[n].max(raised)
+            }));
+        }
+    }
+    light
 }
 
 /// The light [`ambient_gi_apply_cs`] writes at texel (`x`, `y`) of a
@@ -2273,14 +2607,48 @@ pub fn gi_texel(regions: &[[f32; 3]], x: u32, y: u32, width: u32, height: u32) -
 /// }
 /// ```
 pub fn ambient_gi_gather_cs() -> Vec<u8> {
+    gi_gather(false)
+}
+
+/// The bounce estimate's first pass with `VICTORY_AMBIENT_GI_FOLLOW`
+/// (`victory-gpu`'s `ambient.rs`): [`ambient_gi_gather_cs`], and each
+/// region's light raised to the picture's light near it, as
+/// [`gi_regions_follow`] computes it. The constants' two spare words are
+/// the gain and the most (times the constant light) it is raised to.
+///
+/// ```hlsl
+/// cbuffer Pass : register(b0) { uint slot, width, height; float gain; float3 colour; float most; };
+/// groupshared float level[722];
+/// // ... as ambient_gi_gather_cs, and before its first barrier:
+///     float3 mean = sum * (1.0 / 64.0);
+///     level[290 + 3 * at] = mean.r; level[291 + 3 * at] = mean.g; level[292 + 3 * at] = mean.b;
+/// // ... and before its store:
+///     static const uint NEAR[3][3] = { { 1, 2, 1 }, { 2, 4, 2 }, { 1, 2, 1 } };
+///     float3 near = 0.0;
+///     for (uint j = 0; j < 3; j++)
+///         for (uint i = 0; i < 3; i++) {
+///             uint n = 290 + 3 * ((min(max(cell.y + j, 1), 9) - 1) * 16 + min(max(cell.x + i, 1), 16) - 1);
+///             near += float(NEAR[j][i]) * float3(level[n], level[n + 1], level[n + 2]);
+///         }
+///     light = max(light, min(gain * (near * (1.0 / 16.0)), most * colour));
+/// ```
+pub fn ambient_gi_gather_follow_cs() -> Vec<u8> {
+    gi_gather(true)
+}
+
+/// [`ambient_gi_gather_cs`], or with `follow` [`ambient_gi_gather_follow_cs`]
+/// (without it not one instruction, constant or shared word differs from
+/// the pass before the rule: its bytes are tested).
+fn gi_gather(follow: bool) -> Vec<u8> {
     let [across, down] = GI_CELLS;
     let mut s = Shader::new(false);
     s.threads = Some([across, down, 1]);
     s.user_data = GI_DWORDS;
-    s.lds_dwords = GI_LDS;
+    s.lds_dwords = if follow { GI_LDS_FOLLOW } else { GI_LDS };
     let user = s.user_data_handle();
-    let [slot, width, height, _] = constants(&mut s, user, 0);
-    let [r, g, bl, _] = constants(&mut s, user, 1);
+    // (`follow`'s two: the gain, and the most the light is raised to.)
+    let [slot, width, height, follow_gain] = constants(&mut s, user, 0);
+    let [r, g, bl, follow_most] = constants(&mut s, user, 1);
     let regions = s.root_uav_handle(GI_REGIONS);
     let (i32t, f32t, void) = (s.t.i32, s.t.f32, s.t.void);
     let f_ret = s.t.res_ret;
@@ -2342,9 +2710,10 @@ pub fn ambient_gi_gather_cs() -> Vec<u8> {
     }
     let share = f(&mut s, 1.0 / (GI_POINTS * GI_POINTS) as f32);
     // Sqrt (24).
-    let root = sum.map(|t| {
-        let mean = s.m.bin(c, Bin::Mul, t, share);
-        s.op(c, "unary.f32", Attr::ReadNone, f32t, 24, &[mean])
+    let mut means = [none; 3];
+    let root: [V; 3] = std::array::from_fn(|n| {
+        means[n] = s.m.bin(c, Bin::Mul, sum[n], share);
+        s.op(c, "unary.f32", Attr::ReadNone, f32t, 24, &[means[n]])
     });
     let row = k(&mut s, across);
     let at = s.m.bin(c, Bin::Mul, cy, row);
@@ -2356,6 +2725,18 @@ pub fn ambient_gi_gather_cs() -> Vec<u8> {
     let level = word(&mut s, level);
     let ptr = s.m.element(c, lds, at);
     s.m.store(c, ptr, level);
+    // With `follow`: the region's mean colour too, for the regions around.
+    let three = follow.then(|| k(&mut s, 3));
+    if let Some(three) = three {
+        let from = s.m.bin(c, Bin::Mul, at, three);
+        for (n, mean) in means.into_iter().enumerate() {
+            let first = k(&mut s, GI_LDS + n as u32);
+            let index = s.m.bin(c, Bin::Add, from, first);
+            let ptr = s.m.element(c, lds, index);
+            let mean = word(&mut s, mean);
+            s.m.store(c, ptr, mean);
+        }
+    }
     let mode = k(&mut s, 1 | 8);
     s.op(c, "barrier", Attr::NoDuplicate, void, 80, &[mode]);
     let mine = s.m.load(c, ptr);
@@ -2411,12 +2792,61 @@ pub fn ambient_gi_gather_cs() -> Vec<u8> {
     let seen = s.m.cmp(c, pred::NE, lit, zero);
     let (low, high) = (f(&mut s, GI_FLOOR), f(&mut s, GI_CAP));
     let colour = [r, g, bl].map(|v| float(&mut s, v));
+    // With `follow`: `gi_regions_follow`'s light near the region (the
+    // means were stored before the first barrier), times the gain and held
+    // to the most.
+    let raised: Option<[V; 3]> = three.map(|three| {
+        let (gain, most) = (float(&mut s, follow_gain), float(&mut s, follow_most));
+        // The regions before, at and after this one on an axis, held to
+        // its ends (UMax 39, UMin 40).
+        let around = |s: &mut Shader, at: V, cells: u32| -> [V; 3] {
+            std::array::from_fn(|d| {
+                let step = k(s, d as u32);
+                let v = s.m.bin(c, Bin::Add, at, step);
+                let first = k(s, 1);
+                let v = s.op(c, "binary.i32", Attr::ReadNone, i32t, 39, &[v, first]);
+                let last = k(s, cells);
+                let v = s.op(c, "binary.i32", Attr::ReadNone, i32t, 40, &[v, last]);
+                s.m.bin(c, Bin::Sub, v, first)
+            })
+        };
+        let (xs, ys) = (around(&mut s, cx, across), around(&mut s, cy, down));
+        let mut near = [none; 3];
+        for (j, weights) in GI_NEAR.iter().enumerate() {
+            for (i, &weight) in weights.iter().enumerate() {
+                let region = s.m.bin(c, Bin::Mul, ys[j], row);
+                let region = s.m.bin(c, Bin::Add, region, xs[i]);
+                let from = s.m.bin(c, Bin::Mul, region, three);
+                let weight = f(&mut s, weight as f32);
+                for (n, total) in near.iter_mut().enumerate() {
+                    let first = k(&mut s, GI_LDS + n as u32);
+                    let index = s.m.bin(c, Bin::Add, from, first);
+                    let ptr = s.m.element(c, lds, index);
+                    let mean = s.m.load(c, ptr);
+                    let mean = float(&mut s, mean);
+                    let part = s.m.bin(c, Bin::Mul, weight, mean);
+                    *total = s.m.bin(c, Bin::Add, *total, part);
+                }
+            }
+        }
+        let sixteenth = f(&mut s, 1.0 / 16.0);
+        std::array::from_fn(|n| {
+            let near = s.m.bin(c, Bin::Mul, near[n], sixteenth);
+            let near = s.m.bin(c, Bin::Mul, gain, near);
+            let held = s.m.bin(c, Bin::Mul, most, colour[n]);
+            fmin(&mut s, near, held)
+        })
+    });
     let light: [V; 3] = std::array::from_fn(|n| {
         let part = s.m.bin(c, Bin::SDiv, root[n], norm);
         let part = fmax(&mut s, part, low);
         let part = fmin(&mut s, part, high);
         let lit = s.m.bin(c, Bin::Mul, colour[n], part);
         let lit = s.m.select(c, seen, lit, colour[n]);
+        let lit = match raised {
+            Some(raised) => fmax(&mut s, lit, raised[n]),
+            None => lit,
+        };
         word(&mut s, lit)
     });
     let four = k(&mut s, GI_REGION_BYTES.trailing_zeros());
@@ -2860,6 +3290,369 @@ pub fn mixer_floor_cs(form: u8) -> Vec<u8> {
     s.finish()
 }
 
+/// The volume cap's root constants ([`volume_cap_cs`]).
+pub const VOLUME_CAP_DWORDS: u32 = 8;
+/// Its threads in each direction of a group (4x4x4, one a texel).
+pub const VOLUME_CAP_GROUP: u32 = 4;
+/// Its root UAV of counters (`u1` in [`super::ROOT_CBV_SPACE`], root
+/// parameter 1).
+pub const VOLUME_CAP_COUNTS: u8 = 1;
+/// The counters a volume has, from the word its constants give: the
+/// texels held to the cap, those of them that were far over it (more than
+/// [`VOLUME_CAP_FAR`] times), and the texels with a NaN (left as they
+/// were).
+pub const VOLUME_CAP_COUNTED: [&str; 3] = ["held", "far over", "not a number"];
+/// From how many times the cap a held texel counts as far over it: light
+/// of another order than the cap's (a missed ray's sky in a room), where a
+/// lamp's shaft trimmed is not.
+pub const VOLUME_CAP_FAR: f32 = 8.0;
+/// The largest value a channel of R11G11B10 holds that is a number
+/// ((1 + 63/64) x 2^15, the 11-bit channels'): what an infinity counts as.
+pub const VOLUME_CAP_MOST: f32 = 65024.0;
+
+/// What the volume cap does with one texel ([`volume_capped`]).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Capped {
+    /// At or under the cap: not written.
+    Kept,
+    /// A channel is a NaN: not written, counted apart (no level can be
+    /// taken of it, and the cap does not decide what it should be).
+    NotANumber,
+    /// Over the cap: written as `to`, the same hue at the cap's level;
+    /// `far` if it was more than [`VOLUME_CAP_FAR`] times the cap.
+    Held { to: [f32; 3], far: bool },
+}
+
+/// The cap of [`volume_cap_cs`] on one texel `c` of a volume of light, as
+/// the pass computes it: `cap` is the most its level
+/// ([`AMBIENT_LUMA`]) may be. A NaN and an infinity are told by their bits
+/// (a driver's fast math may fold a float compare's NaN case); an infinite
+/// channel counts as [`VOLUME_CAP_MOST`], so the product by the ratio is a
+/// number.
+pub fn volume_capped(c: [f32; 3], cap: f32) -> Capped {
+    const TOP: u32 = 0x7f80_0000;
+    let bits = c.map(f32::to_bits);
+    if bits.iter().any(|b| b & TOP == TOP && b & 0x007f_ffff != 0) {
+        return Capped::NotANumber;
+    }
+    let c: [f32; 3] = std::array::from_fn(|n| if bits[n] & TOP == TOP { VOLUME_CAP_MOST } else { c[n] });
+    let has = c[0] * AMBIENT_LUMA[0] + c[1] * AMBIENT_LUMA[1] + c[2] * AMBIENT_LUMA[2];
+    if has > cap {
+        let ratio = cap / has;
+        Capped::Held { to: c.map(|v| v * ratio), far: has > cap * VOLUME_CAP_FAR }
+    } else {
+        Capped::Kept
+    }
+}
+
+/// The volume cap (`victory-gpu`'s `air_cap.rs`), after the last program
+/// of the title's that writes a volume of light (R11G11B10 floats in a 3D
+/// texture, from the view heap by the slot the constants give): one thread
+/// a texel, each holding its texel's level to `cap` ([`volume_capped`]) and
+/// writing it only where it was over. The texels held, those far over and
+/// those with a NaN are counted into the counters' words `word` to
+/// `word + 2` ([`VOLUME_CAP_COUNTED`]). The
+/// mechanism is foxhound's `clear_air` (crates/victory-gpu/src/ambient.rs,
+/// 4000506), written afresh: its cap follows an estimate of the room's
+/// light this tree does not have, ours is a constant of the host's.
+///
+/// ```hlsl
+/// cbuffer Pass : register(b0) { uint slot, width, height, depth; float cap; uint word; uint2 pad; };
+/// RWByteAddressBuffer counts : register(u1, space1);
+/// static const float3 LUMA = float3(0.2126, 0.7152, 0.0722);
+/// [numthreads(4, 4, 4)]
+/// void main(uint3 at : SV_DispatchThreadID) {
+///     RWTexture3D<float4> volume = ResourceDescriptorHeap[slot];
+///     uint3 size = uint3(width, height, depth);
+///     bool inside = all(at < size);
+///     uint3 p = inside ? at : size - 1;                 // per axis
+///     float3 c = volume[p].rgb;
+///     uint3 bits = asuint(c);
+///     bool3 top = (bits & 0x7f800000) == 0x7f800000;    // an infinity or a NaN
+///     bool nan = inside && any(top && (bits & 0x007fffff) != 0);
+///     c = top ? 65024.0 : c;
+///     float has = dot(c, LUMA);
+///     bool over = inside && !nan && has > cap;
+///     bool far = over && has > cap * 8.0;
+///     uint held = WaveActiveSum(over ? 1 : 0), fars = WaveActiveSum(far ? 1 : 0), nans = WaveActiveSum(nan ? 1 : 0);
+///     bool lead = WaveIsFirstLane();
+///     if (over) volume[p] = float4(c * (cap / has), 0.0);
+///     if (lead && held + nans != 0) {
+///         counts.InterlockedAdd(word * 4, held);
+///         counts.InterlockedAdd(word * 4 + 4, fars);
+///         counts.InterlockedAdd(word * 4 + 8, nans);
+///     }
+/// }
+/// ```
+pub fn volume_cap_cs() -> Vec<u8> {
+    volume_cap_shader().finish()
+}
+
+/// [`volume_cap_cs`] before it is written out: its blocks are the entry
+/// (everything but the writes), the store, where both meet again, the
+/// counters' adds and the end.
+fn volume_cap_shader() -> Shader {
+    let mut s = Shader::new(false);
+    s.threads = Some([VOLUME_CAP_GROUP; 3]);
+    s.user_data = VOLUME_CAP_DWORDS;
+    s.flags |= super::shader::flags::WAVE_OPS | super::shader::flags::TYPED_UAV_LOADS;
+    let user = s.user_data_handle();
+    let [slot, width, height, depth] = constants(&mut s, user, 0);
+    let [cap, word, _, _] = constants(&mut s, user, 1);
+    let counts = s.root_uav_handle(VOLUME_CAP_COUNTS);
+    let (i32t, f32t, i1, void) = (s.t.i32, s.t.f32, s.t.i1, s.t.void);
+    let ret = s.t.res_ret;
+    let b = s.entry;
+    let (store, next, add, exit) = (s.m.new_block(), s.m.new_block(), s.m.new_block(), s.m.new_block());
+    let k = |s: &mut Shader, v: u32| s.m.i32(v);
+    let (zero, one, iu) = (k(&mut s, 0), k(&mut s, 1), s.m.undef(i32t));
+    // The texel, and whether the thread has one (a place inside the
+    // volume is read either way: the wave operations below want every
+    // thread there).
+    let mut inside = None;
+    let mut at = [zero; 3];
+    for (n, size) in [width, height, depth].into_iter().enumerate() {
+        let axis = k(&mut s, n as u32);
+        let id = s.op(b, "threadId.i32", Attr::ReadNone, i32t, 93, &[axis]);
+        let within = s.m.cmp(b, pred::IULT, id, size);
+        let last = s.m.bin(b, Bin::Sub, size, one);
+        at[n] = s.m.select(b, within, id, last);
+        inside = Some(match inside {
+            Some(all) => s.m.bin(b, Bin::And, all, within),
+            None => within,
+        });
+    }
+    let inside = inside.expect("three axes");
+    // RWTexture3D (4, UAV), four components of f32 (0x409), as a
+    // translated program declares a volume it loads from.
+    let volume = s.heap_handle(b, slot, false, false, (4 | 0x1000, 0x409));
+    let args = [volume, iu, at[0], at[1], at[2], iu, iu, iu];
+    let texel = s.op(b, "textureLoad.f32", Attr::ReadOnly, ret, 66, &args);
+    let (top_bits, low_bits) = (k(&mut s, 0x7f80_0000), k(&mut s, 0x007f_ffff));
+    let most = s.m.f32(VOLUME_CAP_MOST.to_bits());
+    let mut nan = None;
+    let mut has = None;
+    let mut c = [most; 3];
+    for (n, weight) in AMBIENT_LUMA.into_iter().enumerate() {
+        let v = s.m.extract(b, texel, n as u32);
+        let bits = s.m.cast(b, Cast::Bitcast, v, i32t);
+        let e = s.m.bin(b, Bin::And, bits, top_bits);
+        let top = s.m.cmp(b, pred::EQ, e, top_bits);
+        let low = s.m.bin(b, Bin::And, bits, low_bits);
+        let some = s.m.cmp(b, pred::NE, low, zero);
+        let bad = s.m.bin(b, Bin::And, top, some);
+        nan = Some(match nan {
+            Some(any) => s.m.bin(b, Bin::Or, any, bad),
+            None => bad,
+        });
+        c[n] = s.m.select(b, top, most, v);
+        let weight = s.m.f32(weight.to_bits());
+        let part = s.m.bin(b, Bin::Mul, c[n], weight);
+        has = Some(match has {
+            Some(sum) => s.m.bin(b, Bin::Add, sum, part),
+            None => part,
+        });
+    }
+    let (nan, has) = (nan.expect("three channels"), has.expect("three channels"));
+    let nan = s.m.bin(b, Bin::And, nan, inside);
+    let yes = s.m.bool(true);
+    let number = s.m.bin(b, Bin::Xor, nan, yes);
+    let cap = s.m.cast(b, Cast::Bitcast, cap, f32t);
+    let over = s.m.cmp(b, pred::OGT, has, cap);
+    let over = s.m.bin(b, Bin::And, over, inside);
+    let over = s.m.bin(b, Bin::And, over, number);
+    let times = s.m.f32(VOLUME_CAP_FAR.to_bits());
+    let far_from = s.m.bin(b, Bin::Mul, cap, times);
+    let far = s.m.cmp(b, pred::OGT, has, far_from);
+    let far = s.m.bin(b, Bin::And, far, over);
+    let (sum_op, unsigned) = (s.m.i8(0), s.m.i8(1));
+    let sums: Vec<V> = [over, far, nan]
+        .into_iter()
+        .map(|cond| {
+            let n = s.m.select(b, cond, one, zero);
+            s.op(b, "waveActiveOp.i32", Attr::NoUnwind, i32t, 119, &[n, sum_op, unsigned])
+        })
+        .collect();
+    let lead = s.op(b, "waveIsFirstLane", Attr::NoUnwind, i1, 110, &[]);
+    // (A texel far over is a texel held: the two sums say whether any is
+    // to add.)
+    let total = s.m.bin(b, Bin::Add, sums[0], sums[2]);
+    let any = s.m.cmp(b, pred::NE, total, zero);
+    let lead_any = s.m.bin(b, Bin::And, lead, any);
+    s.m.terminate(b, Term::CondBr(over, store, next));
+
+    // (Only where `has` is above `cap`, so above 0. A translated program's
+    // stores give all four channels too; the format keeps three.)
+    let ratio = s.m.bin(store, Bin::SDiv, cap, has);
+    let held = c.map(|v| s.m.bin(store, Bin::Mul, v, ratio));
+    let (none, all) = (s.m.f32(0), s.m.i8(0xF));
+    let args = [volume, at[0], at[1], at[2], held[0], held[1], held[2], none, all];
+    s.op(store, "textureStore.f32", Attr::NoUnwind, void, 67, &args);
+    s.m.terminate(store, Term::Br(next));
+
+    s.m.terminate(next, Term::CondBr(lead_any, add, exit));
+    let (add_op, two) = (k(&mut s, 0), k(&mut s, 2));
+    let first = s.m.bin(add, Bin::Shl, word, two);
+    for (n, sum) in (0u32..).zip(sums) {
+        let step = k(&mut s, 4 * n);
+        let byte = s.m.bin(add, Bin::Add, first, step);
+        s.op(add, "atomicBinOp.i32", Attr::NoUnwind, i32t, 78, &[counts, add_op, byte, iu, iu, sum]);
+    }
+    s.m.terminate(add, Term::Br(exit));
+    s.m.terminate(exit, Term::Ret);
+    s
+}
+
+/// The host structures' card indices pass's root constants
+/// ([`rt_indices_cs`]).
+pub const RT_INDICES_DWORDS: u32 = 8;
+/// Its threads in a group (one a triangle).
+pub const RT_INDICES_GROUP: u32 = 64;
+/// Its root SRV of the card's copy of the title's indices (`t1` in
+/// [`super::ROOT_CBV_SPACE`], root parameter 1), its root UAV the checked
+/// indices go to (`u2`, parameter 2) and its root UAV of counters (`u3`,
+/// parameter 3).
+pub const RT_INDICES_FROM: u8 = 1;
+pub const RT_INDICES_OUT: u8 = 2;
+pub const RT_INDICES_COUNTS: u8 = 3;
+
+/// What [`rt_indices_cs`] makes of a geometry's indices: `from` the bytes
+/// its root SRV reads (from a 4-byte boundary), the first index `skew`
+/// bytes in, `triangles` triangles of 16-bit indices (or 32-bit, `wide`,
+/// `skew` 0): three 32-bit indices a triangle, and the triangles with an
+/// index at or past `vertices` written as three 0s (no area: never hit),
+/// counted. A host build then reads no vertex past the count (Vulkan leaves
+/// an index past it undefined).
+pub fn rt_indices(from: &[u8], skew: u32, wide: bool, triangles: u32, vertices: u32) -> (Vec<u32>, u32) {
+    let word = |at: u32| u32::from_le_bytes(from[at as usize..at as usize + 4].try_into().unwrap());
+    let mut out = Vec::with_capacity(triangles as usize * 3);
+    let mut past = 0;
+    for t in 0..triangles {
+        let v: [u32; 3] = std::array::from_fn(|k| {
+            let i = t * 3 + k as u32;
+            let at = if wide { skew + i * 4 } else { skew + i * 2 };
+            let w = word(at & !3);
+            if wide { w } else { (w >> ((at & 2) * 8)) & 0xffff }
+        });
+        if v.iter().any(|&i| i >= vertices) {
+            out.extend([0; 3]);
+            past += 1;
+        } else {
+            out.extend(v);
+        }
+    }
+    (out, past)
+}
+
+/// The bytes [`rt_indices_cs`] reads for `count` indices of `size` bytes
+/// whose first is `skew` bytes past a 4-byte boundary: up to the 4-byte
+/// boundary after the last.
+pub fn rt_indices_span(skew: u32, count: u32, size: u32) -> u64 {
+    (u64::from(skew) + u64::from(count) * u64::from(size)).next_multiple_of(4)
+}
+
+/// The host structures' card indices pass (`victory-gpu`'s `host_rt.rs`,
+/// `VICTORY_HOST_RT_SKINNED=1`): a geometry whose indices the card writes
+/// (the title's hair index pool, `CSGenerateHairIB`) is built from the
+/// card's own copy, each index checked against the vertex count there as
+/// the CPU checks those it copies ([`rt_indices`]).
+///
+/// ```hlsl
+/// cbuffer Pass : register(b0, space<user>) { uint triangles, vertices, skew, wide; uint to, word, _0, _1; }
+/// ByteAddressBuffer from : register(t1, space<root>);
+/// RWByteAddressBuffer out : register(u2, space<root>);
+/// RWByteAddressBuffer counts : register(u3, space<root>);
+/// [numthreads(64, 1, 1)]
+/// void main(uint3 id : SV_DispatchThreadID) {
+///     uint t = id.x;
+///     if (t >= triangles) return;
+///     uint3 v;
+///     for (uint k = 0; k < 3; k++) {
+///         uint i = t * 3 + k;
+///         uint at = wide != 0 ? skew + i * 4 : skew + i * 2;
+///         uint w = from.Load(at & ~3u);
+///         v[k] = wide != 0 ? w : (w >> ((at & 2u) * 8u)) & 0xffffu;
+///     }
+///     bool past = v.x >= vertices || v.y >= vertices || v.z >= vertices;
+///     out.Store3(to + t * 12, past ? uint3(0, 0, 0) : v);
+///     if (past) counts.InterlockedAdd(word * 4, 1);
+/// }
+/// ```
+pub fn rt_indices_cs() -> Vec<u8> {
+    rt_indices_shader().finish()
+}
+
+/// [`rt_indices_cs`] before it is written out: its blocks are the entry,
+/// the triangle's (loads, store), the count and the end.
+fn rt_indices_shader() -> Shader {
+    let mut s = Shader::new(false);
+    s.threads = Some([RT_INDICES_GROUP, 1, 1]);
+    s.user_data = RT_INDICES_DWORDS;
+    let user = s.user_data_handle();
+    let [triangles, vertices, skew, wide] = constants(&mut s, user, 0);
+    let [to, word, _, _] = constants(&mut s, user, 1);
+    let from = s.root_srv_handle(RT_INDICES_FROM);
+    let out = s.root_uav_handle(RT_INDICES_OUT);
+    let counts = s.root_uav_handle(RT_INDICES_COUNTS);
+    let (i32t, void) = (s.t.i32, s.t.void);
+    let ret = res_ret_i32(&mut s);
+    let b = s.entry;
+    let (tri, count, exit) = (s.m.new_block(), s.m.new_block(), s.m.new_block());
+    let k = |s: &mut Shader, v: u32| s.m.i32(v);
+    let (zero, iu) = (k(&mut s, 0), s.m.undef(i32t));
+    let axis = k(&mut s, 0);
+    let t = s.op(b, "threadId.i32", Attr::ReadNone, i32t, 93, &[axis]);
+    let inside = s.m.cmp(b, pred::IULT, t, triangles);
+    s.m.terminate(b, Term::CondBr(inside, tri, exit));
+
+    let c = tri;
+    let (one, two, three, four, eight) = (k(&mut s, 1), k(&mut s, 2), k(&mut s, 3), k(&mut s, 4), k(&mut s, 8));
+    let (not_three, low16) = (k(&mut s, !3), k(&mut s, 0xffff));
+    let (one_lane, all3) = (s.m.i8(1), s.m.i8(7));
+    let is_wide = s.m.cmp(c, pred::NE, wide, zero);
+    let first = s.m.bin(c, Bin::Mul, t, three);
+    let mut v = [zero; 3];
+    for (n, slot) in v.iter_mut().enumerate() {
+        let step = k(&mut s, n as u32);
+        let i = s.m.bin(c, Bin::Add, first, step);
+        let by4 = s.m.bin(c, Bin::Mul, i, four);
+        let by2 = s.m.bin(c, Bin::Mul, i, two);
+        let by = s.m.select(c, is_wide, by4, by2);
+        let at = s.m.bin(c, Bin::Add, skew, by);
+        let aligned = s.m.bin(c, Bin::And, at, not_three);
+        let loaded = s.op(c, "rawBufferLoad.i32", Attr::ReadOnly, ret, 139, &[from, aligned, iu, one_lane, four]);
+        let w = s.m.extract(c, loaded, 0);
+        let half = s.m.bin(c, Bin::And, at, two);
+        let shift = s.m.bin(c, Bin::Mul, half, eight);
+        let shifted = s.m.bin(c, Bin::LShr, w, shift);
+        let narrow = s.m.bin(c, Bin::And, shifted, low16);
+        *slot = s.m.select(c, is_wide, w, narrow);
+    }
+    let mut past = None;
+    for &i in &v {
+        let over = s.m.cmp(c, pred::IUGE, i, vertices);
+        past = Some(match past {
+            Some(any) => s.m.bin(c, Bin::Or, any, over),
+            None => over,
+        });
+    }
+    let past = past.expect("three indices");
+    let kept = v.map(|i| s.m.select(c, past, zero, i));
+    let twelve = k(&mut s, 12);
+    let offset = s.m.bin(c, Bin::Mul, t, twelve);
+    let at = s.m.bin(c, Bin::Add, to, offset);
+    let args = [out, at, iu, kept[0], kept[1], kept[2], iu, all3, four];
+    s.op(c, "rawBufferStore.i32", Attr::NoUnwind, void, 140, &args);
+    s.m.terminate(c, Term::CondBr(past, count, exit));
+
+    let add_op = k(&mut s, 0);
+    let byte = s.m.bin(count, Bin::Shl, word, two);
+    s.op(count, "atomicBinOp.i32", Attr::NoUnwind, i32t, 78, &[counts, add_op, byte, iu, iu, one]);
+    s.m.terminate(count, Term::Br(exit));
+    s.m.terminate(exit, Term::Ret);
+    s
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2916,22 +3709,63 @@ mod tests {
     /// texture comes from the view heap, read with four loads.
     #[test]
     fn the_present_pass_is_a_pixel_shader_writing_target_0() {
-        let ps = present_ps();
-        assert_eq!(program(&ps), [0x66, 0, 0, 0]);
-        let ins = signature(&ps, FourCC::ISG1);
-        let outs = signature(&ps, FourCC::OSG1);
+        for clean in [false, true] {
+            the_present_pass_writes_target_0(&present_ps(clean));
+        }
+    }
+
+    fn the_present_pass_writes_target_0(ps: &[u8]) {
+        assert_eq!(program(ps), [0x66, 0, 0, 0]);
+        let ins = signature(ps, FourCC::ISG1);
+        let outs = signature(ps, FourCC::OSG1);
         assert_eq!((ins.len(), ins[0].kind), (1, 3));
         assert_eq!(outs.len(), 1);
         assert_eq!((outs[0].kind, outs[0].comp, outs[0].row, outs[0].cols), (16, 9, Some(0), 4));
-        let psv = parts(&ps).part(FourCC::PSV0).unwrap().data;
+        let psv = parts(ps).part(FourCC::PSV0).unwrap().data;
         // Runtime info: no depth output; pixel stage; one binding (b0).
         assert_eq!((psv[4], psv[4 + 24]), (0, 0));
         let count = u32::from_le_bytes(psv[52..56].try_into().unwrap()) as usize;
         assert_eq!(count, 1);
         let word = |k: usize| u32::from_le_bytes(psv[60 + 4 * k..64 + 4 * k].try_into().unwrap());
         assert_eq!([word(0), word(1), word(2), word(3)], [2, super::super::USER_DATA_SPACE, 0, 0]);
-        let sfi0 = parts(&ps).part(FourCC::SFI0).unwrap().data;
+        let sfi0 = parts(ps).part(FourCC::SFI0).unwrap().data;
         assert_ne!(u64::from_le_bytes(sfi0.try_into().unwrap()) & 0x200_0000, 0);
+    }
+
+    /// `VICTORY_NAN_EXACT`'s guard of the present pass: a NaN or +infinity
+    /// texel is 1, -infinity 0, every number (the largest, the denormals,
+    /// both zeros, a UNORM picture's 0 to 1) as it is; the guarded shader
+    /// is another program, the plain one made by the calls it was.
+    #[test]
+    fn the_present_guard_takes_a_nan_for_the_brightest() {
+        let one = 1f32.to_bits();
+        for (bits, want) in [
+            (0x7FC0_0000u32, one), // quiet NaN
+            (0xFFC0_0000, one),    // negative NaN
+            (0x7F80_0001, one),    // signalling NaN
+            (0xFFFF_FFFF, one),
+            (0x7F80_0000, one), // +infinity
+            (0xFF80_0000, 0),   // -infinity
+        ] {
+            assert_eq!(present_clean(bits), want, "{bits:#010x}");
+        }
+        for bits in [0, 0x8000_0000, 1, 0x7F7F_FFFF, 0xFF7F_FFFF, one, 0.5f32.to_bits(), (-2f32).to_bits(), 65504f32.to_bits()]
+        {
+            assert_eq!(present_clean(bits), bits, "{bits:#010x}");
+            assert!(!crate::nan_exact::is_nan(bits));
+        }
+        // What the guard gives is never a NaN or an infinity.
+        for e in [0u32, 1, 127, 254, 255] {
+            for m in [0u32, 1, 0x40_0000, 0x7F_FFFF] {
+                for s in [0u32, 0x8000_0000] {
+                    assert!(f32::from_bits(present_clean(s | e << 23 | m)).is_finite());
+                }
+            }
+        }
+        let (plain, clean) = (present_ps(false), present_ps(true));
+        assert_ne!(plain, clean);
+        assert!(clean.len() > plain.len(), "{} {}", clean.len(), plain.len());
+        assert_eq!(present_ps(true), clean);
     }
 
     /// A compute shader of 64 threads with the root constants and the three
@@ -3679,6 +4513,590 @@ mod tests {
         assert_eq!(CLAMP_WHOLE & (1 | 2 | CLAMP_POOL | CLAMP_STRICT | CLAMP_TALLY | CLAMP_FOLD | (31 << CLAMP_BUDGET_SHIFT)), 0);
     }
 
+    /// The six clamps a mesh rule is checked on: plain, folded, folded
+    /// charging once a wave, each before and after the module's clean-up;
+    /// with `mesh_x` those of [`clamp_mesh_x_cs`]. Each with whether it
+    /// folds.
+    fn clamp_modules(mesh_x: bool) -> Vec<(super::super::bitcode::Module, bool)> {
+        let mut modules = Vec::new();
+        for (fold, wave) in [(false, false), (true, false), (true, true)] {
+            modules.push((clamp_shader_as(fold, wave, mesh_x).m, fold));
+            let mut cleaned = clamp_shader_as(fold, wave, mesh_x).m;
+            cleaned.optimise(super::super::shader_opt() & super::super::bitcode::opt::MODULE);
+            modules.push((cleaned, fold));
+        }
+        modules
+    }
+
+    /// `VICTORY_MESH_X`: every clamp of [`clamp_mesh_x_cs`] runs a mesh
+    /// record whose x is from 1 to 65,535 as x by 1 by 1, whatever y and z
+    /// hold, counting those it changed (a 0 in y or z) in
+    /// [`CLAMP_MESH_X_AT`] and nowhere else; a record of more than 65,535
+    /// groups beside a 0 in y or z runs nothing, as without the rule (the
+    /// zero dimension's word, and with [`CLAMP_WHOLE`] wholly empty: never
+    /// the 65,535 groups its x is cut to); (x, 1, 1) past 65,535 is still
+    /// cut to 65,535, a record left empty as unfilled (ahead past 65,535,
+    /// strict past 2^22) still is, a record of 0 groups in x is counted
+    /// and with [`CLAMP_WHOLE`] written wholly empty as before, and each
+    /// record charges 128 a group it runs. Strict on and off, ahead or
+    /// not, the launch guard's bit set or not.
+    #[test]
+    fn mesh_records_count_by_x_alone() {
+        const FAR: u32 = (1 << 22) + 1;
+        // Asked; then (written, note word) not ahead and not strict, strict
+        // alone, and ahead (strict or not). Written is what the record
+        // keeps without the launch guard's bit: with it, a record noted
+        // as a zero dimension (`past`) is written (0, 0, 0).
+        type Rule = ([u32; 3], usize);
+        type Case = ([u32; 3], Rule, Rule, Rule);
+        let all = |written: [u32; 3], note: usize| ((written, note), (written, note), (written, note));
+        let (at, past) = (CLAMP_MESH_X_AT, CLAMP_ZERO_AT + 3);
+        let cases: Vec<Case> = [
+            ([0, 0, 0], all([0; 3], 0)),
+            ([40, 0, 0], all([40, 1, 1], at)),
+            ([40, 1, 1], all([40, 1, 1], 0)),
+            ([40, 0, 5], all([40, 1, 1], at)),
+            ([40, 5, 0], all([40, 1, 1], at)),
+            ([40, 1, 0], all([40, 1, 1], at)),
+            ([40, 0, 1], all([40, 1, 1], at)),
+            ([1, 0, 0], all([1, 1, 1], at)),
+            ([65535, 0, 0], all([65535, 1, 1], at)),
+            ([40, 2, 1], all([40, 1, 1], 9)),
+            ([40, 7, 9], all([40, 1, 1], 9)),
+            // Past 65,535 beside a 0: nothing runs, as without the rule.
+            ([70000, 0, 0], (([65535, 0, 0], past), ([65535, 0, 0], past), ([0; 3], 8))),
+            ([65536, 0, 3], (([65535, 0, 1], past), ([65535, 0, 1], past), ([0; 3], 8))),
+            ([65536, 1, 0], (([65535, 1, 0], past), ([65535, 1, 0], past), ([0; 3], 8))),
+            ([70000, 1, 1], (([65535, 1, 1], 9), ([65535, 1, 1], 9), ([0; 3], 8))),
+            ([1 << 22, 0, 0], (([65535, 0, 0], past), ([65535, 0, 0], past), ([0; 3], 8))),
+            ([FAR, 0, 0], (([65535, 0, 0], past), ([0; 3], 8), ([0; 3], 8))),
+            ([u32::MAX, 0, 0], (([65535, 0, 0], past), ([0; 3], 8), ([0; 3], 8))),
+            ([u32::MAX; 3], (([65535, 1, 1], 9), ([0; 3], 8), ([0; 3], 8))),
+        ]
+        .into_iter()
+        .map(|(asked, (loose, strict, ahead))| (asked, loose, strict, ahead))
+        .collect();
+        // 0 groups in x: its counts and its word, as before (0, 0, 0 with
+        // the launch guard's bit).
+        let zero_x: [([u32; 3], [u32; 3]); 4] = [([0, 1, 1], [0, 1, 1]), ([0, 5, 0], [0, 1, 0]), ([0, 0, 9], [0, 0, 1]), ([0, 1, 0], [0, 1, 0])];
+        for (module, fold) in &clamp_modules(true) {
+            for flags in [0, CLAMP_STRICT, 2, 2 | CLAMP_STRICT, 2 | CLAMP_POOL] {
+                for whole in [0, CLAMP_WHOLE] {
+                    let flags = flags | whole | CLAMP_TALLY | (31 << CLAMP_BUDGET_SHIFT);
+                    let rule = |c: &Case| if flags & 2 != 0 { c.3 } else if flags & CLAMP_STRICT != 0 { c.2 } else { c.1 };
+                    let mut asked: Vec<[u32; 3]> = cases.iter().map(|c| c.0).collect();
+                    asked.extend(zero_x.iter().map(|z| z.0));
+                    let (out, budget) = run_records(module, *fold, 10, &asked, flags);
+                    let mut want = [0u32; 64];
+                    let (mut ran, mut largest, mut left) = (0, 0, 0);
+                    for (c, got) in cases.iter().zip(&out) {
+                        let (kept, note) = rule(c);
+                        let written = if note == past && whole != 0 { [0; 3] } else { kept };
+                        assert_eq!(*got, written, "fold {fold} flags {flags:#x} {:?}", c.0);
+                        // No launch with a zero dimension beside another,
+                        // but of a record past 65,535 without the guard's
+                        // bit, which runs nothing as it did; and nothing
+                        // runs that asked for more than 65,535 beside a 0.
+                        assert!(*got == [0; 3] || got.iter().all(|&g| g != 0) || (note == past && whole == 0));
+                        let groups = written[0] * written[1] * written[2];
+                        assert!(groups == 0 || c.0[0] <= 65535 || (c.0[1] != 0 && c.0[2] != 0), "{:?} runs {groups}", c.0);
+                        want[note] += u32::from(note != 0);
+                        want[0] += groups * 128;
+                        ran += u32::from(groups != 0);
+                        largest = largest.max(groups * 128);
+                        left += u32::from(note == past);
+                        // The diagnostics of what was asked, as before.
+                        let asked_x = if note == 8 { 0 } else { c.0[0] };
+                        want[1] = want[1].max(asked_x);
+                        want[2] += asked_x.min(1 << 24);
+                    }
+                    for ((_, kept), got) in zero_x.iter().zip(&out[cases.len()..]) {
+                        assert_eq!(*got, if whole != 0 { [0; 3] } else { *kept }, "fold {fold} flags {flags:#x}");
+                    }
+                    want[CLAMP_ZERO_AT + 2] = zero_x.len() as u32;
+                    // The tally: mesh dispatches' records, largest, work.
+                    (want[CLAMP_TALLY_AT + 2], want[CLAMP_TALLY_AT + 5], want[CLAMP_TALLY_AT + 8]) = (ran, largest, want[0]);
+                    assert_eq!(shared_words(&budget), want[..CLAMP_ALL_WORDS], "fold {fold} flags {flags:#x}");
+                    // The word of a 0 in y or z beside an x: the records
+                    // past 65,535 alone, and those unless ahead.
+                    assert_eq!(budget[past], left);
+                    assert_eq!(left, if flags & 2 != 0 { 0 } else if flags & CLAMP_STRICT != 0 { 4 } else { 6 });
+                    assert_eq!(budget[CLAMP_ALL_WORDS..], [0; 64 - CLAMP_ALL_WORDS]);
+                }
+            }
+        }
+        // The same records in today's clamps, the launch guard's bit set:
+        // each with a 0 in y or z beside its x is written (0, 0, 0), and
+        // the new word stays 0.
+        for (module, fold) in &clamp_modules(false) {
+            let (out, budget) = run_records(module, *fold, 10, &[[40, 0, 0], [40, 0, 5], [70000, 0, 0], [40, 1, 1]], CLAMP_WHOLE);
+            assert_eq!(out, [[0; 3], [0; 3], [0; 3], [40, 1, 1]]);
+            assert_eq!((budget[CLAMP_ZERO_AT + 3], budget[CLAMP_MESH_X_AT], budget[0]), (3, 0, 40 * 128));
+        }
+    }
+
+    /// Words a mesh rule is tried on: many zeros and ones, the bounds and
+    /// the words past them, small counts, any 32 bits.
+    fn mesh_word(seed: u64, at: u32) -> u32 {
+        const KEPT: [u32; 14] = [0, 0, 0, 1, 1, 2, 5, 65535, 65536, 70000, 1 << 22, (1 << 22) + 1, 1 << 26, u32::MAX];
+        let mut h = (seed ^ u64::from(at).wrapping_mul(0x9E37_79B9_7F4A_7C15)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        h ^= h >> 31;
+        h = h.wrapping_mul(0x94D0_49BB_1331_11EB);
+        h ^= h >> 29;
+        match h % 8 {
+            0..=2 => KEPT[(h >> 8) as usize % KEPT.len()],
+            3..=5 => ((h >> 8) % 3) as u32,
+            6 => ((h >> 8) % 3000) as u32,
+            _ => (h >> 32) as u32,
+        }
+    }
+
+    /// One dispatch of `module` over the records of `table` (as a fold's:
+    /// first source word, first slot word, kind, words; a plain clamp takes
+    /// `plain`, its one kind and its records' words, the records one after
+    /// the other from word 0) reading `src`, from a budget with `spent`
+    /// charged, waves in thread order: the budget's words and the slots.
+    fn run_table(module: &super::super::bitcode::Module, plain: Option<(u32, u32)>, table: &[u32], src: &dyn Fn(u32) -> u32, flags: u32, spent: u32) -> ([u32; 64], Vec<u32>) {
+        let records = (table.len() / 4) as u32;
+        // A plain clamp's count view is the source records (no count's bit).
+        let count = |at: u32| if plain.is_some() { src(at) } else { table[at as usize] };
+        let mut dst = vec![0xA5A5_0000; table.len() * 2 + 64];
+        let mut budget = [0; 64];
+        budget[0] = spent;
+        let constants = match plain {
+            Some((kind, words)) => [kind, 4 * words, records, 0, flags, 0, 0, 0],
+            None => [0, 0, records, 0, flags | CLAMP_FOLD, 0, 0, 0],
+        };
+        let mut bound = Bound {
+            constants,
+            src,
+            count: &count,
+            dst: &mut dst,
+            budget: &mut budget,
+            base: 0,
+            wave: 0,
+            charged: Vec::new(),
+            meddle: (Vec::new(), 0, 0),
+            at_read: false,
+            retried: 0,
+        };
+        for w in 0..records.div_ceil(64) * 2 {
+            (bound.base, bound.wave) = (w * CLAMP_WAVE_LANES, w as usize);
+            Wave::new(module, CLAMP_WAVE_LANES as usize).run(module, &mut bound);
+        }
+        (budget, dst)
+    }
+
+    /// The clamps of [`clamp_mesh_x_cs`] are today's clamps but for the
+    /// rule. Over records of every kind with words past every bound, with
+    /// every flag the host sets (a count's and the tally's aside, strict
+    /// on and off), budgets of 2^27, 2^28 and 2^31 spent to every degree:
+    ///
+    /// - draw and dispatch records alone (a plain clamp's list of one
+    ///   kind): the slots and every budget word are those of today's clamp
+    ///   over the same records, and the new word stays 0;
+    /// - any records (mesh ones too, alone or folded among the others):
+    ///   the slots, the budget, the tally and the notes are those of
+    ///   today's clamp over the records with each mesh record of an x from
+    ///   1 to 65,535 and a 0 in y or z rewritten (x, 1, 1), that is, such
+    ///   a record is clamped, charged and left empty by a spent budget
+    ///   exactly as an (x, 1, 1) record is today; only its note differs:
+    ///   the new word counts each one. A mesh record of more than 65,535
+    ///   groups beside a 0 in y or z is today's, word for word.
+    #[test]
+    fn the_x_alone_clamps_are_the_clamps_but_for_those_mesh_records() {
+        let (ours, theirs) = (clamp_modules(true), clamp_modules(false));
+        let mut dice = 0x00E5_4A11u64;
+        let mut roll = |n: u64| {
+            dice ^= dice << 13;
+            dice ^= dice >> 7;
+            dice ^= dice << 17;
+            dice % n
+        };
+        let (mut changed_all, mut past_all, mut unchanged_kinds, mut differed, mut emptied) = (0, 0, 0, 0, 0);
+        for case in 0..120u64 {
+            let records = [1, 2, 31, 32, 33, 64, 65, 100, 129][roll(9) as usize];
+            let seed = case * 6151 + 5;
+            let mut flags = 0;
+            for bit in [2, CLAMP_POOL, CLAMP_STRICT, CLAMP_TALLY, CLAMP_WHOLE] {
+                if roll(2) == 0 {
+                    flags |= bit;
+                }
+            }
+            let power = [0, 28, 31][roll(3) as usize];
+            flags |= power << CLAMP_BUDGET_SHIFT;
+            let full: u32 = 1 << if power == 0 { CLAMP_BUDGET_POWER } else { power };
+            let spent = [0, 0, 0, full / 2, full - (1 << 23), full - 5000, full][roll(7) as usize];
+            for ((module, fold), (reference, _)) in ours.iter().zip(&theirs) {
+                // A fold's table of every kind; a plain clamp's one kind.
+                let kinds: &[Option<(u32, u32)>] = if *fold { &[None] } else { &[Some((0, 4)), Some((1, 5)), Some((2, 3)), Some((10, 3)), Some((10, 4))] };
+                for &plain in kinds {
+                    let table = match plain {
+                        Some((kind, words)) => (0..records).flat_map(|n| [words * n, words * n, kind, words]).collect(),
+                        None => fold_case(seed, records),
+                    };
+                    let src = |at: u32| mesh_word(seed, at);
+                    // The mesh records the rule changes, and the same
+                    // records with those rewritten (x, 1, 1).
+                    let mut rewritten = std::collections::HashMap::new();
+                    // (Within 65,535 none is left empty as unfilled.)
+                    let (mut changed, mut past) = (0, 0);
+                    for record in table.chunks(4) {
+                        let (first, kind) = (record[0], record[2]);
+                        let [x, y, z] = [0, 1, 2].map(|k| src(first + k));
+                        if kind > 2 && x != 0 && (y == 0 || z == 0) {
+                            if x <= 65535 {
+                                rewritten.insert(first + 1, 1);
+                                rewritten.insert(first + 2, 1);
+                                changed += 1;
+                            } else {
+                                past += 1;
+                            }
+                        }
+                    }
+                    let as_x11 = |at: u32| rewritten.get(&at).copied().unwrap_or_else(|| src(at));
+                    let (got, got_dst) = run_table(module, plain, &table, &src, flags, spent);
+                    let (was, was_dst) = run_table(reference, plain, &table, &src, flags, spent);
+                    let (mut want, want_dst) = run_table(reference, plain, &table, &as_x11, flags, spent);
+                    assert_eq!(want[CLAMP_MESH_X_AT], 0);
+                    assert_eq!(was[CLAMP_MESH_X_AT], 0);
+                    want[CLAMP_MESH_X_AT] = changed;
+                    let said = format!("case {case} fold {fold} plain {plain:?} flags {flags:#x} spent {spent}");
+                    assert_eq!(got, want, "{said}");
+                    assert!(got_dst == want_dst, "{said}: slot words differ");
+                    assert!(got[0] <= full.max(spent), "{said}");
+                    if changed == 0 {
+                        // Nothing for the rule: today's clamp, word for word.
+                        assert_eq!(got, was, "{said}");
+                        assert!(got_dst == was_dst, "{said}: slot words differ");
+                    }
+                    if matches!(plain, Some((0..=2, _))) {
+                        assert_eq!((changed, got[CLAMP_MESH_X_AT]), (0, 0), "{said}");
+                        unchanged_kinds += 1;
+                    }
+                    differed += u32::from(got_dst != was_dst);
+                    changed_all += changed;
+                    past_all += past;
+                    emptied += got[CLAMP_WORDS - 1];
+                }
+            }
+        }
+        // The cases hold many records the rule changed, many past 65,535
+        // beside a 0 that it left as they were, lists it left as they were,
+        // lists whose slots it changed and records a spent budget left empty.
+        assert!(
+            changed_all > 2000 && past_all > 200 && unchanged_kinds > 500 && differed > 300 && emptied > 500,
+            "{changed_all} {past_all} {unchanged_kinds} {differed} {emptied}"
+        );
+    }
+
+    /// The clamps of [`clamp_mesh_x_cs`] are programs of their own with the
+    /// clamps' bindings, group size and wave size; the clamps without the
+    /// rule are other programs, as they were.
+    #[test]
+    fn the_x_alone_clamps_are_programs_of_their_own() {
+        for (fold, wave) in [(false, false), (true, false), (true, true)] {
+            let (ours, theirs) = (clamp_mesh_x_cs(fold, wave), clamp_for(fold, wave));
+            the_clamp_has_root_views(&ours);
+            assert_ne!(ours, theirs);
+            assert!(ours.len() > theirs.len());
+            assert_eq!(sfi0(&ours), sfi0(&theirs));
+            let psv = |cs: &[u8]| parts(cs).part(FourCC::PSV0).unwrap().data.to_vec();
+            assert_eq!(psv(&ours), psv(&theirs));
+        }
+        // Its word is one no other count uses, inside the words the host
+        // zeroes and reads back.
+        assert_eq!(CLAMP_MESH_X_AT, 15);
+        assert!(!(3..CLAMP_WORDS).contains(&CLAMP_MESH_X_AT) && !(CLAMP_ZERO_AT..CLAMP_ALL_WORDS).contains(&CLAMP_MESH_X_AT));
+    }
+
+    /// The six clamps of [`clamp_wide_cs`] a rule is checked on (plain,
+    /// folded, folded charging once a wave, each before and after the
+    /// module's clean-up; with `mesh_x` those that also have the mesh
+    /// records' rule), in the order of [`clamp_modules`]. Each with whether
+    /// it folds.
+    fn wide_modules(mesh_x: bool) -> Vec<(super::super::bitcode::Module, bool)> {
+        let mut modules = Vec::new();
+        for (fold, wave) in [(false, false), (true, false), (true, true)] {
+            modules.push((clamp_shader_with(fold, wave, mesh_x, true).m, fold));
+            let mut cleaned = clamp_shader_with(fold, wave, mesh_x, true).m;
+            cleaned.optimise(super::super::shader_opt() & super::super::bitcode::opt::MODULE);
+            modules.push((cleaned, fold));
+        }
+        modules
+    }
+
+    /// `VICTORY_DISPATCH_SPLIT`: every clamp of [`clamp_wide_cs`] writes a
+    /// dispatch record of one row (1 in y and in z) of 65,536 to 2^20
+    /// groups as asked, counts it in [`CLAMP_WIDE_AT`] and nowhere else,
+    /// and charges it 64 a group. Past 2^20 groups the row is cut to
+    /// 65,535 as before, and strict, past 2^22, left empty as before; a
+    /// record with another count in y or z is bounded to 65,535 a
+    /// dimension and 2^20 groups in all as before; a zero count beside one
+    /// that is not is counted and, with [`CLAMP_WHOLE`], written wholly
+    /// empty as before. Strict on and off, ahead or not, the launch
+    /// guard's bit set or not, with the mesh records' rule and without.
+    /// The budget still leaves the records it has no room for empty.
+    #[test]
+    fn one_row_dispatches_run_whole() {
+        const FAR: u32 = (1 << 22) + 1;
+        const MOST: u32 = CLAMP_WIDE_MOST;
+        let at = CLAMP_WIDE_AT;
+        // Asked; then (written, note word) not strict, and strict.
+        type Rule = ([u32; 3], usize);
+        let both = |written: [u32; 3], note: usize| ((written, note), (written, note));
+        let cases: Vec<([u32; 3], (Rule, Rule))> = vec![
+            ([0, 0, 0], both([0; 3], 0)),
+            ([40, 1, 1], both([40, 1, 1], 0)),
+            ([65535, 1, 1], both([65535, 1, 1], 0)),
+            ([65536, 1, 1], both([65536, 1, 1], at)),
+            ([67440, 1, 1], both([67440, 1, 1], at)),
+            ([86544, 1, 1], both([86544, 1, 1], at)),
+            ([115_200, 1, 1], both([115_200, 1, 1], at)),
+            ([MOST, 1, 1], both([MOST, 1, 1], at)),
+            ([MOST + 1, 1, 1], both([65535, 1, 1], 6)),
+            ([1 << 22, 1, 1], both([65535, 1, 1], 6)),
+            ([FAR, 1, 1], (([65535, 1, 1], 6), ([0; 3], 6))),
+            ([u32::MAX, 1, 1], (([65535, 1, 1], 6), ([0; 3], 6))),
+            ([70000, 2, 1], both([65535, 2, 1], 6)),
+            ([70000, 1, 2], both([65535, 1, 2], 6)),
+            ([70000, 16, 1], both([65535, 16, 1], 6)),
+            ([70000, 17, 1], both([0; 3], 7)),
+            ([1, 70000, 1], both([1, 65535, 1], 6)),
+            ([1, 1, 70000], both([1, 1, 65535], 6)),
+            ([7, 2, 1], both([7, 2, 1], 0)),
+            ([u32::MAX; 3], (([0; 3], 7), ([0; 3], 7))),
+        ];
+        // A zero count beside one that is not: its counts as bounded (with
+        // the launch guard's bit (0, 0, 0)) and its word, as before.
+        let zeros: [([u32; 3], [u32; 3], usize); 5] = [
+            ([70000, 0, 1], [65535, 0, 1], 1),
+            ([70000, 1, 0], [65535, 1, 0], 1),
+            ([70000, 0, 0], [65535, 0, 0], 1),
+            ([0, 1, 1], [0, 1, 1], 0),
+            ([0, 70000, 1], [0, 65535, 1], 0),
+        ];
+        let rows = cases.iter().filter(|c| c.1.0.1 == at).count() as u32;
+        assert_eq!(rows, 5);
+        for mesh_x in [false, true] {
+            for (module, fold) in &wide_modules(mesh_x) {
+                for flags in [0, CLAMP_STRICT, 2, 2 | CLAMP_STRICT, 2 | CLAMP_POOL] {
+                    for whole in [0, CLAMP_WHOLE] {
+                        let flags = flags | whole | CLAMP_TALLY | (31 << CLAMP_BUDGET_SHIFT);
+                        let said = format!("mesh_x {mesh_x} fold {fold} flags {flags:#x}");
+                        let mut asked: Vec<[u32; 3]> = cases.iter().map(|c| c.0).collect();
+                        asked.extend(zeros.iter().map(|z| z.0));
+                        let (out, budget) = run_records(module, *fold, 2, &asked, flags);
+                        let mut want = [0u32; 64];
+                        let (mut ran, mut largest) = (0, 0);
+                        for ((asked, rule), got) in cases.iter().zip(&out) {
+                            let (written, note) = if flags & CLAMP_STRICT != 0 { rule.1 } else { rule.0 };
+                            assert_eq!(*got, written, "{said} {asked:?}");
+                            // A row is run as asked or not at all.
+                            assert!(note != at || *got == *asked, "{said} {asked:?}");
+                            let cost = written[0] * written[1] * written[2] * 64;
+                            want[note] += u32::from(note != 0);
+                            want[0] += cost;
+                            ran += u32::from(cost != 0);
+                            largest = largest.max(cost);
+                        }
+                        for ((asked, kept, word), got) in zeros.iter().zip(&out[cases.len()..]) {
+                            assert_eq!(*got, if whole != 0 { [0; 3] } else { *kept }, "{said} {asked:?}");
+                            want[CLAMP_ZERO_AT + word] += 1;
+                        }
+                        // The tally: dispatches' records, largest, work.
+                        (want[CLAMP_TALLY_AT + 1], want[CLAMP_TALLY_AT + 4], want[CLAMP_TALLY_AT + 7]) = (ran, largest, want[0]);
+                        assert_eq!(largest, MOST * 64);
+                        assert_eq!(shared_words(&budget), want[..CLAMP_ALL_WORDS], "{said}");
+                        assert_eq!(budget[at], rows, "{said}");
+                        assert_eq!(budget[at + 1..], [0; 64 - CLAMP_WIDE_AT - 1], "{said}");
+                    }
+                }
+            }
+            // The same records in the clamps without the rule: each row is
+            // cut to 65,535 groups and counted as cut, and the word stays 0.
+            for (module, fold) in &clamp_modules(mesh_x) {
+                let asked = [[65536, 1, 1], [67440, 1, 1], [MOST, 1, 1], [40, 1, 1]];
+                let (out, budget) = run_records(module, *fold, 2, &asked, CLAMP_WHOLE);
+                assert_eq!(out, [[65535, 1, 1], [65535, 1, 1], [65535, 1, 1], [40, 1, 1]], "fold {fold}");
+                assert_eq!((budget[6], budget[at], budget[0]), (3, 0, (3 * 65535 + 40) * 64), "fold {fold}");
+            }
+            // The budget holds: rows of 2^20 groups charge 2^26 each, so a
+            // list's default budget (2^27) runs two of them and leaves the
+            // others empty, counted as left empty; a mesh record of the
+            // same counts is no dispatch's row.
+            for (module, fold) in &wide_modules(mesh_x) {
+                let (out, budget) = run_records(module, *fold, 2, &[[MOST, 1, 1]; 20], CLAMP_WHOLE);
+                assert_eq!(out.iter().filter(|g| **g == [MOST, 1, 1]).count(), 2, "fold {fold}");
+                assert_eq!(out.iter().filter(|g| **g == [0; 3]).count(), 18, "fold {fold}");
+                assert_eq!((budget[0], budget[CLAMP_WORDS - 1], budget[at]), (1 << 27, 18, 20), "fold {fold}");
+                let (out, budget) = run_records(module, *fold, 10, &[[67440, 1, 1], [MOST, 1, 1]], CLAMP_WHOLE);
+                assert_eq!(out, [[65535, 1, 1]; 2], "fold {fold}");
+                assert_eq!((budget[9], budget[at]), (2, 0), "fold {fold}");
+                // A draw of the same words is a draw.
+                let (out, budget) = run_records(module, *fold, 0, &[[67440, 1, 1]], CLAMP_WHOLE);
+                assert_eq!((out, budget[0], budget[at]), (vec![[67440, 1, 1]], 67440, 0), "fold {fold}");
+            }
+        }
+    }
+
+    /// Words the rows' rule is tried on: many ones (a row's y and z),
+    /// counts on each side of 65,535 and of 2^20, the strict bound, small
+    /// counts, any 32 bits.
+    fn row_word(seed: u64, at: u32) -> u32 {
+        const WIDE: [u32; 16] = [
+            65536, 67440, 86544, 115_200, 1 << 20, 70000, 100_000, 262_144, 65535, (1 << 20) + 1, 1 << 22, (1 << 22) + 1,
+            u32::MAX, 0, 2, 16,
+        ];
+        let mut h = (seed ^ u64::from(at).wrapping_mul(0x9E37_79B9_7F4A_7C15)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        h ^= h >> 31;
+        h = h.wrapping_mul(0x94D0_49BB_1331_11EB);
+        h ^= h >> 29;
+        match h % 16 {
+            0..=7 => 1,
+            8..=12 => WIDE[(h >> 8) as usize % WIDE.len()],
+            13..=14 => ((h >> 8) % 3000) as u32,
+            _ => (h >> 32) as u32,
+        }
+    }
+
+    /// The clamps of [`clamp_wide_cs`] are the clamps they are made from
+    /// (today's, and those with the mesh records' rule) but for the rows.
+    /// Over records of every kind, with every flag the host sets (a
+    /// count's aside), strict on and off:
+    ///
+    /// - a list with no dispatch record of one row of 65,536 to 2^20
+    ///   groups (any draw or mesh list among them), budgets of 2^27, 2^28
+    ///   and 2^31 spent to every degree: the slots and every budget word
+    ///   are those of the clamp without the rule, and the new word is 0;
+    /// - a list with such rows and room for all it asks (a budget of 2^31,
+    ///   at most 16 records): every other record's slot is what the clamp
+    ///   without the rule writes, each row's is (x, 1, 1) where that
+    ///   clamp writes (65535, 1, 1); the charge and the tally's work grow
+    ///   by 64 for each group no longer cut, the tally's largest is the
+    ///   largest row's if larger, the rows are counted in the new word in
+    ///   place of 'dispatches cut', and every other word is the same;
+    /// - any list: never more charged than the budget, and each row's
+    ///   slot is (x, 1, 1) or, a spent budget, (0, 0, 0).
+    #[test]
+    fn the_wide_clamps_are_the_clamps_but_for_those_rows() {
+        let mut dice = 0x0D15_9A7Cu64;
+        let mut roll = |n: u64| {
+            dice ^= dice << 13;
+            dice ^= dice >> 7;
+            dice ^= dice << 17;
+            dice % n
+        };
+        let (mut rows_all, mut without, mut roomy, mut emptied, mut tallied) = (0, 0, 0, 0, 0);
+        for mesh_x in [false, true] {
+            let (ours, theirs) = (wide_modules(mesh_x), clamp_modules(mesh_x));
+            for case in 0..160u64 {
+                // Even cases have room for all they ask.
+                let room = case % 2 == 0;
+                let records = if room { [2, 8, 16, 16][roll(4) as usize] } else { [1, 2, 31, 32, 33, 64, 65, 100, 129][roll(9) as usize] };
+                let seed = case * 7919 + 3;
+                let mut flags = 0;
+                for bit in [2, CLAMP_POOL, CLAMP_STRICT, CLAMP_TALLY, CLAMP_WHOLE] {
+                    if roll(2) == 0 {
+                        flags |= bit;
+                    }
+                }
+                let power = if room { 31 } else { [0, 28, 31][roll(3) as usize] };
+                flags |= power << CLAMP_BUDGET_SHIFT;
+                let full: u32 = 1 << if power == 0 { CLAMP_BUDGET_POWER } else { power };
+                let spent = if room { 0 } else { [0, 0, 0, full / 2, full - (1 << 23), full - 5000, full][roll(7) as usize] };
+                for ((module, fold), (reference, _)) in ours.iter().zip(&theirs) {
+                    let kinds: &[Option<(u32, u32)>] = if *fold { &[None] } else { &[Some((0, 4)), Some((1, 5)), Some((2, 3)), Some((2, 4)), Some((10, 3))] };
+                    for &plain in kinds {
+                        let table: Vec<u32> = match plain {
+                            Some((kind, words)) => (0..records).flat_map(|n| [words * n, words * n, kind, words]).collect(),
+                            None => fold_case(seed, records),
+                        };
+                        let src = |at: u32| row_word(seed, at);
+                        // The rows: where their slots are, and what they ask.
+                        let rows: Vec<(usize, u32)> = table
+                            .chunks(4)
+                            .filter_map(|record| {
+                                let [x, y, z] = [0, 1, 2].map(|k| src(record[0] + k));
+                                (record[2] == 2 && y == 1 && z == 1 && x > 65535 && x <= CLAMP_WIDE_MOST).then_some((record[1] as usize, x))
+                            })
+                            .collect();
+                        let (got, got_dst) = run_table(module, plain, &table, &src, flags, spent);
+                        let (was, was_dst) = run_table(reference, plain, &table, &src, flags, spent);
+                        let said = format!("mesh_x {mesh_x} case {case} fold {fold} plain {plain:?} flags {flags:#x} spent {spent}");
+                        assert_eq!(was[CLAMP_WIDE_AT], 0, "{said}");
+                        assert!(got[0] <= full.max(spent), "{said}");
+                        assert_eq!(got[CLAMP_WIDE_AT], rows.len() as u32, "{said}");
+                        for &(slot, x) in &rows {
+                            let written = &got_dst[slot..slot + 3];
+                            assert!(written == [x, 1, 1] || written == [0, 0, 0], "{said}: a row written {written:?}");
+                        }
+                        if rows.is_empty() {
+                            assert_eq!(got, was, "{said}");
+                            assert!(got_dst == was_dst, "{said}: slot words differ");
+                            without += 1;
+                        } else if room {
+                            let (mut want, mut want_dst) = (was, was_dst);
+                            let more: u32 = rows.iter().map(|&(_, x)| (x - 65535) * 64).sum();
+                            for &(slot, x) in &rows {
+                                assert_eq!(want_dst[slot..slot + 3], [65535, 1, 1], "{said}");
+                                want_dst[slot] = x;
+                            }
+                            want[0] += more;
+                            want[6] -= rows.len() as u32;
+                            want[CLAMP_WIDE_AT] = rows.len() as u32;
+                            if flags & CLAMP_TALLY != 0 {
+                                let largest = rows.iter().map(|&(_, x)| x * 64).max().unwrap();
+                                want[CLAMP_TALLY_AT + 4] = want[CLAMP_TALLY_AT + 4].max(largest);
+                                want[CLAMP_TALLY_AT + 7] += more;
+                                tallied += 1;
+                            }
+                            assert_eq!(got, want, "{said}");
+                            assert!(got_dst == want_dst, "{said}: slot words differ");
+                            assert_eq!(got[CLAMP_WORDS - 1], 0, "{said}");
+                            roomy += 1;
+                        }
+                        rows_all += rows.len();
+                        emptied += got[CLAMP_WORDS - 1];
+                    }
+                }
+            }
+        }
+        // The cases hold many rows, lists with room for theirs (some
+        // tallied), lists without a row and records a spent budget left
+        // empty.
+        assert!(
+            rows_all > 1000 && roomy > 200 && tallied > 50 && without > 1000 && emptied > 500,
+            "{rows_all} {roomy} {tallied} {without} {emptied}"
+        );
+    }
+
+    /// The clamps of [`clamp_wide_cs`] are programs of their own with the
+    /// clamps' bindings, group size and wave size; the clamps without the
+    /// rule are other programs, as they were.
+    #[test]
+    fn the_wide_clamps_are_programs_of_their_own() {
+        for mesh_x in [false, true] {
+            for (fold, wave) in [(false, false), (true, false), (true, true)] {
+                let ours = clamp_wide_cs(fold, wave, mesh_x);
+                let theirs = if mesh_x { clamp_mesh_x_cs(fold, wave) } else { clamp_for(fold, wave) };
+                the_clamp_has_root_views(&ours);
+                assert_ne!(ours, theirs);
+                assert!(ours.len() > theirs.len());
+                assert_eq!(sfi0(&ours), sfi0(&theirs));
+                let psv = |cs: &[u8]| parts(cs).part(FourCC::PSV0).unwrap().data.to_vec();
+                assert_eq!(psv(&ours), psv(&theirs));
+            }
+            assert_ne!(clamp_wide_cs(false, false, mesh_x), clamp_wide_cs(false, false, !mesh_x));
+        }
+        // Its word is the first past those every clamp writes, inside the
+        // budget buffer; its bound is the clamps' bound of a dispatch's
+        // groups in all, under the strict rule's 2^22.
+        assert_eq!((CLAMP_WIDE_AT, CLAMP_ALL_WORDS), (31, 31));
+        assert_eq!(CLAMP_WIDE_MOST, 1 << 20);
+        assert!(CLAMP_WIDE_NOTE.contains("run whole"));
+    }
+
     fn the_clamp_has_root_views(cs: &[u8]) {
         assert_eq!(program(cs), [0x66, 0, 5, 0]);
         let psv = parts(cs).part(FourCC::PSV0).unwrap().data;
@@ -3757,7 +5175,11 @@ mod tests {
     #[test]
     fn the_bounce_passes_are_compute_shaders_with_a_root_uav() {
         let space = super::super::ROOT_CBV_SPACE;
-        for (cs, threads) in [(ambient_gi_gather_cs(), [16u8, 9, 1]), (ambient_gi_apply_cs(), [8, 8, 1])] {
+        for (cs, threads) in [
+            (ambient_gi_gather_cs(), [16u8, 9, 1]),
+            (ambient_gi_gather_follow_cs(), [16, 9, 1]),
+            (ambient_gi_apply_cs(), [8, 8, 1]),
+        ] {
             assert_eq!(program(&cs), [0x66, 0, 5, 0]);
             let psv = parts(&cs).part(FourCC::PSV0).unwrap().data;
             let want: Vec<u8> = threads.iter().flat_map(|&t| [t, 0, 0, 0]).collect();
@@ -3994,6 +5416,126 @@ mod tests {
         assert!((level(r) / level(COLOUR) - 1.0).abs() < 0.03, "{r:?}");
     }
 
+    /// Without `VICTORY_AMBIENT_GI_FOLLOW` the gather is the pass it was
+    /// before the rule, byte for byte (its length and FNV-1a, taken at
+    /// e7a0e65b); the follow form is another program, the same every time.
+    #[test]
+    fn the_plain_gather_is_as_before_the_follow_rule() {
+        let fnv = |bytes: &[u8]| bytes.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, &b| (h ^ u64::from(b)).wrapping_mul(0x100_0000_01b3));
+        let plain = ambient_gi_gather_cs();
+        assert_eq!((plain.len(), fnv(&plain)), (22112, 0x3c39_838f_d550_bc85));
+        let follow = ambient_gi_gather_follow_cs();
+        assert_ne!(plain, follow);
+        assert_eq!(follow, ambient_gi_gather_follow_cs());
+        assert_eq!(GI_NEAR.iter().flatten().sum::<u32>(), 16);
+        assert_eq!(GI_LDS_FOLLOW, 290 + 432);
+    }
+
+    /// A picture no brighter than the room the constant was chosen for
+    /// keeps the light it had, region for region; a picture of one bright
+    /// colour is lit by it up to the most, at the screen's edges and
+    /// corners as in the middle.
+    #[test]
+    fn a_dim_room_keeps_its_light_and_a_bright_picture_is_held() {
+        for room in [[0.0f32; 3], [0.05, 0.04, 0.03], [0.3; 3], [1.1, 0.9, 0.2]] {
+            assert_eq!(gi_regions_follow(flat(room), 240, 135, COLOUR, 0.5, 8.0), gi_regions(flat(room), 240, 135, COLOUR), "{room:?}");
+        }
+        assert_eq!(gi_regions_follow(flat([f32::NAN; 3]), 240, 135, COLOUR, 0.5, 8.0), vec![COLOUR; 144]);
+        // Half of 4 is 2 everywhere: above the constant, below the most.
+        assert_eq!(gi_regions_follow(flat([4.0; 3]), 240, 135, COLOUR, 0.5, 8.0), vec![[2.0; 3]; 144]);
+        for bright in [[10.0f32; 3], [f32::INFINITY; 3], [50000.0, 48000.0, 40000.0]] {
+            assert_eq!(gi_regions_follow(flat(bright), 240, 135, COLOUR, 0.5, 8.0), vec![COLOUR.map(|c| 8.0 * c); 144], "{bright:?}");
+        }
+    }
+
+    /// The diner's view of the shop front: a sunlit wall over a shaded
+    /// front, behind a dark window frame. The plain estimate leaves the
+    /// shade within half as much again of the constant; with the rule the
+    /// shade takes the sunlit wall's light, in its colour, no region gets
+    /// less than it had, and none more than the most.
+    #[test]
+    fn the_shade_beside_a_sunlit_wall_is_lit_by_the_wall() {
+        let sun = [16.4f32, 13.8, 9.1];
+        // 240x135: region (x / 15, y / 15). The wall: rows 1-2 and 5; the
+        // shaded front: rows 3-4, columns 8-12; the diner around: dark.
+        let scene = |x: u32, y: u32| {
+            let (cx, cy) = (x / 15, y / 15);
+            if !(6..14).contains(&cx) {
+                [0.02, 0.02, 0.03]
+            } else if cy == 1 || cy == 2 || cy == 5 {
+                sun
+            } else if (3..5).contains(&cy) && (8..13).contains(&cx) {
+                [0.24, 0.28, 0.38]
+            } else {
+                [0.3; 3]
+            }
+        };
+        let plain = gi_regions(scene, 240, 135, COLOUR);
+        let follow = gi_regions_follow(scene, 240, 135, COLOUR, 0.5, 8.0);
+        for (n, (a, b)) in plain.iter().zip(&follow).enumerate() {
+            for ch in 0..3 {
+                assert!(b[ch] >= a[ch] && b[ch] <= 8.0 * COLOUR[ch] && b[ch].is_finite(), "{n}: {a:?} {b:?}");
+            }
+        }
+        // The shaded front's regions under the wall (row 3) and over the
+        // lower wall (row 4): the plain light at most the cap; the rule's
+        // the wall's share of what is near, half of it (more than twice
+        // the plain light), warm as the wall.
+        for at in [16 * 3 + 10, 16 * 4 + 10] {
+            assert!(level(plain[at]) <= GI_CAP * level(COLOUR) * 1.000_001, "{:?}", plain[at]);
+            // Near it: a row of the wall (4 of 16 parts) and the shade.
+            let near: [f32; 3] = std::array::from_fn(|ch| (4.0 * sun[ch] + 12.0 * [0.24, 0.28, 0.38][ch]) / 16.0);
+            for ch in 0..3 {
+                assert!((follow[at][ch] / (0.5 * near[ch]) - 1.0).abs() < 1e-5, "{at}: {:?}", follow[at]);
+            }
+            assert!(level(follow[at]) > 2.0 * level(plain[at]), "{:?} {:?}", follow[at], plain[at]);
+            assert!(follow[at][0] / follow[at][2] > 1.5);
+        }
+        // Far from the wall, in the dark diner, nothing changes.
+        assert_eq!(follow[16 * 4 + 1], plain[16 * 4 + 1]);
+        assert_eq!(follow[16 * 8 + 15], plain[16 * 8 + 15]);
+    }
+
+    /// Fed back on itself (each frame's history is the surfaces' colour
+    /// times the light they got, the sun's on one wall added), the light
+    /// settles: to less than the sum of every bounce at the gain, never
+    /// past the most, even with a gain and surfaces that would grow it
+    /// without end.
+    #[test]
+    fn the_follow_light_fed_back_settles_under_the_most() {
+        let surface = [0.7f32, 0.6, 0.45];
+        for (gain, grows) in [(0.5f32, false), (2.0, true)] {
+            let mut light = vec![COLOUR; 144];
+            let mut last = light.clone();
+            for _ in 0..200 {
+                let lit = light.clone();
+                let history = move |x: u32, y: u32| {
+                    let (cx, cy) = (x * 16 / 320, y * 9 / 180);
+                    let direct = if cy < 3 && cx > 9 { 20.0 } else { 0.0 };
+                    std::array::from_fn(|n| surface[n] * (direct + lit[(cy * 16 + cx) as usize][n]))
+                };
+                last = light;
+                light = gi_regions_follow(history, 320, 180, COLOUR, gain, 8.0);
+            }
+            for (a, b) in light.iter().zip(&last) {
+                for n in 0..3 {
+                    assert!(a[n].is_finite() && a[n] <= 8.0 * COLOUR[n] && (a[n] - b[n]).abs() <= 1e-3 * a[n], "{gain}: {a:?} {b:?}");
+                }
+            }
+            // The sunlit corner's light: the most where the gain would
+            // grow it; else under every bounce of the wall's own light.
+            let corner = light[15];
+            if grows {
+                assert_eq!(corner, COLOUR.map(|c| 8.0 * c));
+            } else {
+                for n in 0..3 {
+                    let every = gain * surface[n] * 20.0 / (1.0 - gain * surface[n]);
+                    assert!(corner[n] > COLOUR[n] * GI_CAP && corner[n] <= every * 1.001, "{corner:?} {every}");
+                }
+            }
+        }
+    }
+
     /// The texels take a region's light at its centre and blend smoothly
     /// to the next, held at the edges; the points stay inside the image.
     #[test]
@@ -4077,6 +5619,158 @@ mod tests {
         }
     }
 
+    /// The card indices pass: 64 threads, its constants, the raw SRV of the
+    /// title's indices and the raw UAVs of the checked indices and the
+    /// counters at their root parameters' registers; three loads and the
+    /// store in the triangle's block, the count's add in a block of its own.
+    #[test]
+    fn the_card_indices_pass_is_a_compute_shader_with_root_views() {
+        let cs = rt_indices_cs();
+        assert_eq!(program(&cs), [0x66, 0, 5, 0]);
+        let psv = parts(&cs).part(FourCC::PSV0).unwrap().data;
+        assert_eq!(psv[4 + 36..4 + 48], [64, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0]);
+        let kinds: Vec<(u32, u32)> = psv_bindings(&cs).iter().map(|b| (b.0, b.1)).collect();
+        let [from, out, counts] = [RT_INDICES_FROM, RT_INDICES_OUT, RT_INDICES_COUNTS].map(u32::from);
+        assert_eq!(kinds, [(2, 0), (4, from), (7, out), (7, counts)]);
+        assert_eq!(cs, rt_indices_cs(), "the same bytes every time");
+        let s = rt_indices_shader();
+        let blocks = |name: &str| -> Vec<usize> {
+            s.ops.iter().zip(&s.op_blocks).filter(|(op, _)| *op == name).map(|(_, &b)| b).collect()
+        };
+        let loads = blocks("rawBufferLoad.i32");
+        assert_eq!(loads.len(), 3);
+        assert!(loads.iter().all(|&b| b == loads[0]) && loads[0] != s.entry);
+        assert_eq!(blocks("rawBufferStore.i32"), [loads[0]]);
+        let add = blocks("atomicBinOp.i32");
+        assert_eq!(add.len(), 1);
+        assert!(add[0] != loads[0] && add[0] != s.entry);
+    }
+
+    /// The pass's indices: 16-bit ones from either half of a word (the
+    /// first 2 bytes past a boundary), 32-bit ones as they are, and a
+    /// triangle with an index at or past the vertex count made three 0s and
+    /// counted; the span read ends at the next 4-byte boundary.
+    #[test]
+    fn the_card_indices_are_checked_against_the_vertex_count() {
+        let narrow: Vec<u8> = [0xeeee_u16, 0, 1, 2, 2, 1, 3, 4, 0, 1].iter().flat_map(|v| v.to_le_bytes()).collect();
+        assert_eq!(rt_indices(&narrow, 2, false, 3, 4), (vec![0, 1, 2, 2, 1, 3, 0, 0, 0], 1));
+        assert_eq!(rt_indices(&narrow, 2, false, 3, 5), (vec![0, 1, 2, 2, 1, 3, 4, 0, 1], 0));
+        assert_eq!(rt_indices(&narrow[2..], 0, false, 2, 4), (vec![0, 1, 2, 2, 1, 3], 0));
+        let wide: Vec<u8> = [7_u32, 8, 9, 0x1_0000, 0, 1].iter().flat_map(|v| v.to_le_bytes()).collect();
+        assert_eq!(rt_indices(&wide, 0, true, 2, 10), (vec![7, 8, 9, 0, 0, 0], 1));
+        assert_eq!(rt_indices(&wide, 0, true, 2, 0x1_0001), (vec![7, 8, 9, 0x1_0000, 0, 1], 0));
+        // 9 indices of 2 bytes 2 bytes in: 20 bytes; 6 at the boundary: 12.
+        assert_eq!(rt_indices_span(2, 9, 2), 20);
+        assert_eq!(rt_indices_span(0, 6, 2), 12);
+        assert_eq!(rt_indices_span(0, 6, 4), 24);
+        assert_eq!(rt_indices_span(2, 3, 2), 8);
+        assert_eq!(narrow.len() as u64, rt_indices_span(2, 9, 2));
+    }
+
+    /// The volume cap's shader: a compute shader of 4x4x4 threads whose
+    /// bindings are the root constants and the root UAV of counters, the
+    /// volume coming from the heap; it declares wave operations and typed
+    /// loads from a UAV of several channels.
+    #[test]
+    fn the_volume_cap_is_a_compute_shader_with_a_root_uav() {
+        let cs = volume_cap_cs();
+        assert_eq!(program(&cs), [0x66, 0, 5, 0]);
+        let psv = parts(&cs).part(FourCC::PSV0).unwrap().data;
+        assert_eq!(psv[4 + 36..4 + 48], [4, 0, 0, 0, 4, 0, 0, 0, 4, 0, 0, 0]);
+        let kinds: Vec<(u32, u32)> = psv_bindings(&cs).iter().map(|b| (b.0, b.1)).collect();
+        // The constants, then the counters' raw UAV at its root parameter's
+        // register.
+        assert_eq!(kinds, [(2, 0), (7, u32::from(VOLUME_CAP_COUNTS))]);
+        let features = sfi0(&cs);
+        for (bit, what) in [(0x200_0000, "heap views"), (0x800, "typed UAV loads"), (0x4000, "wave operations")] {
+            assert_ne!(features & bit, 0, "{what}");
+        }
+        assert_eq!(cs, volume_cap_cs(), "the same bytes every time");
+    }
+
+    /// The operations the volume cap's code holds, by where they run: one
+    /// load, the two wave sums and the first-lane test before any branch
+    /// (every thread of a wave reaches them), one store in a branch of its
+    /// own, the two atomic adds in another.
+    #[test]
+    fn the_volume_cap_stores_only_in_its_branch() {
+        let s = volume_cap_shader();
+        let blocks = |name: &str| -> Vec<usize> {
+            s.ops.iter().zip(&s.op_blocks).filter(|(op, _)| *op == name).map(|(_, &b)| b).collect()
+        };
+        let entry = s.entry;
+        assert_eq!(blocks("textureLoad.f32"), [entry]);
+        assert_eq!(blocks("waveActiveOp.i32"), [entry; VOLUME_CAP_COUNTED.len()]);
+        assert_eq!(blocks("waveIsFirstLane"), [entry]);
+        assert_eq!(blocks("createHandleFromHeap"), [entry]);
+        let store = blocks("textureStore.f32");
+        assert_eq!(store.len(), 1);
+        assert_ne!(store[0], entry);
+        let adds = blocks("atomicBinOp.i32");
+        assert_eq!(adds.len(), VOLUME_CAP_COUNTED.len());
+        assert!(adds.iter().all(|&b| b == adds[0]) && adds[0] != entry && adds[0] != store[0], "{adds:?}");
+        // No float min or max (their NaN case is the driver's to fold), no
+        // other access.
+        for none in ["binary.f32", "unary.f32", "rawBufferLoad.i32", "rawBufferStore.i32", "textureLoad.i32", "textureStore.i32"] {
+            assert!(blocks(none).is_empty(), "{none}");
+        }
+    }
+
+    /// The cap on one texel: at or under it nothing is written, over it
+    /// the same hue at the cap's level.
+    #[test]
+    fn a_texel_over_the_cap_keeps_its_hue_at_the_cap() {
+        let level = |c: [f32; 3]| c[0] * AMBIENT_LUMA[0] + c[1] * AMBIENT_LUMA[1] + c[2] * AMBIENT_LUMA[2];
+        assert_eq!(volume_capped([0.0; 3], 0.9), Capped::Kept);
+        assert_eq!(volume_capped([0.5, 0.5, 0.5], 0.9), Capped::Kept);
+        // Exactly at the cap: kept (only what is over is written).
+        let at = [1.0, 1.0, 1.0];
+        assert_eq!(volume_capped(at, level(at)), Capped::Kept);
+        // A sky-blue cell 20 times over: a twentieth of each channel, and
+        // far over.
+        let sky = [8.0, 14.0, 30.0];
+        let cap = level(sky) / 20.0;
+        let Capped::Held { to: held, far } = volume_capped(sky, cap) else { panic!("held") };
+        assert!(far);
+        assert!((level(held) - cap).abs() <= cap * 1e-5, "{held:?}");
+        for n in 0..3 {
+            assert!((held[n] / sky[n] - 0.05).abs() < 1e-6, "{held:?}");
+        }
+        // A lamp's own shaft just over the cap loses only the excess, and
+        // is not far over.
+        let Capped::Held { to: shaft, far } = volume_capped([1.0, 0.9, 0.7], 0.8) else { panic!("held") };
+        assert!(!far);
+        assert!(shaft[0] > 0.85 && shaft[0] < 1.0, "{shaft:?}");
+        // Far over starts past eight times the cap.
+        let grey = |v: f32| volume_capped([v; 3], 1.0);
+        assert!(matches!(grey(7.9), Capped::Held { far: false, .. }));
+        assert!(matches!(grey(8.1), Capped::Held { far: true, .. }));
+    }
+
+    /// What is not a number: an infinity counts as the largest value the
+    /// format holds and is held like it (never infinity times nothing); a
+    /// NaN is left, and said.
+    #[test]
+    fn the_volume_cap_makes_no_nan_and_decides_none() {
+        let cap = 0.9;
+        let Capped::Held { to: held, far } = volume_capped([f32::INFINITY, 1.0, 0.0], cap) else { panic!("held") };
+        assert!(far && held.iter().all(|v| v.is_finite() && *v >= 0.0), "{held:?}");
+        assert_eq!(Capped::Held { to: held, far }, volume_capped([VOLUME_CAP_MOST, 1.0, 0.0], cap));
+        let Capped::Held { to: white, .. } = volume_capped([f32::INFINITY; 3], cap) else { panic!("held") };
+        assert!(white.iter().all(|v| (v - cap).abs() < 1e-4), "{white:?}");
+        for nan in [[f32::NAN, 0.0, 0.0], [0.0, f32::NAN, 5.0], [f32::INFINITY, 1.0, f32::NAN]] {
+            assert_eq!(volume_capped(nan, cap), Capped::NotANumber, "{nan:?}");
+        }
+        // A NaN of any payload and either sign, by its bits.
+        for bits in [0x7f80_0001u32, 0x7fc0_0000, 0xffc0_0000, 0x7fff_ffff] {
+            assert_eq!(volume_capped([0.0, f32::from_bits(bits), 0.0], cap), Capped::NotANumber, "{bits:#x}");
+        }
+        // The largest values R11G11B10 holds are numbers: held, not told
+        // for an infinity's bits.
+        let Capped::Held { to: most, .. } = volume_capped([65024.0, 65024.0, 64512.0], cap) else { panic!("held") };
+        assert!(most.iter().all(|v| v.is_finite()), "{most:?}");
+    }
+
     /// dxil-spirv (vkd3d-proton's translator) takes each shader and its
     /// SPIR-V validates, when `VICTORY_DXIL_SPIRV` names its command-line
     /// tool; else skipped.
@@ -4111,17 +5805,25 @@ mod tests {
             ("plane-vs", plane_corners_vs(), &[][..], "12"),
             ("plane-steps-ps", plane_ps(true), &[][..], "12"),
             ("plane-floats-ps", plane_ps(false), &[][..], "12"),
-            ("present-ps", present_ps(), &[][..], "12"),
+            ("present-ps", present_ps(false), &[][..], "12"),
+            ("present-clean-ps", present_ps(true), &[][..], "12"),
             ("card-compare-cs", card_compare_cs(), &root_views[..], "12"),
             ("card-compare-wide-cs", card_compare_wide_cs(), &root_views[..], "12"),
             ("card-gather-cs", card_gather_cs(), &root_views[..], "12"),
             ("clamp-cs", clamp_cs(), &clamp_views[..], "12"),
             ("clamp-fold-cs", clamp_fold_cs(), &clamp_views[..], "12"),
+            ("clamp-mesh-x-cs", clamp_mesh_x_cs(false, false), &clamp_views[..], "12"),
+            ("clamp-fold-mesh-x-cs", clamp_mesh_x_cs(true, false), &clamp_views[..], "12"),
+            ("clamp-wide-cs", clamp_wide_cs(false, false, false), &clamp_views[..], "12"),
+            ("clamp-fold-wide-cs", clamp_wide_cs(true, false, false), &clamp_views[..], "12"),
+            ("clamp-wide-mesh-x-cs", clamp_wide_cs(false, false, true), &clamp_views[..], "12"),
+            ("clamp-fold-wide-mesh-x-cs", clamp_wide_cs(true, false, true), &clamp_views[..], "12"),
             ("ambient-fill-cs", ambient_cs(false, false), &[][..], "16"),
             ("ambient-hold-cs", ambient_cs(false, true), &[][..], "16"),
             ("ambient-sky-fill-cs", ambient_cs(true, false), &[][..], "16"),
             ("ambient-sky-hold-cs", ambient_cs(true, true), &[][..], "16"),
             ("ambient-gi-gather-cs", ambient_gi_gather_cs(), &gi_views[..], "8"),
+            ("ambient-gi-gather-follow-cs", ambient_gi_gather_follow_cs(), &gi_views[..], "8"),
             ("ambient-gi-apply-cs", ambient_gi_apply_cs(), &gi_views[..], "8"),
             ("sampler-place-cs", sampler_place_cs(false), &[][..], "0"),
             ("sampler-place-cmp-cs", sampler_place_cs(true), &[][..], "0"),
@@ -4129,6 +5831,8 @@ mod tests {
             ("cache-census-uav-cs", cache_census_cs(true), &census_uav_views[..], "4"),
             ("mixer-floor-cs", mixer_floor_cs(0), &floor_srv_views[..], "8"),
             ("mixer-floor-uav-cs", mixer_floor_cs(7), &floor_uav_views[..], "8"),
+            ("volume-cap-cs", volume_cap_cs(), &gi_views[..], "8"),
+            ("rt-indices-cs", rt_indices_cs(), &root_views[..], "8"),
         ] {
             let (input, glsl) = (dir.join(format!("{name}.dxil")), dir.join(format!("{name}.glsl")));
             std::fs::write(&input, &code).unwrap();
@@ -4198,7 +5902,8 @@ mod tests {
             plane_corners_vs(),
             plane_ps(true),
             plane_ps(false),
-            present_ps(),
+            present_ps(false),
+            present_ps(true),
             card_compare_cs(),
             card_compare_wide_cs(),
             card_gather_cs(),

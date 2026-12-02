@@ -13,6 +13,7 @@
 //! kept in `bcpack-tables.bin` beside this file ([`Tables::builtin`]).
 
 use std::fmt;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Error(pub &'static str);
@@ -100,6 +101,10 @@ pub struct Tables {
     bc5: Vec<Plain>,
     bc6: Vec<(Bc6Ep, Bc6Ix)>,
     bc7: Vec<(Bc7Ep, Bc7Ix)>,
+    /// The BC7 reading these tables were parsed for ([`Tables::parse_with`]).
+    bc7_corrected: bool,
+    /// BC7 blocks unpacked under the corrected reading.
+    bc7_blocks: AtomicU64,
 }
 
 struct Reader<'a>(&'a [u8]);
@@ -119,9 +124,31 @@ impl Reader<'_> {
 }
 
 impl Tables {
-    /// The tables VIctory ships with.
+    /// The tables VIctory ships with, BC7 read the first way.
     pub fn builtin() -> Result<Tables, Error> {
-        Tables::parse(include_bytes!("bcpack-tables.bin"))
+        Tables::builtin_with(false)
+    }
+
+    /// The tables VIctory ships with, BC7 read either way
+    /// ([`Tables::parse_with`]).
+    pub fn builtin_with(bc7_corrected: bool) -> Result<Tables, Error> {
+        Tables::parse_with(include_bytes!("bcpack-tables.bin"), bc7_corrected)
+    }
+
+    /// [`Tables::parse_with`], BC7 read the first way.
+    pub fn parse(bytes: &[u8]) -> Result<Tables, Error> {
+        Tables::parse_with(bytes, false)
+    }
+
+    /// Whether BC7 streams are unpacked under the corrected reading.
+    pub fn bc7_corrected(&self) -> bool {
+        self.bc7_corrected
+    }
+
+    /// BC7 blocks these tables have unpacked under the corrected reading
+    /// (whole streams only: one that fails counts for nothing).
+    pub fn bc7_corrected_blocks(&self) -> u64 {
+        self.bc7_blocks.load(Ordering::Relaxed)
     }
 
     /// Reads the table file: 128 x 9 u16 model frequencies (per bucket, the
@@ -131,7 +158,23 @@ impl Tables {
     /// 6 + 16 B, BC3 8 + 32 B, BC4 2 + 16 B, BC5 4 + 32 B, BC6H (u8 mode,
     /// 12 u16, u8 mode, 16 i16), BC7 (u16 control, 24 u16, 2 u8, 2 B,
     /// 16 + 15 i16). Little-endian, no padding. Every model must tile 65536.
-    pub fn parse(bytes: &[u8]) -> Result<Tables, Error> {
+    ///
+    /// `bc7_corrected` picks between two readings of BC7. A dictionary entry
+    /// ends in 32 words behind its two index widths, and a control word has
+    /// bits 4:3. First reading (false): the first of the 32 words is passed
+    /// over and the 31 behind it are the indices of pixels 0 to 30; bits 4:3
+    /// rotate channels whatever the mode. Corrected reading (true): word k
+    /// is pixel k's index for all 32, which moves each index of the first
+    /// reading one pixel on and puts the 32nd into the second index set's
+    /// first slot (never added to anything: every entry's width for that set
+    /// is 0); and channels rotate in modes 4 and 5 alone ([`bc7_rotation`]).
+    /// The corrected reading is the one of ProjectLeonida/mandy
+    /// (d3d12/crates/leonida-formats/src/bcpack.rs, b589e0fe0 and 1341d658b,
+    /// GPL-3.0 as this), whose notes say it gave the console decoder's
+    /// blocks on 381 of the title's BC7 streams where the first one differed
+    /// in 73 % of the blocks; not measured here, and no test of ours compares
+    /// with that decoder (`reference_chunks` needs files from outside).
+    pub fn parse_with(bytes: &[u8], bc7_corrected: bool) -> Result<Tables, Error> {
         if bytes.len() != TABLES_SIZE {
             return Err(Error("table file has the wrong size"));
         }
@@ -222,10 +265,18 @@ impl Tables {
                     bits: [r.u8(), r.u8()],
                     ..Default::default()
                 };
-                // Unused: the widths again in all entries but the first.
-                r.u16();
-                // Only 15 slots for set 1, which no entry uses (0 bits).
-                for v in &mut ix.ix.as_flattened_mut()[..31] {
+                let slots = ix.ix.as_flattened_mut();
+                let slots = if bc7_corrected {
+                    // All 32 words are indices, word k pixel k's (in entries
+                    // behind the first, word 0 has the bytes of the widths).
+                    slots
+                } else {
+                    // Unused: the widths again in all entries but the first.
+                    r.u16();
+                    // Only 15 slots for set 1, which no entry uses (0 bits).
+                    &mut slots[..31]
+                };
+                for v in slots {
                     *v = r.u16() as i16;
                 }
                 (ep, ix)
@@ -248,6 +299,8 @@ impl Tables {
             bc5,
             bc6,
             bc7,
+            bc7_corrected,
+            bc7_blocks: AtomicU64::new(0),
         })
     }
 }
@@ -744,10 +797,24 @@ fn pbits(mode: u16) -> bool {
     matches!(mode, 0 | 1 | 3 | 6 | 7)
 }
 
-/// Channel precisions: the p-bit is red's lowest bit; rotation swaps alpha
-/// with the rotated channel.
-fn bc7_precision(ctrl: u16) -> [u8; 4] {
-    let (mode, rot) = (ctrl & 7, usize::from(ctrl >> 3 & 3));
+/// A control word's rotation, bits 4:3: 0 for none, else 1 + the colour
+/// channel whose place alpha takes (and which takes alpha's). BC7 has it in
+/// modes 4 and 5. The first reading (`corrected` false) uses the two bits in
+/// any mode; in a mode without the field, [`bc7_precision`] then hands
+/// alpha's bit count to a colour channel and leaves out the mode's p-bit, and
+/// [`bc7_pack`] writes the block rotated. `corrected` answers 0 there. (The
+/// rule: ProjectLeonida/mandy, leonida-formats bcpack.rs, 1341d658b.)
+fn bc7_rotation(ctrl: u16, corrected: bool) -> usize {
+    if corrected && !matches!(ctrl & 7, 4 | 5) {
+        return 0;
+    }
+    usize::from(ctrl >> 3 & 3)
+}
+
+/// Channel precisions: the p-bit is red's lowest bit; rotation `rot`
+/// ([`bc7_rotation`]) swaps alpha with the rotated channel.
+fn bc7_precision(ctrl: u16, rot: usize) -> [u8; 4] {
+    let mode = ctrl & 7;
     let mut p = BC7_BITS[usize::from(mode)];
     if rot != 0 {
         p.swap(3, rot - 1);
@@ -764,6 +831,7 @@ fn bc7<'a>(
 ) -> Result<(), Error> {
     let mut history = vec![(Bc7Ep::default(), Bc7Ix::default()); HISTORY];
     let zero = (Bc7Ep::default(), Bc7Ix::default());
+    let mut blocks = 0u64;
     for (i, (s, block)) in records.zip(out).enumerate() {
         let (ep_ref, ix_ref) = references(s, true);
         let ctrl = t.ctrl7[usize::from(s[31] & 15) << 5 | usize::from(s[30] & 31)];
@@ -772,7 +840,8 @@ fn bc7<'a>(
         }
         let mode = usize::from(ctrl & 7);
         let subsets = usize::from((ctrl & 0xff) >> 6);
-        let prec = bc7_precision(ctrl);
+        let rot = bc7_rotation(ctrl, t.bc7_corrected);
+        let prec = bc7_precision(ctrl, rot);
         let three = subsets == 3;
         let or0 = |v: u8| if three { 0 } else { v };
         let if3 = |v: u8| if three { v } else { 0 };
@@ -842,17 +911,20 @@ fn bc7<'a>(
             }
         }
         history[i % HISTORY] = (ep, ix);
-        bc7_pack(&ep, &ix, prec, block);
+        bc7_pack(&ep, &ix, prec, rot, block);
+        blocks += 1;
+    }
+    if t.bc7_corrected {
+        t.bc7_blocks.fetch_add(blocks, Ordering::Relaxed);
     }
     Ok(())
 }
 
-fn bc7_pack(ep: &Bc7Ep, ix: &Bc7Ix, prec: [u8; 4], out: &mut [u8]) {
+fn bc7_pack(ep: &Bc7Ep, ix: &Bc7Ix, prec: [u8; 4], rot: usize, out: &mut [u8]) {
     let ctrl = ep.ctrl;
     let mode = ctrl & 7;
     let subsets = usize::from((ctrl & 0xff) >> 6);
     let part = usize::from(ctrl >> 8 & 63);
-    let rot = usize::from(ctrl >> 3 & 3);
     let mut w = Bits::default();
     w.put(1 << mode, u32::from(mode) + 1);
     match mode {
@@ -1305,23 +1377,22 @@ mod tests {
         assert_eq!(got, records.concat());
     }
 
-    #[test]
-    fn bc7_mode6_block() {
-        let t = Tables::parse(&tables()).unwrap();
-        // Control code 0 -> mode 6; endpoints R 8 bits (p-bit low), G B A 7 bits.
+    const BC7_LANES: [u8; 16] = [3, 3, 7, 7, 7, 7, 7, 6, 6, 4, 5, 7, 7, 7, 7, 4];
+
+    /// A mode 6 record under control code `code`: endpoints R 8 bits (p-bit
+    /// low), G B A 7 bits.
+    fn mode6_record(code: u8) -> Vec<u8> {
         let mut s = vec![0u8; 32];
         s[4] = zigzag(0x55); // R0 = 0x55: field 0x2a, p-bit 1
         s[5] = zigzag(-1); // R1 = 0xff (8 bits)
         s[6] = zigzag(3);
         s[10] = zigzag(0x7f >> 1);
-        let src = stream(
-            &t,
-            &[3, 3, 7, 7, 7, 7, 7, 6, 6, 4, 5, 7, 7, 7, 7, 4],
-            2,
-            &[s],
-        );
-        let mut dst = [0u8; 16];
-        decode(7, &src, &mut dst, &t).unwrap();
+        s[30] = code;
+        s
+    }
+
+    /// The block [`mode6_record`] stands for.
+    fn mode6_block() -> [u8; 16] {
         let mut w = Bits::default();
         w.put(1 << 6, 7);
         for (v, n) in [
@@ -1338,7 +1409,17 @@ mod tests {
         }
         w.put(1, 1);
         w.put(1, 1);
-        assert_eq!(dst, w.v.to_le_bytes());
+        w.v.to_le_bytes()
+    }
+
+    #[test]
+    fn bc7_mode6_block() {
+        let t = Tables::parse(&tables()).unwrap();
+        // Control code 0 -> mode 6.
+        let src = stream(&t, &BC7_LANES, 2, &[mode6_record(0)]);
+        let mut dst = [0u8; 16];
+        decode(7, &src, &mut dst, &t).unwrap();
+        assert_eq!(dst, mode6_block());
     }
 
     #[test]
@@ -1570,12 +1651,14 @@ mod tests {
     /// Compares with reference outputs made outside the repository:
     /// `VICTORY_BCPACK_TABLES` (the table file) and `VICTORY_BCPACK_CASES`, a
     /// directory of `<name>.bc<n>` packed chunks with `<name>.out` beside them.
+    /// With `VICTORY_BCPACK_BC7=1` the tables are read the corrected way.
     #[test]
     #[ignore = "needs the format tables and reference chunks"]
     fn reference_chunks() {
         let tables = std::env::var_os("VICTORY_BCPACK_TABLES").expect("VICTORY_BCPACK_TABLES");
         let cases = std::env::var_os("VICTORY_BCPACK_CASES").expect("VICTORY_BCPACK_CASES");
-        let t = Tables::parse(&std::fs::read(tables).unwrap()).unwrap();
+        let corrected = std::env::var_os("VICTORY_BCPACK_BC7").is_some_and(|v| v == "1");
+        let t = Tables::parse_with(&std::fs::read(tables).unwrap(), corrected).unwrap();
         let mut n = 0;
         for entry in std::fs::read_dir(cases).unwrap() {
             let path = entry.unwrap().path();
@@ -1604,5 +1687,201 @@ mod tests {
             let ok = (ix.bits[1] != 0 || ix.ix[1] == [0; 16]) && anchor.contains(&ix.ix[0][0]);
             assert!(ok, "entry {k}: {:?}", ix.ix);
         }
+    }
+
+    /// The corrected reading of the shipped BC7 dictionary: all 32 slots in
+    /// order. The endpoints and widths are the first reading's and every
+    /// index of that reading sits one pixel later; in every entry but the
+    /// first pixel 0 is the word that repeats the two widths, and no entry
+    /// gives set 1 bits, so what spills into it is never summed.
+    #[test]
+    fn bc7_corrected_dictionary_holds_all_32_slots() {
+        let first = Tables::builtin().unwrap();
+        let t = Tables::builtin_with(true).unwrap();
+        assert!(t.bc7_corrected() && !first.bc7_corrected());
+        // Entry 0 repeats no widths: its indices start at once.
+        let (ep0, ix0) = &t.bc7[0];
+        assert_eq!((ep0.ctrl, ix0.bits), (0, [4, 0]));
+        assert_eq!(ix0.ix[0], [2, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(ix0.ix[1], [0; 16]);
+        for (k, ((ep, ix), (ep1, ix1))) in t.bc7.iter().zip(&first.bc7).enumerate() {
+            assert_eq!(
+                (ep.ctrl, ep.rows, ix.bits),
+                (ep1.ctrl, ep1.rows, ix1.bits),
+                "entry {k}"
+            );
+            assert_eq!(
+                ix.ix.as_flattened()[1..],
+                ix1.ix.as_flattened()[..31],
+                "entry {k}"
+            );
+            assert_eq!(ix.bits[1], 0, "entry {k}");
+            let widths = i16::from(ix.bits[0]) | i16::from(ix.bits[1]) << 8;
+            assert!(k == 0 || ix.ix[0][0] == widths, "entry {k}: {:?}", ix.ix);
+        }
+    }
+
+    /// Control bits 4:3 are a rotation in modes 4 and 5 only: under the
+    /// corrected reading the other modes keep their own precisions and p-bit
+    /// whatever the bits hold. The first reading took them in every mode.
+    #[test]
+    fn bc7_rotation_is_of_modes_4_and_5_alone() {
+        for mode in 0..8u16 {
+            for bits in 0..4u16 {
+                let ctrl = mode | bits << 3;
+                let rotates = matches!(mode, 4 | 5);
+                let rot = bc7_rotation(ctrl, true);
+                assert_eq!(
+                    rot,
+                    if rotates { usize::from(bits) } else { 0 },
+                    "mode {mode}, bits {bits}"
+                );
+                assert_eq!(
+                    bc7_rotation(ctrl, false),
+                    usize::from(bits),
+                    "mode {mode}, bits {bits}"
+                );
+                let mut want = BC7_BITS[usize::from(mode)];
+                if rot != 0 {
+                    want.swap(3, rot - 1);
+                } else if pbits(mode) {
+                    want[0] += 1;
+                }
+                assert_eq!(bc7_precision(ctrl, rot), want, "mode {mode}, bits {bits}");
+                if !rotates {
+                    assert_eq!(
+                        bc7_precision(ctrl, rot),
+                        bc7_precision(mode, 0),
+                        "mode {mode}, bits {bits}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// No control word of the shipped tables has bits 4:3 set outside modes
+    /// 4 and 5: on them the two readings rotate alike, and only the
+    /// dictionary tells the readings apart.
+    #[test]
+    fn the_shipped_control_words_rotate_alike_in_both_readings() {
+        let t = Tables::builtin().unwrap();
+        let mut rotated = 0;
+        for (code, &ctrl) in t.ctrl7.iter().enumerate().filter(|(_, c)| **c != 0) {
+            assert_eq!(
+                bc7_rotation(ctrl, true),
+                bc7_rotation(ctrl, false),
+                "code {code}: {ctrl:#x}"
+            );
+            rotated += usize::from(bc7_rotation(ctrl, true) != 0);
+        }
+        assert!(rotated > 0);
+    }
+
+    /// Where the table file keeps control code `code`, and BC7 dictionary
+    /// entry `k`.
+    fn ctrl_at(code: usize) -> usize {
+        MODELS * BUCKETS * 2 + 256 + 64 + 256 + 64 + 64 + 2 * code
+    }
+    fn bc7_entry_at(k: usize) -> usize {
+        TABLES_SIZE - (DICTIONARY - k) * (50 + 66)
+    }
+
+    /// A mode 6 control word with bits 4:3 set: the corrected reading unpacks
+    /// the block mode 6 means (and counts it), the first one rotates it.
+    #[test]
+    fn bc7_stray_rotation_bits_change_no_block_when_corrected() {
+        let mut bytes = tables();
+        bytes[ctrl_at(1)..][..2].copy_from_slice(&(0x46u16 | 1 << 3).to_le_bytes());
+        let first = Tables::parse(&bytes).unwrap();
+        let corrected = Tables::parse_with(&bytes, true).unwrap();
+        let src = stream(&first, &BC7_LANES, 2, &[mode6_record(1), mode6_record(0)]);
+        let mut dst = [0u8; 32];
+        decode(7, &src, &mut dst, &corrected).unwrap();
+        assert_eq!(dst[..16], mode6_block());
+        assert_eq!(dst[16..], mode6_block());
+        assert_eq!(corrected.bc7_corrected_blocks(), 2);
+        decode(7, &src, &mut dst, &first).unwrap();
+        assert_ne!(dst[..16], mode6_block());
+        assert_eq!(dst[16..], mode6_block());
+        assert_eq!(first.bc7_corrected_blocks(), 0);
+    }
+
+    /// A block that takes its indices from a dictionary entry: the first
+    /// reading starts them at the word after the repeated widths, the
+    /// corrected one at that word (pixel 0), and the 17th word falls into
+    /// set 1, which mode 6 does not have.
+    #[test]
+    fn bc7_dictionary_indices_reach_the_block_one_pixel_later_when_corrected() {
+        let mut bytes = tables();
+        // Entry 1: control 6 as the shipped entries have it, endpoints 0,
+        // widths 4 and 0, the widths again, then 16 indices.
+        let entry = bc7_entry_at(1);
+        bytes[entry] = 6;
+        bytes[entry + 50] = 4;
+        let words: [u16; 17] = [4, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 7];
+        for (k, w) in words.iter().enumerate() {
+            bytes[entry + 52 + 2 * k..][..2].copy_from_slice(&w.to_le_bytes());
+        }
+        // Block 0, control code 0 (mode 6): no endpoint reference (the index
+        // reference 2 plus the difference -2), indices from two blocks
+        // before the first, which is entry 1; no residuals.
+        let mut s = vec![0u8; 32];
+        s[..4].copy_from_slice(&[1, 1, 0, 1]);
+        assert_eq!(references(&s, true), (0, 2));
+        let block = |indices: &[u16]| {
+            let mut w = Bits::default();
+            w.put(1 << 6, 7);
+            w.put(0, 7 * 8 + 2);
+            for (p, &v) in indices.iter().enumerate() {
+                w.put(v.into(), if p == 0 { 3 } else { 4 });
+            }
+            w.v.to_le_bytes()
+        };
+        let first = Tables::parse(&bytes).unwrap();
+        let corrected = Tables::parse_with(&bytes, true).unwrap();
+        let src = stream(&first, &BC7_LANES, 2, &[s]);
+        let mut dst = [0u8; 16];
+        decode(7, &src, &mut dst, &first).unwrap();
+        assert_eq!(dst, block(&words[1..]));
+        decode(7, &src, &mut dst, &corrected).unwrap();
+        assert_eq!(dst, block(&words[..16]));
+        assert_eq!(
+            (
+                first.bc7_corrected_blocks(),
+                corrected.bc7_corrected_blocks()
+            ),
+            (0, 1)
+        );
+    }
+
+    /// With an empty dictionary and no stray rotation bits the two readings
+    /// unpack the same blocks; the corrected one counts them, a stream that
+    /// fails adds nothing, and the other formats are not counted.
+    #[test]
+    fn bc7_readings_agree_away_from_the_dictionary_and_count_whole_streams() {
+        let bytes = tables();
+        let first = Tables::parse(&bytes).unwrap();
+        let corrected = Tables::parse_with(&bytes, true).unwrap();
+        let records = random_records(&BC7_LANES, 2, 300, true);
+        let src = stream(&first, &BC7_LANES, 2, &records);
+        let (mut a, mut b) = (vec![0u8; 300 * 16], vec![0u8; 300 * 16]);
+        decode(7, &src, &mut a, &first).unwrap();
+        decode(7, &src, &mut b, &corrected).unwrap();
+        assert!(a == b);
+        assert_eq!(corrected.bc7_corrected_blocks(), 300);
+        assert!(decode(7, &src[..src.len() / 2], &mut b, &corrected).is_err());
+        let mut unused = random_records(&BC7_LANES, 2, 3, true);
+        unused[2][30] = 5;
+        let src = stream(&first, &BC7_LANES, 2, &unused);
+        assert!(decode(7, &src, &mut b[..48], &corrected).is_err());
+        let bc4 = stream(
+            &first,
+            &BC4_LANES,
+            1,
+            &random_records(&BC4_LANES, 1, 8, false),
+        );
+        decode(4, &bc4, &mut b[..64], &corrected).unwrap();
+        assert_eq!(corrected.bc7_corrected_blocks(), 300);
+        assert_eq!(first.bc7_corrected_blocks(), 0);
     }
 }

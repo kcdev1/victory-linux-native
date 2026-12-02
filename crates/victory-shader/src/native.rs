@@ -58,6 +58,13 @@
 //!             u16 maximum primitives, u8 user SGPRs, u8 output topology
 //!             (2 triangles); code follows at E+0x45c
 //! record +0x4c u32 LDS bytes (`lds_byte_size`; mesh programs read it here)
+//! any E+0x1c  u64 the descriptor loads the compiler noted ([`load_notes`]),
+//!             payload-relative: u64 (0xDEADBEEF_DEADBEEF seen), u64 table,
+//!             u32 its bytes, u32 (7 seen); the table's entries of 16 B:
+//!             u32 byte offset of the `s_load_dword*` in the code, u8 (1
+//!             seen), u8 class (0 SRV, 1 UAV, 2 CBV, 3 sampler), u8 the
+//!             view's kind as DXIL numbers them (9 a cube array), u8 0,
+//!             u32 register, u32 space
 //! ```
 //!
 //! Rows are registers of the container's signature parts (`ISG1`, `OSG1`).
@@ -572,6 +579,107 @@ pub fn native_programs(part: &[u8]) -> Result<Vec<NativeProgram>, ShaderError> {
         let size = u32_at(part, at + 8)?.into();
         let blob = bytes(part, offset, size).ok_or(Malformed("XDAT entry out of bounds"))?;
         out.extend(programs(&unpack(blob)?)?);
+    }
+    Ok(out)
+}
+
+/// A scalar load of one descriptor as the console compiler noted it in the
+/// program's stage data (see the module; it notes some loads, not all).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LoadNote {
+    /// Byte offset of the `s_load_dword*` in the program's code.
+    pub at: u32,
+    /// 0 SRV, 1 UAV, 2 CBV, 3 sampler.
+    pub class: u8,
+    /// The view's kind by DXIL's numbers: 1 Texture1D, 2 Texture2D,
+    /// 3 Texture2DMS, 4 Texture3D, 5 TextureCube, 6 Texture1DArray,
+    /// 7 Texture2DArray, 8 Texture2DMSArray, 9 TextureCubeArray, 10 a typed
+    /// buffer, 11 a raw one, 12 a structured one, 13 CBuffer, 14 a sampler.
+    pub kind: u8,
+    pub register: u32,
+    pub space: u32,
+}
+
+const STAGE_NOTES: usize = 0x1c;
+const NOTES_HEADER: u64 = 0x18;
+const NOTE_SIZE: usize = 16;
+/// More notes than any program has descriptor loads: a table past this is
+/// not one.
+const MAX_NOTES: usize = 4096;
+
+/// The [`LoadNote`]s of each native program of a `DXIL` part's data, by its
+/// stage, in [`native_programs`]' order; empty for the PC layout. A program
+/// whose stage data names no table (or one out of bounds) has none: the
+/// notes are a hint (`crate::cube_arrays`), nothing a translation needs.
+/// revictory f60e7a7 (`native.rs`, `program_notes`) found the table.
+pub fn load_notes(part: &[u8]) -> Result<Vec<(HwStage, Vec<LoadNote>)>, ShaderError> {
+    let mut out = Vec::new();
+    for blob in native_blobs(part)? {
+        let fssm = unpack(blob)?;
+        if fssm.get(0..4) != Some(b"FSSM") {
+            return Err(Malformed("native blob lacks FSSM magic"));
+        }
+        let payload = &fssm[FSSM_HEADER.min(fssm.len())..];
+        for (stage, at) in SLOTS {
+            let start = u64_at(payload, at)?;
+            if start == ABSENT {
+                continue;
+            }
+            let record = bytes(payload, start, RECORD_SIZE).ok_or(Malformed("FSSM record out of bounds"))?;
+            let code_len = u64_at(record, 8)?;
+            let table = || -> Option<&[u8]> {
+                let stage_data = bytes(payload, start + RECORD_SIZE, STAGE_NOTES as u64 + 8)?;
+                // (0 where a program's stage data keeps something else there)
+                let at = u64_at(stage_data, STAGE_NOTES).ok().filter(|&at| at != 0)?;
+                let header = bytes(payload, at, NOTES_HEADER)?;
+                let len = u32_at(header, 16).ok()? as usize;
+                if len > MAX_NOTES * NOTE_SIZE || !len.is_multiple_of(NOTE_SIZE) {
+                    return None;
+                }
+                bytes(payload, u64_at(header, 8).ok()?, len as u64)
+            };
+            let mut notes: Vec<LoadNote> = table()
+                .unwrap_or(&[])
+                .as_chunks::<NOTE_SIZE>()
+                .0
+                .iter()
+                .map(|e| LoadNote {
+                    at: le32(e, 0),
+                    class: e[5],
+                    kind: e[6],
+                    register: le32(e, 8),
+                    space: le32(e, 12),
+                })
+                .collect();
+            // An entry that names no instruction of the code: not this table.
+            if notes.iter().any(|n| n.at % 4 != 0 || u64::from(n.at) >= code_len) {
+                notes.clear();
+            }
+            out.push((stage, notes));
+        }
+    }
+    Ok(out)
+}
+
+/// The packed native blobs a `DXIL` part's `XDAT` index lists; none for the
+/// PC layout.
+fn native_blobs(part: &[u8]) -> Result<Vec<&[u8]>, ShaderError> {
+    if part.get(XDAT_OFFSET..XDAT_OFFSET + 4) != Some(b"XDAT") {
+        return Ok(Vec::new());
+    }
+    let count = u32_at(part, XDAT_OFFSET + 4)? as usize;
+    if count > MAX_XDAT_ENTRIES {
+        return Err(Malformed("implausible XDAT entry count"));
+    }
+    let mut out = Vec::new();
+    for i in 0..count {
+        let at = XDAT_OFFSET + 12 + 12 * i;
+        if u32_at(part, at)? != KIND_NATIVE {
+            continue;
+        }
+        let offset = u32_at(part, at + 4)?.into();
+        let size = u32_at(part, at + 8)?.into();
+        out.push(bytes(part, offset, size).ok_or(Malformed("XDAT entry out of bounds"))?);
     }
     Ok(out)
 }
@@ -1202,6 +1310,122 @@ mod tests {
             .map(|p| p.stage)
             .collect();
         assert_eq!(stages, [HwStage::Es, HwStage::Vs]);
+    }
+
+    /// The descriptor loads the compiler noted, where the stage data names
+    /// their table; a program whose stage data names none has none.
+    #[test]
+    fn reads_the_noted_descriptor_loads() {
+        let code = [0u8; 0x60];
+        let mut blob = fssm(&[(HwStage::Vs, &VS_CODE), (HwStage::Ps, &code)]);
+        let stage = stage_data_at(&blob, HwStage::Ps);
+        // The header and two entries at the end of the payload.
+        let header = (blob.len() - FSSM_HEADER) as u64;
+        blob[stage + STAGE_NOTES..][..8].copy_from_slice(&header.to_le_bytes());
+        blob.extend_from_slice(&ABSENT.to_le_bytes());
+        blob.extend_from_slice(&(header + NOTES_HEADER).to_le_bytes());
+        blob.extend_from_slice(&(2 * NOTE_SIZE as u32).to_le_bytes());
+        blob.extend_from_slice(&7u32.to_le_bytes());
+        for (at, class, kind, register) in [(0x54u32, 0u8, 9u8, 1u32), (0x5c, 3, 14, 0)] {
+            blob.extend_from_slice(&at.to_le_bytes());
+            blob.extend_from_slice(&[1, class, kind, 0]);
+            blob.extend_from_slice(&register.to_le_bytes());
+            blob.extend_from_slice(&2u32.to_le_bytes());
+        }
+        let payload = (blob.len() - FSSM_HEADER) as u64;
+        blob[8..16].copy_from_slice(&payload.to_le_bytes());
+        let data = part(&[(KIND_NATIVE, &xbch(&blob))]);
+        assert_eq!(
+            load_notes(&data).unwrap(),
+            vec![
+                (HwStage::Vs, vec![]),
+                (
+                    HwStage::Ps,
+                    vec![
+                        LoadNote { at: 0x54, class: 0, kind: 9, register: 1, space: 2 },
+                        LoadNote { at: 0x5c, class: 3, kind: 14, register: 0, space: 2 },
+                    ]
+                ),
+            ]
+        );
+        // The programs themselves read as before.
+        assert_eq!(native_programs(&data).unwrap().len(), 2);
+        // An entry past the code, or a table past the payload: no notes, no
+        // error.
+        let entry = FSSM_HEADER + (header + NOTES_HEADER) as usize;
+        let mut past = blob.clone();
+        past[entry..entry + 4].copy_from_slice(&0x60u32.to_le_bytes());
+        blob[stage + STAGE_NOTES..][..8].copy_from_slice(&(payload + 64).to_le_bytes());
+        for bad in [past, blob] {
+            let notes = load_notes(&part(&[(KIND_NATIVE, &xbch(&bad))])).unwrap();
+            assert!(notes.iter().all(|n| n.1.is_empty()), "{notes:?}");
+        }
+        assert!(load_notes(&[0u8; 64]).unwrap().is_empty());
+    }
+
+    /// `blob` (an FSSM) with a notes table of `entries` (code offset, kind;
+    /// all of class 0) for its program of `stage`.
+    fn noted(mut blob: Vec<u8>, stage: HwStage, entries: &[(u32, u8)]) -> Vec<u8> {
+        let stage = stage_data_at(&blob, stage);
+        let header = (blob.len() - FSSM_HEADER) as u64;
+        blob[stage + STAGE_NOTES..][..8].copy_from_slice(&header.to_le_bytes());
+        blob.extend_from_slice(&ABSENT.to_le_bytes());
+        blob.extend_from_slice(&(header + NOTES_HEADER).to_le_bytes());
+        blob.extend_from_slice(&((entries.len() * NOTE_SIZE) as u32).to_le_bytes());
+        blob.extend_from_slice(&7u32.to_le_bytes());
+        for &(at, kind) in entries {
+            blob.extend_from_slice(&at.to_le_bytes());
+            blob.extend_from_slice(&[1, 0, kind, 0]);
+            blob.extend_from_slice(&[0; 8]);
+        }
+        let payload = (blob.len() - FSSM_HEADER) as u64;
+        blob[8..16].copy_from_slice(&payload.to_le_bytes());
+        blob
+    }
+
+    /// The notes `crate::cube_arrays::notes_of` hands the lowering are the
+    /// translated program's own. It picks them by stage (the first program
+    /// of that stage among all blobs) where [`translated_program`] picks
+    /// the first vertex, pixel, compute or mesh program: the same one,
+    /// since a program of the translated one's stage ahead of it would
+    /// have been translated instead. So with two programs of one stage the
+    /// second's notes are never the first's, and a vertex program is not
+    /// handed the notes of the pixel program after it (a note of a cube
+    /// array alone makes a descriptor one).
+    #[test]
+    fn the_notes_handed_on_are_the_translated_programs() {
+        let note = |at, kind| LoadNote { at, class: 0, kind, register: 0, space: 0 };
+        let (long, short) = ([0u8; 0x60], [0u8; 0x40]);
+        // Two pixel programs in two blobs, each with a note of its own.
+        let first = noted(fssm(&[(HwStage::Ps, &long)]), HwStage::Ps, &[(0x54, 9)]);
+        let second = noted(fssm(&[(HwStage::Ps, &short)]), HwStage::Ps, &[(0x10, 7)]);
+        let data = part(&[(KIND_NATIVE, &xbch(&first)), (KIND_NATIVE, &xbch(&second))]);
+        let mut programs = native_programs(&data).unwrap();
+        assert_eq!(programs.iter().map(|p| p.code.len()).collect::<Vec<_>>(), [0x60, 0x40]);
+        assert_eq!(load_notes(&data).unwrap(), [(HwStage::Ps, vec![note(0x54, 9)]), (HwStage::Ps, vec![note(0x10, 7)])]);
+        let translated = translated_program(&mut programs).unwrap();
+        assert_eq!((translated.stage, translated.code.len()), (HwStage::Ps, 0x60));
+        assert_eq!(crate::cube_arrays::notes_of(&data, translated.stage), [note(0x54, 9)]);
+        // The other way round: still the first's.
+        let data = part(&[(KIND_NATIVE, &xbch(&second)), (KIND_NATIVE, &xbch(&first))]);
+        let mut programs = native_programs(&data).unwrap();
+        let translated = translated_program(&mut programs).unwrap();
+        assert_eq!(translated.code.len(), 0x40);
+        assert_eq!(crate::cube_arrays::notes_of(&data, translated.stage), [note(0x10, 7)]);
+        // A stage that is not translated ahead, then a vertex and a pixel
+        // program in one blob, the pixel one noted: the vertex program is
+        // translated, with no notes.
+        let es = fssm(&[(HwStage::Es, &VS_CODE)]);
+        let pair = noted(fssm(&[(HwStage::Vs, &VS_CODE), (HwStage::Ps, &long)]), HwStage::Ps, &[(0x54, 9)]);
+        let data = part(&[(KIND_NATIVE, &xbch(&es)), (KIND_NATIVE, &xbch(&pair))]);
+        let mut programs = native_programs(&data).unwrap();
+        let translated = translated_program(&mut programs).unwrap();
+        assert_eq!(translated.stage, HwStage::Vs);
+        assert!(crate::cube_arrays::notes_of(&data, translated.stage).is_empty());
+        assert_eq!(crate::cube_arrays::notes_of(&data, HwStage::Ps), [note(0x54, 9)]);
+        // As many note lists as programs, in the programs' order.
+        let stages: Vec<HwStage> = load_notes(&data).unwrap().into_iter().map(|n| n.0).collect();
+        assert_eq!(stages, programs.iter().map(|p| p.stage).collect::<Vec<_>>());
     }
 
     #[test]

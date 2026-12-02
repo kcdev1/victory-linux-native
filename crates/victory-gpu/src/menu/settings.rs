@@ -90,11 +90,13 @@ fn host_rt_now(text: Option<&str>) -> Option<usize> {
     }
 }
 
-/// `VICTORY_SKIP_BINK` (victory-hle `bink`): empty or `0` plays.
+/// `VICTORY_SKIP_BINK` (victory-hle `bink`): empty or `0` plays; `intro`
+/// (what SKIP writes) and `1` (which also stops the movies of the world,
+/// a television's clips: only from the environment) both show as SKIP.
 fn bink_now(text: Option<&str>) -> Option<usize> {
     match trimmed(text) {
         "" | "0" => Some(0),
-        "1" => Some(1),
+        "intro" | "1" => Some(1),
         _ => None,
     }
 }
@@ -187,22 +189,25 @@ pub(crate) const SETTINGS: [Setting; 10] = [
     Setting {
         name: "VICTORY_HOST_RT",
         label: "HARDWARE RAY TRACING",
-        choices: &[choice("off", "OFF"), choice("probes", "EXPERIMENTAL")],
+        choices: &[choice("off", "OFF"), choice("probes", "ON")],
         live: false,
         fix: false,
         about: [
-            "EXPERIMENTAL: LIGHT PROBES TRACED ON THE CARD. DARKER AND",
-            "SLOWER TODAY; ITS FIRST START TRANSLATES SHADERS A WHILE.",
+            "THE GAME'S LIGHT, SHADOWS AND REFLECTIONS TRACED ON THE",
+            "CARD (ON BY DEFAULT). OFF IS FASTER AND LESS ACCURATE.",
         ],
         now: host_rt_now,
     },
     Setting {
         name: "VICTORY_SKIP_BINK",
         label: "INTRO VIDEOS",
-        choices: &[choice("0", "PLAY"), choice("1", "SKIP")],
+        choices: &[choice("0", "PLAY"), choice("intro", "SKIP")],
         live: false,
         fix: false,
-        about: ["SKIP: MOVIES THAT DO NOT LOOP STOP AFTER THEIR FIRST FRAME.", ""],
+        about: [
+            "SKIP: THE INTRO'S MOVIES STOP AFTER THEIR FIRST FRAME.",
+            "MOVIES IN THE WORLD (A TELEVISION) PLAY EITHER WAY.",
+        ],
         now: bink_now,
     },
     Setting {
@@ -473,6 +478,9 @@ mod tests {
         assert_eq!(now("VICTORY_GPU_FILLED", Some("2")), None);
         assert_eq!(now("VICTORY_GPU_FILLED", None), Some(1));
         assert_eq!(now("VICTORY_SKIP_BINK", Some("yes")), None);
+        assert_eq!(now("VICTORY_SKIP_BINK", None), Some(0));
+        assert_eq!(now("VICTORY_SKIP_BINK", Some("intro")), Some(1));
+        assert_eq!(now("VICTORY_SKIP_BINK", Some("1")), Some(1));
         assert_eq!(now("VICTORY_CONSOLE", Some("xss")), Some(0));
     }
 

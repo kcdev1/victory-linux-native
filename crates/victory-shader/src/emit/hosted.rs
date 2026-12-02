@@ -78,13 +78,18 @@ use crate::emit::ray_query::{
     CANDIDATE_NON_OPAQUE_TRIANGLE, COMMITTED_TRIANGLE_HIT, RAY_FLAG_ACCEPT_FIRST_HIT, RAY_FLAG_CULL_BACK_FACING,
     RAY_FLAG_CULL_FRONT_FACING, RAY_FLAG_FORCE_NON_OPAQUE, RAY_FLAG_FORCE_OPAQUE, State,
 };
-use crate::emit::shader::{HOST_TLAS_VIEWS, SLOT_HITS, SLOT_TLAS, USER_HOST_TLAS, flags};
+use crate::emit::shader::{HITS_VIEWS, SLOT_HITS, SLOT_TLAS, USER_HOST_TLAS, flags};
 use crate::native::RootType;
+use crate::splice::{REFLECT_SHADOW_DIRECTION, REFLECT_SHADOW_POINT, REFLECT_SHADOW_TMAX, REFLECT_SHADOW_TMIN};
 use crate::splice::{
-    self, DIRECTION, GATHER_AGAIN_POINT, GATHER_AGAIN_REACH, GATHER_AGAIN_TMAX, GATHER_DIRECTION, GATHER_POINT,
-    GATHER_RADIUS, GATHER_REACH, GATHER_TMAX, ORIGIN, Out, Query, RADIUS, SHADOW_LIGHT, SHADOW_MAIN_LIGHT,
-    SHADOW_MAIN_TMAX, SHADOW_POINT, SHADOW_STEP, SHADOW_TMAX, TMAX,
+    self, DIRECTION, ORIGIN, Out, Query, RADIUS, SHADOW_LIGHT, SHADOW_MAIN_LIGHT, SHADOW_MAIN_TMAX, SHADOW_POINT,
+    SHADOW_STEP, SHADOW_TMAX, TMAX,
 };
+
+/// The lamp shadow tracer's and the laser's stand-ins (`splice::lamps`,
+/// `VICTORY_HOST_RT_LAMPS`).
+#[path = "hosted_lamps.rs"]
+pub(in crate::emit) mod lamps;
 
 /// Candidates one query takes at most before it is aborted.
 pub(crate) const MOST_CANDIDATES: u32 = 4096;
@@ -116,6 +121,15 @@ const SHADOW_FLAGS: u32 = RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_ACCEPT_FIRST_HIT;
 const SHADOW_MAIN_FLAGS: u32 = SHADOW_FLAGS | RAY_FLAG_CULL_FRONT_FACING;
 const SHADOW_MASK: u32 = 0x40;
 
+/// The reflections' sun shadow trace (`splice::reflect_shadow_regions`):
+/// RS1 as the shadow trace's S1 ([`SHADOW_FLAGS`]: no culling, the
+/// instance's cull sign times 0 at 0xbe8) with the instance mask 0x80
+/// (`inst+48 >> 31`, 0xa78); RS2 and RS3 cull back faces (times 1, 0x1438,
+/// 0x1b78: the probe tracer's cull) with the mask 0x40 (0x12c8, 0x19f8).
+const REFLECT_SHADOW_MAIN_FLAGS: u32 = SHADOW_FLAGS | RAY_FLAG_CULL_BACK_FACING;
+const REFLECT_SHADOW_FIELD_MASK: u32 = 0x80;
+const REFLECT_SHADOW_MAIN_MASK: u32 = 0x40;
+
 /// The material flags the candidate code tests (`f = t340[m]`, dword 0).
 const SURFACE: u32 = 0x1000;
 const MARKED_800: u32 = 0x800;
@@ -129,14 +143,23 @@ const MARKED_100: u32 = 0x100;
 const SECOND_4: u32 = 4;
 /// The gather's ray flags: none (the instance's cull sign times 0 in every
 /// loop; triangles opaque by their geometry's and instance's flags); the
-/// instance mask of L1-L6 and L8 (`inst+48 & 0x58000000`, 0x112c) and of
-/// L7 (any bit: `inst+48 > 0xffffff`, 0x73fc).
+/// instance mask of L1-L6 and L8 (`inst+48 & 0x58000000`, 0x112c: the
+/// program's, `splice::GatherRegisters::mask`) and of L7 (any bit:
+/// `inst+48 > 0xffffff`, 0x73fc).
 const GATHER_FLAGS: u32 = 0;
-const GATHER_MASK: u32 = 0x58;
 const GATHER_FAR_MASK: u32 = 0xff;
+/// The alpha gather's A4 (`splice::alpha_gather_regions`): back faces
+/// culled (the instance's cull sign times 1, 0x3f58), instance mask 0x58
+/// (0x3e04), straight up.
+const UP_FLAGS: u32 = RAY_FLAG_CULL_BACK_FACING;
+const UP_MASK: u32 = 0x58;
 /// The gather's record of its nearest translucent surface: `m | prim << 15
 /// | 0x4000` (0x1628-0x1630).
 const RECORD_BIT: u32 = 0x4000;
+/// The alpha gather's packing of its 0x800 surface's id (0x2c58).
+const ALPHA_ID8_BITS: u32 = 0x1fc00;
+/// 1.0.
+const ONE: u32 = 0x3f80_0000;
 /// The id the gather's post-blocks give a hit past its back surface
 /// (0x1984).
 const INSIDE_GEOMETRY: u32 = 0x3ff;
@@ -158,29 +181,47 @@ struct GatherIn {
     t_max: V,
     /// `|p|^2` and the sphere's radius, for a pair.
     reach: Option<(V, V)>,
+    /// The instance mask of its loops (`splice::GatherRegisters::mask`).
+    mask: u32,
+}
+
+thread_local! {
+    /// While a stand-in's queries are made: views whose counts go to
+    /// another counted view (`emit::shader::HITS_VIEWS`: the reflection
+    /// tracer's second half, `hosted_reflect.rs`).
+    pub(super) static COUNT_AS: std::cell::Cell<Option<[(u8, u8); 2]>> = const { std::cell::Cell::new(None) };
 }
 
 /// One ray of a query.
-struct Ray {
+pub(super) struct Ray {
     /// The top level: `k` of `t<SLOT_TLAS + k>` (`splice::TLAS_REGISTERS`).
-    view: u8,
-    flags: u32,
-    mask: u32,
-    origin: [V; 3],
-    t_min: V,
-    direction: [V; 3],
-    t_max: V,
+    pub(super) view: u8,
+    pub(super) flags: u32,
+    pub(super) mask: u32,
+    /// The instance mask as a value of the program (an i32), in place of
+    /// `mask` (`splice::reflect`: the title's `s52`).
+    pub(super) mask_value: Option<V>,
+    pub(super) origin: [V; 3],
+    pub(super) t_min: V,
+    pub(super) direction: [V; 3],
+    pub(super) t_max: V,
 }
 
 /// The candidate triangle, as the candidate code reads it.
-struct Candidate {
-    t: V,
-    front: V,
-    id: V,
+pub(super) struct Candidate {
+    pub(super) t: V,
+    pub(super) front: V,
+    pub(super) id: V,
     /// Its instance's contribution plus its geometry's index (the title's
     /// `m`).
-    hit_group: V,
-    primitive: V,
+    pub(super) hit_group: V,
+    pub(super) primitive: V,
+    /// Each of the two (`splice::reflect`'s alpha test reads them apart).
+    pub(super) contribution: V,
+    pub(super) geometry: V,
+    /// The query (its candidate's barycentrics are read where they are
+    /// needed: `Shader::ray_query_candidate_barycentrics`).
+    pub(super) query: V,
 }
 
 /// The shadow trace's live-ins ([`Lower::shadow_inputs`]).
@@ -399,6 +440,10 @@ impl<'a> Lower<'a> {
         let id = inst.machine.hosted_region().ok_or("a hosted region")?;
         let region = splice::region(id).ok_or("a stand-in for no region")?;
         let program = splice::program_of(id).ok_or("a stand-in for no program")?;
+        // The reflections' sun shadow trace (`VICTORY_HOST_RT_REFLECT`).
+        if region.query.reflect_shadows() {
+            return self.hosted_reflect_shadow(inst, b, i, &region, program);
+        }
         let views = splice::views(self.x.native, program).ok_or("the top levels' views")?;
         // The kept material loads, just before the stand-in in order.
         let n = region.materials.len();
@@ -413,9 +458,17 @@ impl<'a> Lower<'a> {
             l.float_of(v)
         };
         let shadow = matches!(region.query, Query::ShadowField | Query::ShadowMain);
-        let gather = region.query.gathers_near() || region.query == Query::GatherFar;
+        // (a gather's region of another program is lowered as the
+        // irradiance cache gather's region it has the template of, from its
+        // own registers: `splice::gather_registers`)
+        let kind = region.query.as_gather();
+        let gather = kind.is_some();
+        // (the alpha gather's A4 reads its own ray: `alpha_up`)
+        let up = region.query == Query::AlphaUp;
+        // (`splice::lamps`: its own live-ins, read below)
+        let lamp = matches!(region.query, Query::LampShadow | Query::Laser);
         let (mut ray, mut t_max, mut radius) = (None, None, None);
-        if !shadow && !gather {
+        if !shadow && !gather && !up && !lamp {
             let p = [float(self, Reg::V(ORIGIN[0]))?, float(self, Reg::V(ORIGIN[1]))?, float(self, Reg::V(ORIGIN[2]))?];
             let d = [
                 float(self, Reg::V(DIRECTION[0]))?,
@@ -444,10 +497,21 @@ impl<'a> Lower<'a> {
         // guard opens.
         let shadow_in = if shadow { Some(self.shadow_inputs(inst, region.query)?) } else { None };
         let gather_in = if gather { Some(self.gather_inputs(inst, region.query)?) } else { None };
+        let up_in = if up {
+            let p = [
+                float(self, Reg::V(splice::ALPHA_POINT[0]))?,
+                float(self, Reg::V(splice::ALPHA_POINT[1]))?,
+                float(self, Reg::V(splice::ALPHA_POINT[2]))?,
+            ];
+            Some((p, float(self, Reg::V(splice::ALPHA_TMAX))?))
+        } else {
+            None
+        };
+        let lamps_in = if lamp { Some(self.lamps_inputs(inst, region.query)?) } else { None };
         let gate = self.begin_guarded(guard);
         let site = (b, material);
         let probe_ray = || ray.ok_or("the probe tracer's ray");
-        let outs = match region.query {
+        let outs = match kind.unwrap_or(region.query) {
             Query::Near => {
                 let (p, d) = probe_ray()?;
                 self.hosted_near(site, p, d, t_max.ok_or("TMax")?, present[0])?
@@ -472,6 +536,15 @@ impl<'a> Lower<'a> {
                 let input = gather_in.ok_or("the gather's inputs")?;
                 self.gather_far(&input, program.first_view + 2, present[2])?
             }
+            Query::AlphaUp => {
+                // (views: t356 the program's first, t355 its second)
+                let (p, t_max) = up_in.ok_or("the ray up's inputs")?;
+                self.alpha_up(site, p, t_max, program.first_view + 1, present[1])?
+            }
+            Query::LampShadow | Query::Laser => {
+                let input = lamps_in.ok_or("the lamp tracers' inputs")?;
+                self.hosted_lamps(region.query, &input, program.first_view, present[0])?
+            }
             q => {
                 // (views: t356 the program's first, t355 its second)
                 let input = gather_in.ok_or("the gather's inputs")?;
@@ -479,7 +552,8 @@ impl<'a> Lower<'a> {
                 let sites = (b, [first, first + 1]);
                 let (main, field) = (program.first_view, program.first_view + 1);
                 let given = [present[0], present[1]];
-                self.hosted_gather(q, sites, &input, [main, field], given)?
+                let found = matches!(region.query, Query::AlphaMain | Query::AlphaPair);
+                self.hosted_gather(q, sites, &input, [main, field], given, found)?
             }
         };
         let mut values = Vec::with_capacity(region.outs.len());
@@ -516,6 +590,7 @@ impl<'a> Lower<'a> {
             view: 0,
             flags: NEAR_FLAGS,
             mask: NEAR_MASK,
+            mask_value: None,
             origin,
             t_min: zero,
             direction: d,
@@ -567,6 +642,7 @@ impl<'a> Lower<'a> {
             view: 1,
             flags: NEAR_FLAGS,
             mask: NEAR_MASK,
+            mask_value: None,
             origin: q,
             t_min: fzero,
             direction: d,
@@ -656,6 +732,7 @@ impl<'a> Lower<'a> {
             view: 0,
             flags: NEAR_FLAGS,
             mask: NEAR_MASK,
+            mask_value: None,
             origin: from,
             t_min: fzero,
             direction: d,
@@ -729,6 +806,7 @@ impl<'a> Lower<'a> {
             view: 2,
             flags: FAR_FLAGS,
             mask: FAR_MASK,
+            mask_value: None,
             origin: p,
             t_min: zero,
             direction: d,
@@ -799,6 +877,7 @@ impl<'a> Lower<'a> {
             view,
             flags: if main { SHADOW_MAIN_FLAGS } else { SHADOW_FLAGS },
             mask: SHADOW_MASK,
+            mask_value: None,
             origin,
             t_min: fzero,
             direction: d,
@@ -812,6 +891,69 @@ impl<'a> Lower<'a> {
         Ok(vec![(Out::Hit, hit)])
     }
 
+    /// The reflections' sun shadow trace's stand-in at `i` of block `b`
+    /// (`splice::reflect_shadow_regions`, `VICTORY_HOST_RT_REFLECT=shadows`):
+    /// RS1 on t354 (the program's second view), no culling, instance mask
+    /// 0x80; RS2 and RS3 on t355 (its first), back faces culled, mask 0x40.
+    /// From the point the reflection ray reached toward the sun, TMin and
+    /// TMax the title's (v7, v8); every triangle opaque, the first hit
+    /// taken (the irradiance cache shadow trace's template: its notes at
+    /// [`SHADOW_FLAGS`]). The hit register: 1 for a hit (the title's
+    /// triangle node pointer, tested against 0 after the region), 0 for a
+    /// miss.
+    /// shortcut: the title takes a triangle at exactly TMin (`t < TMin`
+    /// leaves it, 0xc80) and none at exactly TMax; a ray query takes
+    /// neither end.
+    fn hosted_reflect_shadow(
+        &mut self,
+        inst: &Inst,
+        b: usize,
+        i: usize,
+        region: &splice::Region,
+        program: &splice::Spliced,
+    ) -> Result<(), Why> {
+        let views = splice::views(self.x.native, program).ok_or("the top levels' views")?;
+        let guard = self.guard(b, i)?;
+        let float = |l: &mut Self, reg: u8| -> Result<V, Why> {
+            let v = inst.read(Reg::V(reg)).ok_or("an unread operand")?;
+            l.float_of(v)
+        };
+        let zero = self.s.m.f32(0);
+        let (mut origin, mut direction) = ([zero; 3], [zero; 3]);
+        for a in 0..3 {
+            origin[a] = float(self, REFLECT_SHADOW_POINT[a])?;
+            direction[a] = float(self, REFLECT_SHADOW_DIRECTION[a])?;
+        }
+        let t_min = float(self, REFLECT_SHADOW_TMIN)?;
+        let t_max = float(self, REFLECT_SHADOW_TMAX)?;
+        // (views: t355 the program's first, t354 its second)
+        let field = region.query == Query::ReflectShadowField;
+        let k = usize::from(field);
+        let &(slot, dword) = views.get(k).ok_or("the top levels' views")?;
+        let view = program.first_view + k as u8;
+        let word = self.host_word(RootType::Other(USER_HOST_TLAS + u32::from(view)), slot, dword);
+        let izero = self.s.m.i32(0);
+        let present = self.s.m.cmp(self.cur, pred::NE, word, izero);
+        let gate = self.begin_guarded(guard);
+        let (flags, mask) = if field {
+            (SHADOW_FLAGS, REFLECT_SHADOW_FIELD_MASK)
+        } else {
+            (REFLECT_SHADOW_MAIN_FLAGS, REFLECT_SHADOW_MAIN_MASK)
+        };
+        let ray = Ray { view, flags, mask, mask_value: None, origin, t_min, direction, t_max };
+        // No candidate reaches the body (every triangle is opaque); one
+        // that did would be taken, as the title takes every triangle.
+        let (hit, _) = self.host_query(&ray, present, &[], &mut |l, _, _| Ok((Vec::new(), l.s.m.bool(true))))?;
+        let i32t = self.s.t.i32;
+        let hit = self.s.m.cast(self.cur, Cast::ZExt, hit.hit, i32t);
+        let &[(reg, Out::Hit)] = region.outs else {
+            return Err("a hosted region's output");
+        };
+        let merged = self.end_guarded(gate, &[(hit, izero)]);
+        self.write(inst, Reg::V(reg), merged[0], guard);
+        Ok(())
+    }
+
     /// The gather's live-ins for region `query` (`splice::GATHER_POINT`
     /// ...): the ray, its TMax and for a pair `|p|^2` and the radius, as
     /// floats.
@@ -820,31 +962,37 @@ impl<'a> Lower<'a> {
             let v = inst.read(reg).ok_or("an unread operand")?;
             l.float_of(v)
         };
+        // (`query` may be another gather's region: its registers, the
+        // irradiance cache gather's kind)
+        let regs = splice::gather_registers(query).ok_or("a gather's registers")?;
+        let query = query.as_gather().ok_or("a gather region")?;
         let again = matches!(query, Query::GatherMainOn | Query::GatherPairOn);
         let (points, t_max, reach) = if again {
-            (GATHER_AGAIN_POINT, GATHER_AGAIN_TMAX, GATHER_AGAIN_REACH)
+            (regs.again_point, regs.again_t_max, regs.again_reach)
         } else {
-            (GATHER_POINT, GATHER_TMAX, GATHER_REACH)
+            (regs.point, regs.t_max, regs.reach)
         };
         let zero = self.s.m.f32(0);
         let (mut point, mut direction) = ([zero; 3], [zero; 3]);
         for a in 0..3 {
             point[a] = float(self, Reg::V(points[a]))?;
-            direction[a] = float(self, Reg::V(GATHER_DIRECTION[a]))?;
+            direction[a] = float(self, Reg::V(regs.direction[a]))?;
         }
         let t_max = if query == Query::GatherFar { self.s.m.f32(FAR) } else { float(self, Reg::V(t_max))? };
         let reach = if matches!(query, Query::GatherPair | Query::GatherPairOn) {
-            Some((float(self, Reg::V(reach))?, float(self, Reg::S(GATHER_RADIUS))?))
+            Some((float(self, Reg::V(reach))?, float(self, Reg::S(regs.radius))?))
         } else {
             None
         };
-        Ok(GatherIn { point, direction, t_max, reach })
+        Ok(GatherIn { point, direction, t_max, reach, mask: regs.mask })
     }
 
     /// The gather's regions but the far field's (`splice::gather_regions`):
     /// G1 (L1 on t355), G2 and G3 (L2, L3 on t356), G58 and G46 (L5, L4 on
     /// t355, then for their misses the sphere step and L8, L6 on t356), each
     /// with its post-block. `views` and `given`: t356's and t355's.
+    /// With `found` (the alpha gather's A1 and A2) also [`Out::Found`] and
+    /// [`Out::GatherId8Packed`] ([`Lower::alpha_outs`]).
     fn hosted_gather(
         &mut self,
         query: Query,
@@ -852,6 +1000,7 @@ impl<'a> Lower<'a> {
         input: &GatherIn,
         views: [u8; 2],
         given: [V; 2],
+        found: bool,
     ) -> Result<Vec<(Out, V)>, Why> {
         let (far, izero, id_none) = (self.s.m.f32(FAR), self.s.m.i32(0), self.s.m.i32(31));
         let (p, d) = (input.point, input.direction);
@@ -860,24 +1009,27 @@ impl<'a> Lower<'a> {
             Query::GatherMain | Query::GatherMainOn => {
                 // L2, L3: tT, t9, id9, tB from 10000, 31 (0xa5c-0xac0, 0x29c8-0x2a30)
                 let start = [far, far, id_none, far];
-                let (hit, tr) = self.gather_query(sites, views[0], Body::Main, p, d, input.t_max, given[0], &start)?;
+                let (hit, tr) = self.gather_query(sites, views[0], Body::Main, input.mask, p, d, input.t_max, given[0], &start)?;
                 let c = self.cur;
                 let before9 = self.s.m.cmp(c, pred::OLE, tr[1], hit.t);
                 let id9 = self.s.m.select(c, before9, tr[2], id_none);
                 let mut outs = vec![(Out::Id9, id9)];
                 outs.extend(gather_post(self, &hit, tr[3], None, None));
+                if found {
+                    self.alpha_outs(&mut outs, hit.hit, tr[3]);
+                }
                 Ok(outs)
             }
             Query::GatherField => {
                 // L1: t1, t8, id8, tT, rec, t9, id9, tB (0x7f8-0x86c)
                 let start = [far, far, izero, far, izero, far, id_none, far];
-                let (hit, tr) = self.gather_query(sites, views[1], Body::Near, p, d, input.t_max, given[1], &start)?;
+                let (hit, tr) = self.gather_query(sites, views[1], Body::Near, input.mask, p, d, input.t_max, given[1], &start)?;
                 Ok(gather_field_post(self, &hit, &tr))
             }
             Query::GatherPair | Query::GatherPairOn => {
                 let (q, r) = input.reach.ok_or("a pair's sphere")?;
                 let start = [far, far, izero, far, izero, far, id_none, far];
-                let (hit1, tr) = self.gather_query(sites, views[1], Body::Near, p, d, input.t_max, given[1], &start)?;
+                let (hit1, tr) = self.gather_query(sites, views[1], Body::Near, input.mask, p, d, input.t_max, given[1], &start)?;
                 // After L5 (0x5040-0x506c) or L4 (0x4440-0x446c), with its t:
                 // the translucent record, the 0x200 surface's id.
                 let first = gather_first_outs(self, &hit1, &tr);
@@ -911,7 +1063,7 @@ impl<'a> Lower<'a> {
                 let gate2 = self.s.m.bin(c, Bin::And, given[0], run2);
                 // L8, L6: t1, t8, id8, tT, tB carried from the first
                 let carried = [tr[0], tr[1], tr[2], tr[3], tr[7]];
-                let (hit2, tr2) = self.gather_query(sites, views[0], Body::Second, from, d, left, gate2, &carried)?;
+                let (hit2, tr2) = self.gather_query(sites, views[0], Body::Second, input.mask, from, d, left, gate2, &carried)?;
                 // The merged post-block (0x8ec8-0x9198, 0x5b50-0x5e24): the
                 // first query's hit, else the second's where it ran.
                 let c = self.cur;
@@ -941,10 +1093,75 @@ impl<'a> Lower<'a> {
                 outs.push((Out::Surface, surface));
                 outs.push((Out::FromL3, from_second));
                 outs.extend(gather_post(self, &merged, tr2[4], Some((tr2[1], tr2[2])), Some(step)));
+                if found {
+                    self.alpha_outs(&mut outs, merged.hit, tr2[4]);
+                }
                 Ok(outs)
             }
             _ => Err("a gather region"),
         }
+    }
+
+    /// The alpha gather's last lines of A1's and A2's post-blocks
+    /// (0x1134-0x1170, 0x2c44-0x2ca4): [`Out::Found`], 1 on a hit and on a
+    /// miss `10000 > tB` (`hit` the committed hit, `t_b` the back tracker);
+    /// where `outs` has [`Out::GatherId8`], [`Out::GatherId8Packed`], its
+    /// value `<< 10 & 0x1fc00` (0 where it is 0).
+    fn alpha_outs(&mut self, outs: &mut Vec<(Out, V)>, hit: V, t_b: V) {
+        let c = self.cur;
+        let i32t = self.s.t.i32;
+        let far = self.s.m.f32(FAR);
+        let has_b = self.s.m.cmp(c, pred::OGT, far, t_b);
+        let found = self.s.m.bin(c, Bin::Or, hit, has_b);
+        let found = self.s.m.cast(c, Cast::ZExt, found, i32t);
+        outs.push((Out::Found, found));
+        if let Some(&(_, id8)) = outs.iter().find(|o| o.0 == Out::GatherId8) {
+            let (k10, bits) = (self.s.m.i32(10), self.s.m.i32(ALPHA_ID8_BITS));
+            let packed = self.s.m.bin(c, Bin::Shl, id8, k10);
+            let packed = self.s.m.bin(c, Bin::And, packed, bits);
+            outs.push((Out::GatherId8Packed, packed));
+        }
+    }
+
+    /// The alpha gather's A4 (`splice::alpha_gather_regions`): L4 on t355
+    /// from the probe `p` straight up to A1's TMax, back faces culled,
+    /// instance mask 0x58; its candidate code (0x40f0-0x41f0, `site` its
+    /// one kept load of `t340[m]` dword 0) commits a plain surface (none of
+    /// 0x1000, 0x800, 0x3c000) that is not 0x200 and keeps the nearest
+    /// 0x200 one's id (t9, id9 from 10000, 31); its post-block (0x434c)
+    /// that id if it is not past the hit (`t9 <= t`), else 31. (Its
+    /// tracker of the nearest 0x3c000 surface, v24, is read by nothing
+    /// after the region.)
+    fn alpha_up(
+        &mut self,
+        site: (usize, Option<usize>),
+        p: [V; 3],
+        t_max: V,
+        view: u8,
+        present: V,
+    ) -> Result<Vec<(Out, V)>, Why> {
+        let (zero, one, far, id_none) = (self.s.m.f32(0), self.s.m.f32(ONE), self.s.m.f32(FAR), self.s.m.i32(31));
+        let up = [zero, zero, one];
+        let ray = Ray { view, flags: UP_FLAGS, mask: UP_MASK, mask_value: None, origin: p, t_min: zero, direction: up, t_max };
+        let (hit, tr) = self.host_query(&ray, present, &[far, id_none], &mut |l, c, tr| {
+            let f = l.material(site, c.hit_group)?;
+            let surface = l.flag(f, SURFACE);
+            let marked8 = l.flag(f, MARKED_800);
+            let translucent = l.flag(f, TRANSLUCENT);
+            let marked2 = l.flag(f, MARKED_200);
+            let plain = l.none_of(&[surface, marked8, translucent]);
+            let cur = l.cur;
+            let yes = l.s.m.bool(true);
+            let not2 = l.s.m.bin(cur, Bin::Xor, marked2, yes);
+            let commit = l.s.m.bin(cur, Bin::And, plain, not2);
+            let when = l.s.m.bin(cur, Bin::And, plain, marked2);
+            let (t9, id9) = l.nearest_id(c, when, tr[0], tr[1], false);
+            Ok((vec![t9, id9], commit))
+        })?;
+        let c = self.cur;
+        let before9 = self.s.m.cmp(c, pred::OLE, tr[0], hit.t);
+        let id9 = self.s.m.select(c, before9, tr[1], id_none);
+        Ok(vec![(Out::Id9, id9)])
     }
 
     /// One of the gather's queries on view `view` (`sites`: its kept loads
@@ -956,6 +1173,7 @@ impl<'a> Lower<'a> {
         sites: (usize, [usize; 2]),
         view: u8,
         body: Body,
+        mask: u32,
         origin: [V; 3],
         direction: [V; 3],
         t_max: V,
@@ -963,7 +1181,7 @@ impl<'a> Lower<'a> {
         start: &[V],
     ) -> Result<(Committed, Vec<V>), Why> {
         let t_min = self.s.m.f32(0);
-        let ray = Ray { view, flags: GATHER_FLAGS, mask: GATHER_MASK, origin, t_min, direction, t_max };
+        let ray = Ray { view, flags: GATHER_FLAGS, mask, mask_value: None, origin, t_min, direction, t_max };
         let (b, [s0, s1]) = sites;
         self.host_query(&ray, present, start, &mut |l, c, tr| {
             let f = l.material((b, Some(s0)), c.hit_group)?;
@@ -1049,6 +1267,7 @@ impl<'a> Lower<'a> {
             view,
             flags: GATHER_FLAGS,
             mask: GATHER_FAR_MASK,
+            mask_value: None,
             origin: input.point,
             t_min: zero,
             direction: input.direction,
@@ -1112,20 +1331,20 @@ impl<'a> Lower<'a> {
     }
 
     /// Whether `f` has any of the bits `bits` (i1).
-    fn flag(&mut self, f: V, bits: u32) -> V {
+    pub(super) fn flag(&mut self, f: V, bits: u32) -> V {
         let c = self.cur;
         let (b, zero) = (self.s.m.i32(bits), self.s.m.i32(0));
         let x = self.s.m.bin(c, Bin::And, f, b);
         self.s.m.cmp(c, pred::NE, x, zero)
     }
 
-    fn low_bits(&mut self, x: V, mask: u32) -> V {
+    pub(super) fn low_bits(&mut self, x: V, mask: u32) -> V {
         let m = self.s.m.i32(mask);
         self.s.m.bin(self.cur, Bin::And, x, m)
     }
 
     /// None of `flags` (i1s).
-    fn none_of(&mut self, flags: &[V]) -> V {
+    pub(super) fn none_of(&mut self, flags: &[V]) -> V {
         let c = self.cur;
         let mut any = self.s.m.bool(false);
         for &f in flags {
@@ -1136,7 +1355,7 @@ impl<'a> Lower<'a> {
     }
 
     /// `flag` and none of `before` (the title's nested tests).
-    fn only(&mut self, flag: V, before: &[V]) -> V {
+    pub(super) fn only(&mut self, flag: V, before: &[V]) -> V {
         let none = self.none_of(before);
         self.s.m.bin(self.cur, Bin::And, none, flag)
     }
@@ -1144,7 +1363,7 @@ impl<'a> Lower<'a> {
     /// Where `when` and the candidate is nearer than `t`: its distance and
     /// its instance's id (low 10 bits; plus 1 with `plus_one`), else `t`
     /// and `id`.
-    fn nearest_id(&mut self, c: &Candidate, when: V, t: V, id: V, plus_one: bool) -> (V, V) {
+    pub(super) fn nearest_id(&mut self, c: &Candidate, when: V, t: V, id: V, plus_one: bool) -> (V, V) {
         let cur = self.cur;
         let nearer = self.s.m.cmp(cur, pred::OLT, c.t, t);
         let take = self.s.m.bin(cur, Bin::And, when, nearer);
@@ -1161,7 +1380,7 @@ impl<'a> Lower<'a> {
     /// own result register keeps, after the region, the value it had
     /// before (the code after the region does not read it in the lanes
     /// that run the region: `splice::escaping`).
-    fn material(&mut self, site: (usize, Option<usize>), m: V) -> Result<V, Why> {
+    pub(super) fn material(&mut self, site: (usize, Option<usize>), m: V) -> Result<V, Why> {
         let (b, Some(i)) = site else {
             return Err("a material load");
         };
@@ -1194,7 +1413,7 @@ impl<'a> Lower<'a> {
 
     /// Whether `ray` is traced: the host has its top level (`present`),
     /// its floats are finite, its direction is not zero, TMin <= TMax.
-    fn traceable(&mut self, ray: &Ray, present: V) -> V {
+    pub(super) fn traceable(&mut self, ray: &Ray, present: V) -> V {
         let c = self.cur;
         let (magnitude, infinity) = (self.s.m.i32(0x7fff_ffff), self.s.m.i32(0x7f80_0000));
         let mut ok = present;
@@ -1219,21 +1438,23 @@ impl<'a> Lower<'a> {
     /// a ray traced, 2 a ray asked, 3 and 4 a ray traced that met a
     /// candidate facing front, back: `HITS_COUNTS`) of the top level `view`
     /// counted in block `at`, an atomic add of 1 ([`Lower::count_by`]: of
-    /// `by`) to dword `32 * (what * HOST_TLAS_VIEWS + view) + (lane & 31)`
-    /// of `u<SLOT_HITS>`. Its result is not used.
-    fn count_hit(&mut self, at: usize, view: u8, what: u8) {
+    /// `by`) to dword `32 * (what * HITS_VIEWS + view) + (lane & 31)` of
+    /// `u<SLOT_HITS>`, `view` counted as [`COUNT_AS`] says while it says
+    /// so. Its result is not used.
+    pub(super) fn count_hit(&mut self, at: usize, view: u8, what: u8) {
         let one = self.s.m.i32(1);
         self.count_by(at, view, what, one);
     }
 
     /// [`Lower::count_hit`] adding `by` (an i32).
-    fn count_by(&mut self, at: usize, view: u8, what: u8, by: V) {
+    pub(super) fn count_by(&mut self, at: usize, view: u8, what: u8, by: V) {
         let i32t = self.s.t.i32;
         self.s.flags |= flags::WAVE_OPS;
         let lane = self.s.op(at, "waveGetLaneIndex", Attr::ReadOnly, i32t, 111, &[]);
         let k31 = self.s.m.i32(31);
         let spread = self.s.m.bin(at, Bin::And, lane, k31);
-        let first = self.s.m.i32(32 * (u32::from(what) * u32::from(HOST_TLAS_VIEWS) + u32::from(view)));
+        let view = COUNT_AS.get().iter().flatten().find(|c| c.0 == view).map_or(view, |c| c.1);
+        let first = self.s.m.i32(32 * (u32::from(what) * u32::from(HITS_VIEWS) + u32::from(view)));
         let dword = self.s.m.bin(at, Bin::Add, spread, first);
         let k2 = self.s.m.i32(2);
         let byte = self.s.m.bin(at, Bin::Shl, dword, k2);
@@ -1249,7 +1470,7 @@ impl<'a> Lower<'a> {
     /// walk (their start where nothing was traced). Leaves `self.cur` at
     /// the join after it.
     #[allow(clippy::type_complexity)]
-    fn host_query(
+    pub(super) fn host_query(
         &mut self,
         ray: &Ray,
         present: V,
@@ -1279,7 +1500,11 @@ impl<'a> Lower<'a> {
         // The walk begun.
         let tlas = self.s.root_rtas_handle(SLOT_TLAS + ray.view);
         let q = self.s.ray_query(traced, ray.flags);
-        let (flags, mask) = (self.s.m.i32(ray.flags), self.s.m.i32(ray.mask));
+        let flags = self.s.m.i32(ray.flags);
+        let mask = match ray.mask_value {
+            Some(m) => m,
+            None => self.s.m.i32(ray.mask),
+        };
         self.s.trace_ray_inline(traced, q, tlas, flags, mask, ray.origin, ray.t_min, ray.direction, ray.t_max);
         if splice::hits_on() {
             self.count_hit(traced, ray.view, 1);
@@ -1308,7 +1533,7 @@ impl<'a> Lower<'a> {
         let geometry = read(self, State::CandidateGeometryIndex);
         let primitive = read(self, State::CandidatePrimitiveIndex);
         let hit_group = self.s.m.bin(candidate, Bin::Add, contribution, geometry);
-        let cand = Candidate { t, front, id, hit_group, primitive };
+        let cand = Candidate { t, front, id, hit_group, primitive, contribution, geometry, query: q };
         let mut seen = Vec::new();
         if faces {
             let yes = self.s.m.bool(true);

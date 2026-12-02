@@ -33,6 +33,10 @@
 //! that is not write-watched copies the range whole each time (counted
 //! apart): the pass copies such a copy every frame too, so that is added
 //! copying, not moved.
+//! `VICTORY_SLOT_NOW=first-use` also makes a missing host copy at the
+//! write once a list has picked from the heap. Before then, the heap's
+//! first pass can make the copy. The new view uses the same pending
+//! refresh as a view of an existing copy.
 //!
 //! shortcut: lists that read such a slot before its range's refresh read
 //! the copy as its last refresh left it (a ring's records of the last
@@ -43,30 +47,48 @@
 //! card reads memory when it runs. Bytes written after the taking list's
 //! preparing are seen at the next refresh.
 //!
-//! Off when unset (`VICTORY_SLOT_NOW=1` turns it on), both console profiles
-//! alike. What it did is on a 5 s line ([`line`]).
+//! Off when unset, both console profiles alike. What it did is on a 5 s
+//! line ([`line`]).
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering::Relaxed};
 
-/// `VICTORY_SLOT_NOW` as asked: on only for `1`. Pure, for testing.
-fn parse_on(asked: Option<&str>) -> bool {
-    asked.map(str::trim) == Some("1")
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Mode {
+    Off,
+    Existing,
+    FirstUse,
 }
 
-/// Whether the rule is on (`VICTORY_SLOT_NOW=1`; off when unset).
-pub(crate) fn on() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        let on = parse_on(std::env::var("VICTORY_SLOT_NOW").ok().as_deref());
-        if on {
-            tracing::info!(
+fn parse_mode(asked: Option<&str>) -> Mode {
+    match asked.map(str::trim) {
+        Some("1") => Mode::Existing,
+        Some("first-use") => Mode::FirstUse,
+        _ => Mode::Off,
+    }
+}
+
+fn mode() -> Mode {
+    static MODE: std::sync::OnceLock<Mode> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| {
+        let mode = parse_mode(std::env::var("VICTORY_SLOT_NOW").ok().as_deref());
+        match mode {
+            Mode::Off => {}
+            Mode::Existing => tracing::info!(
                 "buffer views the title writes into shader-visible slots are shown at once on a host copy made already \
                  (VICTORY_SLOT_NOW)"
-            );
+            ),
+            Mode::FirstUse => tracing::info!(
+                "buffer views the title writes into shader-visible slots can make their first copy at the write \
+                 (VICTORY_SLOT_NOW=first-use)"
+            ),
         }
-        on
+        mode
     })
+}
+
+pub(crate) fn on() -> bool {
+    mode() != Mode::Off
 }
 
 /// Whether a title write of `view` is of a buffer a shader may pick from
@@ -83,13 +105,14 @@ pub(crate) fn picked_buffer(view: &crate::descriptor::View) -> bool {
     }
 }
 
-/// What the host can make of a picked buffer view at the title's write,
-/// making nothing it does not have
+/// What the host can make of a picked buffer view at the title's write
 /// (`crate::descriptor::host::make_at_once`).
 #[derive(Debug)]
 pub(crate) enum Made<K> {
     /// Made on a copy made already: the host resource the slot shows.
     Shown(K),
+    /// Made on a copy requested at the write.
+    FirstUse(K),
     /// The copy it would be made on has no host buffer yet.
     NoCopy,
     /// The host would make none (no description, of no elements, not on
@@ -97,11 +120,29 @@ pub(crate) enum Made<K> {
     Refused,
 }
 
+impl<K> Made<K> {
+    fn make_missing(self, eager: bool, make: impl FnOnce() -> Option<K>) -> Self {
+        match self {
+            Self::NoCopy if eager => make().map_or(Self::NoCopy, Self::FirstUse),
+            _ => self,
+        }
+    }
+
+    pub(crate) fn at_first_use(self, pending: &Pending, make: impl FnOnce() -> Option<K>) -> Self {
+        self.make_missing(mode() == Mode::FirstUse && pending.has_picked(), || {
+            count(FIRST_USE_TRIED, 1);
+            make()
+        })
+    }
+}
+
 /// What a title write of a slot does (pure, for testing).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum At {
     /// The slot is made from the view now.
     Now,
+    /// The slot is made now after requesting a host copy.
+    FirstUse,
     /// Left null until a pass or a draw makes it: no host copy yet.
     NoCopy,
     /// Left null: the host makes none.
@@ -121,6 +162,7 @@ pub(crate) fn decide<K>(on: bool, left: bool, view_heap: bool, waiting: bool, pi
     }
     match made() {
         Made::Shown(k) => (At::Now, Some(k)),
+        Made::FirstUse(k) => (At::FirstUse, Some(k)),
         Made::NoCopy => (At::NoCopy, None),
         Made::Refused => (At::Refused, None),
     }
@@ -164,7 +206,7 @@ pub(crate) struct Pending {
 impl Pending {
     /// Slot `index` was made at the title's write.
     pub(crate) fn push(&self, index: u32) -> Put {
-        if !self.picked.load(Relaxed) {
+        if !self.has_picked() {
             return Put::NotPicked;
         }
         let mut set = self.slots.lock().unwrap_or_else(|e| e.into_inner());
@@ -178,9 +220,13 @@ impl Pending {
 
     /// A list picks from the heap.
     pub(crate) fn picked(&self) {
-        if !self.picked.load(Relaxed) {
+        if !self.has_picked() {
             self.picked.store(true, Relaxed);
         }
+    }
+
+    fn has_picked(&self) -> bool {
+        self.picked.load(Relaxed)
     }
 
     /// Whether slots are put (no lock).
@@ -308,7 +354,8 @@ pub(crate) fn submitted(submission: u64) {
 /// Since the last line: picked buffer view writes looked at; made at once
 /// (of them unordered access views; while a list picking from the heap was
 /// in the air; made again before a list took them; on heaps no list picked
-/// from yet); left null for want of a copy; left null, refused; taken by
+/// from yet; made at first use and attempts); left null for want of a copy;
+/// left null, refused; taken by
 /// the heap's pass list (covered by its spans); ranges brought up to date
 /// by a later list using the heap, and their view bytes (of them at a
 /// later draw of a list that used the heap before; on copies not
@@ -320,7 +367,7 @@ pub(crate) fn submitted(submission: u64) {
 /// while slots waited for their range's refresh, their picking lists, and
 /// the waiting slots summed; the time at the writes and at the takes, in
 /// ns (one picked write in 64 timed, times 64).
-pub(crate) static COUNTS: [AtomicU64; 23] = [const { AtomicU64::new(0) }; 23];
+pub(crate) static COUNTS: [AtomicU64; 25] = [const { AtomicU64::new(0) }; 25];
 pub(crate) const WRITES: usize = 0;
 pub(crate) const NOW: usize = 1;
 pub(crate) const NOW_UNORDERED: usize = 2;
@@ -344,6 +391,8 @@ pub(crate) const DRAIN_UNLOOKED_BLOCKS: usize = 19;
 pub(crate) const WAIT_LOOKS: usize = 20;
 pub(crate) const WAIT_LISTS: usize = 21;
 pub(crate) const WAIT_SLOTS: usize = 22;
+const FIRST_USE: usize = 23;
+const FIRST_USE_TRIED: usize = 24;
 
 pub(crate) fn count(i: usize, n: u64) {
     if n != 0 {
@@ -367,8 +416,8 @@ pub(crate) fn write_done(t: Option<std::time::Instant>) {
 pub(crate) fn decided(at: At, unordered: bool) {
     match at {
         At::AsBefore => return,
-        At::Now => {
-            count(NOW, 1);
+        At::Now | At::FirstUse => {
+            count(if at == At::FirstUse { FIRST_USE } else { NOW }, 1);
             count(NOW_UNORDERED, u64::from(unordered));
         }
         At::NoCopy => count(NO_COPY, 1),
@@ -403,8 +452,22 @@ pub(crate) fn line(frames: f64, geo: bool) -> Option<String> {
     } else {
         String::new()
     };
+    let first_use = if mode() == Mode::FirstUse {
+        format!(", {:.1} first-use views made in {:.1} attempts", c[FIRST_USE], c[FIRST_USE_TRIED])
+    } else {
+        String::new()
+    };
     Some(format!(
-        "buffer slots written by the title per frame (VICTORY_SLOT_NOW): {:.1} picked buffer views, {:.1} shown at once          on a host copy made already ({:.1} unordered; {:.1} while a list picking from the heap was in the air, which          reads the copy as its last refresh left it; {:.1} made again before a list took them; {:.1} on heaps no list          picked from yet, left to the first pass), left null: {:.1} no host copy yet, {:.1} refused by the host; taken by          the heap's pass list {:.1} (its spans cover them); ranges brought up to date by another list using the heap          {:.1} ({:.2} MB of view ranges; {:.1} at a later draw of a list that used the heap before; {:.1} on copies not          write-watched, {:.2} MB copied whole each time), {:.1} slots no longer showing the view made at the write, {:.1}          on another copy than the slot shows{unlooked}; {:.1} submissions of picking lists ({:.1} lists) while slots          shown at once waited for their range's refresh ({:.1} slots summed, a lower bound; the lists may not pick          them); time {:.3} ms at the writes (1 picked write in 64 timed) + {:.3} ms at the lists",
+        "buffer slots written by the title per frame (VICTORY_SLOT_NOW): {:.1} picked buffer views, {:.1} shown at once \
+         on a host copy made already{first_use} ({:.1} unordered; {:.1} while a list picking from the heap was in the air, \
+         which reads the copy as its last refresh left it; {:.1} made again before a list took them; {:.1} on heaps no list \
+         picked from yet, left to the first pass), left null: {:.1} no host copy yet, {:.1} refused by the host; taken by \
+         the heap's pass list {:.1} (its spans cover them); ranges brought up to date by another list using the heap \
+         {:.1} ({:.2} MB of view ranges; {:.1} at a later draw of a list that used the heap before; {:.1} on copies not \
+         write-watched, {:.2} MB copied whole each time), {:.1} slots no longer showing the view made at the write, {:.1} \
+         on another copy than the slot shows{unlooked}; {:.1} submissions of picking lists ({:.1} lists) while slots \
+         shown at once waited for their range's refresh ({:.1} slots summed, a lower bound; the lists may not pick \
+         them); time {:.3} ms at the writes (1 picked write in 64 timed) + {:.3} ms at the lists",
         c[WRITES],
         c[NOW],
         c[NOW_UNORDERED],
@@ -435,11 +498,25 @@ mod tests {
     use crate::descriptor::View;
 
     #[test]
-    fn switch_is_on_only_for_one() {
-        assert!(!parse_on(None));
-        assert!(!parse_on(Some("0")));
-        assert!(!parse_on(Some("")));
-        assert!(parse_on(Some("1")));
+    fn switch_distinguishes_existing_copies_and_first_use() {
+        assert_eq!(parse_mode(None), Mode::Off);
+        assert_eq!(parse_mode(Some("0")), Mode::Off);
+        assert_eq!(parse_mode(Some("")), Mode::Off);
+        assert_eq!(parse_mode(Some("1")), Mode::Existing);
+        assert_eq!(parse_mode(Some("first-use")), Mode::FirstUse);
+    }
+
+    #[test]
+    fn first_use_only_tries_to_make_a_missing_copy() {
+        let unexpected = || panic!("only the first-use mode should try to make a missing copy");
+        assert!(matches!(Made::Shown(1).make_missing(true, unexpected), Made::Shown(1)));
+        assert!(matches!(Made::Refused.make_missing(true, unexpected), Made::Refused));
+        assert!(matches!(Made::NoCopy.make_missing(false, unexpected), Made::NoCopy));
+        assert!(matches!(Made::<u32>::NoCopy.make_missing(true, || None), Made::NoCopy));
+        assert_eq!(
+            decide(true, true, true, false, true, || Made::NoCopy.make_missing(true, || Some(7))),
+            (At::FirstUse, Some(7))
+        );
     }
 
     /// The rule shows a written buffer view at once only on a copy made

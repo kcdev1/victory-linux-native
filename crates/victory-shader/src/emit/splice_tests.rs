@@ -1152,3 +1152,1172 @@ mod gather {
         }
     }
 }
+
+/// The primary gather (`splice::primary_gather_regions`,
+/// `VICTORY_HOST_RT_GATHERS=primary`) on the title's own container:
+/// `VICTORY_PRIMARY_GATHER_CONTAINER=<file>` (`3592426e3e9142d8.compute`);
+/// skipped without it. The test against the irradiance cache gather's
+/// container needs `VICTORY_IC_GATHER_CONTAINER` as well.
+mod primary_gather {
+    use super::{SLOT_TLAS, USER_HOST_TLAS, lower, native, translate};
+    use crate::ir::Reg;
+    use crate::native::RootType;
+    use crate::splice::{self, PRIMARY_GATHER_PROGRAM, TEST_IC_GATHER, TEST_IC_SHADOW, TEST_PRIMARY_GATHER, TEST_PROBES};
+    use std::collections::BTreeMap;
+
+    fn container_of(name: &str) -> Option<Vec<u8>> {
+        let Some(path) = std::env::var_os(name) else {
+            eprintln!("{name} names no container; skipped");
+            return None;
+        };
+        Some(std::fs::read(path).unwrap())
+    }
+
+    fn container() -> Option<Vec<u8>> {
+        container_of("VICTORY_PRIMARY_GATHER_CONTAINER")
+    }
+
+    /// `bytes` translated for waves of 32 with the probes' switch, the
+    /// irradiance cache's two and `primary` as given.
+    fn translated(
+        bytes: &[u8],
+        probes: bool,
+        ic: bool,
+        primary: bool,
+    ) -> Result<super::HostShader, crate::ShaderError> {
+        let wave = lower::TEST_HOST_WAVE.replace(Some(32));
+        let was = TEST_PROBES.replace(Some(probes));
+        let was_shadow = TEST_IC_SHADOW.replace(Some(ic));
+        let was_gather = TEST_IC_GATHER.replace(Some(ic));
+        let was_primary = TEST_PRIMARY_GATHER.replace(Some(primary));
+        let r = translate(bytes);
+        TEST_PRIMARY_GATHER.set(was_primary);
+        TEST_IC_GATHER.set(was_gather);
+        TEST_IC_SHADOW.set(was_shadow);
+        TEST_PROBES.set(was);
+        lower::TEST_HOST_WAVE.set(wave);
+        r
+    }
+
+    /// The primary gather is spliced only with the probes' switch and
+    /// `primary`; the irradiance cache's entries and its own do not turn
+    /// each other's programs on.
+    #[test]
+    fn the_primary_gather_needs_both_switches() {
+        let hash = |s: &str| u64::from_str_radix(s, 16).unwrap();
+        let was = (TEST_PROBES.get(), TEST_IC_GATHER.get(), TEST_PRIMARY_GATHER.get());
+        for (probes, ic, primary) in
+            [(false, false, false), (true, false, false), (false, false, true), (true, true, false), (true, false, true)]
+        {
+            TEST_PROBES.set(Some(probes));
+            TEST_IC_GATHER.set(Some(ic));
+            TEST_PRIMARY_GATHER.set(Some(primary));
+            assert_eq!(splice::spliced(hash(splice::PRIMARY_GATHER)).is_some(), probes && primary);
+            assert_eq!(splice::spliced_named(splice::PRIMARY_GATHER).is_some(), probes && primary);
+            assert_eq!(splice::spliced(hash(splice::IC_GATHER)).is_some(), probes && ic);
+        }
+        TEST_PROBES.set(was.0);
+        TEST_IC_GATHER.set(was.1);
+        TEST_PRIMARY_GATHER.set(was.2);
+        assert!(std::ptr::eq(splice::view_program(8).unwrap(), &PRIMARY_GATHER_PROGRAM));
+        assert!(std::ptr::eq(splice::view_program(10).unwrap(), &PRIMARY_GATHER_PROGRAM));
+    }
+
+    /// The switch is a list, and the cache key's record names each program
+    /// it splices and nothing else.
+    #[test]
+    fn the_gathers_switch_is_keyed_by_the_programs_it_splices() {
+        let key = |v: &str| splice::gathers_key(v).map(|k| String::from_utf8(k).unwrap());
+        assert_eq!(key("primary").as_deref(), Some("VICTORY_HOST_RT_GATHERS:primary=3592426e3e9142d8"));
+        assert_eq!(key(" Primary , other"), key("primary"));
+        for none in ["", "primaries", "other", "0"] {
+            assert_eq!(key(none), None, "{none}");
+        }
+        for (name, program) in splice::GATHERS {
+            assert!(key(name).unwrap().contains(program));
+            assert!(splice::PROGRAMS.iter().any(|s| s.hash == program));
+        }
+    }
+
+    /// Each of its regions is the irradiance cache gather's region it is
+    /// lowered as, with registers of its own, and the stand-in's reads are
+    /// those registers.
+    #[test]
+    fn each_region_is_lowered_as_the_gathers_of_its_kind() {
+        let (ic, own) = (splice::gather_regions(), splice::primary_gather_regions());
+        assert_eq!(ic.len(), own.len());
+        let regs = splice::gather_registers(splice::Query::PrimaryPair).unwrap();
+        for (a, b) in ic.iter().zip(&own) {
+            assert_eq!(b.query.as_gather(), Some(a.query));
+            assert_eq!(a.query.as_gather(), Some(a.query));
+            assert!(std::ptr::eq(splice::gather_registers(b.query).unwrap(), regs));
+            assert!(!std::ptr::eq(splice::gather_registers(a.query).unwrap(), regs));
+            // The same outs, in the same order.
+            let kinds = |r: &splice::Region| r.outs.iter().map(|o| o.1).collect::<Vec<_>>();
+            assert_eq!(kinds(a), kinds(b), "{:?}", b.query);
+            assert_eq!((a.holes.len(), a.materials.len()), (b.holes.len(), b.materials.len()));
+            assert_eq!(a.exec_copy.is_some(), b.exec_copy.is_some());
+            let again = matches!(a.query, splice::Query::GatherMainOn | splice::Query::GatherPairOn);
+            let mut want: Vec<u8> = if again { regs.again_point.to_vec() } else { regs.point.to_vec() };
+            want.extend(regs.direction);
+            if a.query != splice::Query::GatherFar {
+                want.push(if again { regs.again_t_max } else { regs.t_max });
+            }
+            if matches!(a.query, splice::Query::GatherPair | splice::Query::GatherPairOn) {
+                want.push(if again { regs.again_reach } else { regs.reach });
+                assert_eq!(b.scalars, [regs.radius]);
+            } else {
+                assert!(b.scalars.is_empty());
+            }
+            assert_eq!(b.vectors, want, "{:?}", b.query);
+        }
+        assert_eq!(splice::Query::Near.as_gather(), None);
+        assert!(splice::gather_registers(splice::Query::ShadowMain).is_none());
+    }
+
+    /// Each region leaves for the code after it exactly what its stand-in
+    /// writes (and G7 its EXEC copy, s13), and the splice is made.
+    #[test]
+    fn every_value_a_primary_region_leaves_is_accounted_for() {
+        let Some(bytes) = container() else { return };
+        let native = native(&bytes);
+        let p = crate::spill::build(&native).unwrap();
+        let st = crate::structure::structure(&p).unwrap();
+        let mut wrong = Vec::new();
+        for r in splice::primary_gather_regions() {
+            let at = splice::escaping_at(&p, &st, &r).unwrap();
+            let shown: Vec<String> = at.iter().map(|(reg, o)| format!("{reg:?}@{o:#x}")).collect();
+            eprintln!("{:?} [{:#x}, {:#x}) leaves {}", r.query, r.entry, r.exit, shown.join(" "));
+            let mut left: Vec<Reg> = at.iter().map(|e| e.0).collect();
+            left.sort();
+            let mut want = splice::written(&r);
+            want.extend(r.exec_copy.map(Reg::S));
+            want.sort();
+            if left != want {
+                wrong.push(format!("{:?}: leaves {left:?}, its stand-in writes {want:?}", r.query));
+            }
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+        splice::build(&native, &p, &PRIMARY_GATHER_PROGRAM).unwrap();
+    }
+
+    /// Inside each region only its kept material loads, its stand-in, G7's
+    /// EXEC copy and, for a region of parts, the jumps from its entry and to
+    /// its exit; no node test, no load through a structure's address and no
+    /// LDS stack left anywhere in the program; and every instruction outside
+    /// the regions is there as it was, in its order.
+    #[test]
+    fn no_node_test_or_structure_load_is_left() {
+        let Some(bytes) = container() else { return };
+        let native = native(&bytes);
+        let p0 = crate::spill::build(&native).unwrap();
+        let p = splice::build(&native, &p0, &PRIMARY_GATHER_PROGRAM).unwrap();
+        let regions = splice::primary_gather_regions();
+        let insts = || p.blocks.iter().flat_map(|b| &b.insts);
+        for r in &regions {
+            let mut inside: Vec<(usize, &str)> =
+                insts().filter(|i| r.contains(i.machine.offset)).map(|i| (i.machine.offset, i.name())).collect();
+            inside.sort();
+            let names: Vec<&str> = inside.iter().map(|i| i.1).collect();
+            let mut want = Vec::new();
+            if !r.holes.is_empty() {
+                want.push("s_branch");
+            }
+            want.extend(r.materials.iter().map(|_| "buffer_load_dword"));
+            want.push(crate::gfx10::HOSTED);
+            if r.exec_copy.is_some() {
+                want.push("s_mov_b32");
+            }
+            if !r.holes.is_empty() {
+                want.push("s_branch");
+            }
+            assert_eq!(names, want, "{:?}", r.query);
+            if !r.holes.is_empty() {
+                assert_eq!(inside[0].0, r.entry, "{:?}: the entry's jump", r.query);
+            }
+            let kept: Vec<usize> = inside.iter().filter(|i| i.1 == "buffer_load_dword").map(|i| i.0).collect();
+            assert_eq!(kept, r.materials, "{:?}", r.query);
+        }
+        for i in insts() {
+            let name = i.name();
+            assert!(!name.starts_with("image_bvh"), "a node test at {:#x}", i.machine.offset);
+            assert!(
+                !(name.starts_with("global_") || name.starts_with("flat_") || name.starts_with("ds_")),
+                "{name} at {:#x}",
+                i.machine.offset
+            );
+        }
+        let before = p0.blocks.iter().flat_map(|b| &b.insts).filter(|i| i.name().starts_with("image_bvh")).count();
+        assert_eq!(before, 8);
+        // Outside the regions: the machine words as they were.
+        let outside = |p: &crate::ir::Program| {
+            let mut v: Vec<(usize, Vec<u32>)> = p
+                .blocks
+                .iter()
+                .flat_map(|b| &b.insts)
+                .filter(|i| !regions.iter().any(|r| r.contains(i.machine.offset)))
+                .map(|i| (i.machine.offset, i.machine.words.clone()))
+                .collect();
+            v.sort();
+            v.dedup();
+            v
+        };
+        assert_eq!(outside(&p), outside(&p0), "an instruction outside the regions changed");
+    }
+
+    /// An instruction's mnemonic and operands with the register numbers
+    /// and the branch target taken out (`v_cndmask_b32 v#, 0, v#, vcc_lo`):
+    /// what two inlinings of one function share.
+    pub(super) fn shape(i: &crate::gfx10::Instruction) -> String {
+        let text = i.text(false);
+        let bytes = text.as_bytes();
+        let Some(space) = text.find(' ') else { return text };
+        let mut out = text[..space].to_owned();
+        let mut k = space;
+        while k < bytes.len() {
+            let c = bytes[k] as char;
+            let word = k > 0 && (bytes[k - 1].is_ascii_alphanumeric() || bytes[k - 1] == b'_');
+            let register = (c == 'v' || c == 's')
+                && !word
+                && bytes.get(k + 1).is_some_and(|n| n.is_ascii_digit() || *n == b'[');
+            if register {
+                out.push(c);
+                out.push('#');
+                k += 1;
+                if bytes[k] == b'[' {
+                    // a range `[a:b]`: its length stays
+                    let end = k + text[k..].find(']').unwrap();
+                    let (a, b) = text[k + 1..end].split_once(':').unwrap();
+                    out.push_str(&format!("x{}", b.parse::<u32>().unwrap() - a.parse::<u32>().unwrap() + 1));
+                    k = end + 1;
+                } else {
+                    while k < bytes.len() && bytes[k].is_ascii_digit() {
+                        k += 1;
+                    }
+                }
+            } else if text[k..].starts_with("label_") {
+                out.push_str("label");
+                k += 6;
+                while k < bytes.len() && bytes[k].is_ascii_hexdigit() {
+                    k += 1;
+                }
+            } else {
+                out.push(c);
+                k += 1;
+            }
+        }
+        out
+    }
+
+    /// The trace is the irradiance cache gather's: region by region the
+    /// same instructions (mnemonic, literals, operand kinds; registers and
+    /// branch targets aside, [`shape`]), as many of each; so are the spans
+    /// the regions' rays come from. (Their order differs only by neighbours
+    /// the scheduler swapped; the pairing one by one, with every branch to
+    /// its pair's target, was made offline for the decode.) And the
+    /// instructions the decode names are each other's.
+    #[test]
+    fn the_trace_is_the_irradiance_cache_gathers() {
+        let Some(bytes) = container() else { return };
+        let Some(ic_bytes) = container_of("VICTORY_IC_GATHER_CONTAINER") else { return };
+        let (own, ic) = (native(&bytes), native(&ic_bytes));
+        let own = crate::gfx10::decode(&own.patched_code()).unwrap();
+        let ic = crate::gfx10::decode(&ic.patched_code()).unwrap();
+        let shapes = |list: &[crate::gfx10::Instruction], inside: &dyn Fn(usize) -> bool| {
+            let mut m: BTreeMap<String, u32> = BTreeMap::new();
+            for i in list.iter().filter(|i| inside(i.offset)) {
+                *m.entry(shape(i)).or_default() += 1;
+            }
+            m
+        };
+        let total = |m: &BTreeMap<String, u32>| m.values().sum::<u32>();
+        let mut counted = 0;
+        for (a, b) in splice::gather_regions().iter().zip(&splice::primary_gather_regions()) {
+            let (sa, sb) = (shapes(&ic, &|o| a.contains(o)), shapes(&own, &|o| b.contains(o)));
+            eprintln!("{:?}: {} instructions, {} shapes", b.query, total(&sb), sb.len());
+            assert!(total(&sa) > 300);
+            counted += total(&sa);
+            assert_eq!(sa, sb, "{:?} is not {:?}", b.query, a.query);
+        }
+        assert_eq!(counted, 5010, "the regions' instructions");
+        // The whole trace of the first six loops, the code between the
+        // regions with it (the rays' TMax, the second trace's origin, the
+        // lanes each region takes), L8's part and L7's.
+        for (a, b) in [((0x628, 0x5e24), (0x70c, 0x5f04)), ((0x84e8, 0x9198), (0x8d20, 0x99d0)), ((0x6f90, 0x77d0), (0x7724, 0x7f68))] {
+            let (sa, sb) = (shapes(&ic, &|o| (a.0..a.1).contains(&o)), shapes(&own, &|o| (b.0..b.1).contains(&o)));
+            assert_eq!(sa, sb, "[{:#x}, {:#x}) is not [{:#x}, {:#x})", b.0, b.1, a.0, a.1);
+        }
+        // The instance masks: 0x58 in seven loops, any bit in L7; in both.
+        for list in [&ic, &own] {
+            let masks = list.iter().filter(|i| i.text(false).contains("lit(0x58000000)")).count();
+            assert_eq!(masks, 7);
+        }
+        let at = |list: &[crate::gfx10::Instruction], o: usize| {
+            let n = list.binary_search_by_key(&o, |i| i.offset).unwrap_or_else(|_| panic!("no instruction at {o:#x}"));
+            shape(&list[n])
+        };
+        // The second trace's origin and reach, the first's reach, the
+        // radius; each region's exit; each node test; each material load.
+        let named = [(0x27e8, 0x28c8), (0x27f0, 0x28d0), (0x27f8, 0x28d8), (0x2834, 0x2914), (0x8e4, 0x9c8), (0x644, 0x728)];
+        for (a, b) in named {
+            assert_eq!(at(&ic, a), at(&own, b), "{a:#x} and {b:#x}");
+        }
+        for (a, b) in splice::gather_regions().iter().zip(&splice::primary_gather_regions()) {
+            assert_eq!(at(&ic, a.exit), at(&own, b.exit), "{:?}'s exit", b.query);
+            for (x, y) in a.materials.iter().zip(b.materials) {
+                assert_eq!(at(&ic, *x), at(&own, *y), "{:?}'s material load", b.query);
+            }
+        }
+    }
+
+    /// The program changes only with the probes' switch and `primary`: with
+    /// either alone, or with the irradiance cache's entries, it translates
+    /// as without any; with both, three host top levels as root SRVs (views
+    /// 8-10) and their user-data words for the title views t356 (table
+    /// dword 16), t355 (32) and t357 (48) of slot 1, and title memory by
+    /// address no longer read.
+    #[test]
+    fn the_primary_switch_changes_the_primary_gather() {
+        let Some(bytes) = container() else { return };
+        let unset = translated(&bytes, false, false, false).unwrap();
+        for (probes, ic, primary) in [(true, false, false), (false, false, true), (true, true, false), (false, true, true)] {
+            let other = translated(&bytes, probes, ic, primary).unwrap();
+            assert_eq!(other.dxil, unset.dxil, "changed with probes {probes} ic {ic} primary {primary}");
+        }
+        let spliced = translated(&bytes, true, false, true).unwrap();
+        assert_ne!(spliced.dxil, unset.dxil);
+        assert_eq!(translated(&bytes, true, true, true).unwrap().dxil, spliced.dxil, "the cache's switch changed it");
+        let first = PRIMARY_GATHER_PROGRAM.first_view;
+        assert_eq!(first, 8);
+        for k in 0..splice::VIEWS {
+            let own = (first..first + 3).contains(&k);
+            assert_eq!(spliced.root_srvs.contains(&(SLOT_TLAS + k)), own, "{:?}", spliced.root_srvs);
+            assert!(!unset.root_srvs.contains(&(SLOT_TLAS + k)));
+        }
+        let mut views: Vec<(u32, u8, u32)> = spliced
+            .user_data
+            .iter()
+            .filter_map(|u| match u.root {
+                RootType::Other(code) if (USER_HOST_TLAS..USER_HOST_TLAS + u32::from(splice::VIEWS)).contains(&code) => {
+                    Some((code - USER_HOST_TLAS, u.slot, u.dword))
+                }
+                _ => None,
+            })
+            .collect();
+        views.sort();
+        assert_eq!(views, [(8, 1, 16), (9, 1, 32), (10, 1, 48)]);
+        assert!(
+            unset.root_srvs.contains(&super::super::SLOT_MEMORY),
+            "the unspliced primary gather reads title memory by address"
+        );
+        assert!(
+            !spliced.root_srvs.contains(&super::super::SLOT_MEMORY),
+            "the spliced primary gather still reads title memory by address"
+        );
+        assert_eq!(spliced.root_uavs.contains(&super::super::SLOT_HITS), splice::HITS_COUNTED);
+        eprintln!(
+            "unset {}: root srvs {:?}; spliced {}: root srvs {:?}, uavs {:?}",
+            &blake3::hash(&unset.dxil).to_hex()[..32],
+            unset.root_srvs,
+            &blake3::hash(&spliced.dxil).to_hex()[..32],
+            spliced.root_srvs,
+            spliced.root_uavs
+        );
+        // The irradiance cache gather does not change with `primary`.
+        if let Some(ic) = container_of("VICTORY_IC_GATHER_CONTAINER") {
+            let with = translated(&ic, true, true, true).unwrap();
+            let without = translated(&ic, true, true, false).unwrap();
+            assert_eq!(with.dxil, without.dxil, "`primary` changed the irradiance cache gather");
+        }
+        if let Ok(dir) = std::env::var("VICTORY_PROBES_OUT") {
+            std::fs::write(std::path::Path::new(&dir).join("primary-gather-spliced.dxil"), &spliced.dxil).unwrap();
+        }
+    }
+
+    /// dxil-spirv takes the spliced primary gather with `--validate`: eight
+    /// ray queries (L1-L8), each initialized, proceeded, with a commit and
+    /// an abort. Skipped without `VICTORY_DXIL_SPIRV`.
+    #[test]
+    fn dxil_spirv_takes_the_spliced_primary_gather() {
+        let Some(bytes) = container() else { return };
+        let Some(tool) = std::env::var_os("VICTORY_DXIL_SPIRV") else {
+            eprintln!("VICTORY_DXIL_SPIRV names no dxil-spirv; skipped");
+            return;
+        };
+        let dir = std::env::temp_dir().join(format!("victory-primary-gather-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut atomics = Vec::new();
+        for (name, on) in [("unset", false), ("spliced", true)] {
+            let host = translated(&bytes, on, false, on).unwrap();
+            let mut roots = Vec::new();
+            for (kind, slots) in [("cbv", &host.root_cbvs), ("srv", &host.root_srvs), ("uav", &host.root_uavs)] {
+                for &slot in slots {
+                    roots.extend(["--root-descriptor".to_owned(), kind.into(), "1".into(), slot.to_string()]);
+                }
+            }
+            let dwords = host.user_data_dwords().max(4).to_string();
+            let (input, spv) = (dir.join(format!("{name}.dxil")), dir.join(format!("{name}.spv")));
+            std::fs::write(&input, &host.dxil).unwrap();
+            let out = std::process::Command::new(&tool)
+                .arg(&input)
+                .args(["--validate", "--bindless", "--root-constant", "0", "0", "0", &dwords])
+                .args(&roots)
+                .arg("--output")
+                .arg(&spv)
+                .output()
+                .unwrap();
+            let said = |b: &[u8]| String::from_utf8_lossy(b).into_owned();
+            assert!(out.status.success(), "{name}: {}{}", said(&out.stdout), said(&out.stderr));
+            let words: Vec<u32> =
+                std::fs::read(&spv).unwrap().chunks_exact(4).map(|w| u32::from_le_bytes(w.try_into().unwrap())).collect();
+            assert_eq!(words[0], 0x0723_0203, "{name}: not SPIR-V");
+            let mut codes = Vec::new();
+            let mut at = 5;
+            while at < words.len() {
+                let len = (words[at] >> 16) as usize;
+                assert!(len > 0 && at + len <= words.len(), "{name}: bad instruction at word {at}");
+                codes.push(words[at] & 0xffff);
+                at += len;
+            }
+            let count = |code: u32| codes.iter().filter(|&&c| c == code).count();
+            eprintln!(
+                "{name}: {} words; initialize {}, proceed {}, confirm {}, terminate {}, from address {}, atomics {}",
+                words.len(),
+                count(4473),
+                count(4477),
+                count(4476),
+                count(4474),
+                count(4447),
+                count(234)
+            );
+            let queries = if on { 8 } else { 0 };
+            for code in [4473, 4477, 4476, 4474] {
+                assert_eq!(count(code), queries, "{name}: SPIR-V opcode {code}");
+            }
+            if on {
+                assert!(count(4447) >= 1, "no structure from an address");
+            }
+            atomics.push(count(234));
+        }
+        // OpAtomicIAdd: the title's own, and five per query in diagnostics
+        // builds.
+        assert_eq!(atomics[1], atomics[0] + if splice::HITS_COUNTED { 40 } else { 0 }, "OpAtomicIAdd");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// The alpha gather (`splice::alpha_gather_regions`,
+/// `VICTORY_HOST_RT_GATHERS=alpha`) on the title's own container:
+/// `VICTORY_ALPHA_GATHER_CONTAINER=<file>` (`36f04a4ed0ad1d9b.compute`);
+/// skipped without it. The test against the irradiance cache gather's
+/// container needs `VICTORY_IC_GATHER_CONTAINER` as well.
+mod alpha_gather {
+    use super::{SLOT_TLAS, USER_HOST_TLAS, lower, native, translate};
+    use crate::ir::Reg;
+    use crate::native::RootType;
+    use crate::splice::{
+        self, ALPHA_GATHER_PROGRAM, Query, TEST_ALPHA_GATHER, TEST_IC_GATHER, TEST_IC_SHADOW, TEST_PRIMARY_GATHER,
+        TEST_PROBES,
+    };
+    use std::collections::BTreeMap;
+
+    fn container_of(name: &str) -> Option<Vec<u8>> {
+        let Some(path) = std::env::var_os(name) else {
+            eprintln!("{name} names no container; skipped");
+            return None;
+        };
+        Some(std::fs::read(path).unwrap())
+    }
+
+    fn container() -> Option<Vec<u8>> {
+        container_of("VICTORY_ALPHA_GATHER_CONTAINER")
+    }
+
+    /// `bytes` translated for waves of 32 with the probes' switch, the
+    /// irradiance cache's two and `primary` as `others`, and `alpha`.
+    fn translated(
+        bytes: &[u8],
+        probes: bool,
+        others: bool,
+        alpha: bool,
+    ) -> Result<super::HostShader, crate::ShaderError> {
+        let wave = lower::TEST_HOST_WAVE.replace(Some(32));
+        let was = TEST_PROBES.replace(Some(probes));
+        let was_shadow = TEST_IC_SHADOW.replace(Some(others));
+        let was_gather = TEST_IC_GATHER.replace(Some(others));
+        let was_primary = TEST_PRIMARY_GATHER.replace(Some(others));
+        let was_alpha = TEST_ALPHA_GATHER.replace(Some(alpha));
+        let r = translate(bytes);
+        TEST_ALPHA_GATHER.set(was_alpha);
+        TEST_PRIMARY_GATHER.set(was_primary);
+        TEST_IC_GATHER.set(was_gather);
+        TEST_IC_SHADOW.set(was_shadow);
+        TEST_PROBES.set(was);
+        lower::TEST_HOST_WAVE.set(wave);
+        r
+    }
+
+    /// The alpha gather is spliced only with the probes' switch and
+    /// `alpha`; `primary` and the irradiance cache's entries do not turn it
+    /// on, nor it them.
+    #[test]
+    fn the_alpha_gather_needs_both_switches() {
+        let hash = |s: &str| u64::from_str_radix(s, 16).unwrap();
+        let was = (TEST_PROBES.get(), TEST_PRIMARY_GATHER.get(), TEST_ALPHA_GATHER.get());
+        for (probes, primary, alpha) in
+            [(false, false, false), (true, false, false), (false, false, true), (true, true, false), (true, false, true)]
+        {
+            TEST_PROBES.set(Some(probes));
+            TEST_PRIMARY_GATHER.set(Some(primary));
+            TEST_ALPHA_GATHER.set(Some(alpha));
+            assert_eq!(splice::spliced(hash(splice::ALPHA_GATHER)).is_some(), probes && alpha);
+            assert_eq!(splice::spliced_named(splice::ALPHA_GATHER).is_some(), probes && alpha);
+            assert_eq!(splice::spliced(hash(splice::PRIMARY_GATHER)).is_some(), probes && primary);
+        }
+        TEST_PROBES.set(was.0);
+        TEST_PRIMARY_GATHER.set(was.1);
+        TEST_ALPHA_GATHER.set(was.2);
+        assert_eq!(ALPHA_GATHER_PROGRAM.first_view, splice::PRIMARY_GATHER_PROGRAM.first_view + 3);
+        assert!(std::ptr::eq(splice::view_program(11).unwrap(), &ALPHA_GATHER_PROGRAM));
+        assert!(std::ptr::eq(splice::view_program(12).unwrap(), &ALPHA_GATHER_PROGRAM));
+        // (its views end at 12: the next is another program's, or none)
+        assert!(splice::view_program(13).is_none_or(|s| !std::ptr::eq(s, &ALPHA_GATHER_PROGRAM)));
+        let key = splice::gathers_key("alpha").map(|k| String::from_utf8(k).unwrap());
+        assert_eq!(key.as_deref(), Some("VICTORY_HOST_RT_GATHERS:alpha=36f04a4ed0ad1d9b"));
+        let both = splice::gathers_key("alpha,primary").map(|k| String::from_utf8(k).unwrap());
+        assert_eq!(both.as_deref(), Some("VICTORY_HOST_RT_GATHERS:primary=3592426e3e9142d8,alpha=36f04a4ed0ad1d9b"));
+    }
+
+    /// A1 and A2 are lowered as the irradiance cache gather's G2 and G58
+    /// with the alpha gather's registers and mask 0x48; A4 is its own.
+    #[test]
+    fn its_regions_are_the_gathers_main_and_pair_and_the_ray_up() {
+        let regions = splice::alpha_gather_regions();
+        let kinds: Vec<Query> = regions.iter().map(|r| r.query).collect();
+        assert_eq!(kinds, [Query::AlphaMain, Query::AlphaPair, Query::AlphaUp]);
+        assert_eq!(Query::AlphaMain.as_gather(), Some(Query::GatherMain));
+        assert_eq!(Query::AlphaPair.as_gather(), Some(Query::GatherPair));
+        assert_eq!(Query::AlphaUp.as_gather(), None);
+        let regs = splice::gather_registers(Query::AlphaPair).unwrap();
+        assert!(std::ptr::eq(regs, splice::gather_registers(Query::AlphaMain).unwrap()));
+        assert!(splice::gather_registers(Query::AlphaUp).is_none());
+        assert_eq!(regs.mask, 0x48);
+        assert_eq!(splice::gather_registers(Query::GatherMain).unwrap().mask, 0x58);
+        assert_eq!(splice::gather_registers(Query::PrimaryMain).unwrap().mask, 0x58);
+        let mut want: Vec<u8> = regs.point.to_vec();
+        want.extend(regs.direction);
+        want.push(regs.t_max);
+        assert_eq!(regions[0].vectors, want);
+        want.push(regs.reach);
+        assert_eq!(regions[1].vectors, want);
+        assert_eq!(regions[1].scalars, [regs.radius]);
+        let mut up = regs.point.to_vec();
+        up.push(regs.t_max);
+        assert_eq!(regions[2].vectors, up);
+        // Each region's outs are the kinds its stand-in gives.
+        let has = |r: &splice::Region, o: splice::Out| r.outs.iter().any(|x| x.1 == o);
+        assert!(has(&regions[0], splice::Out::Found) && !has(&regions[0], splice::Out::MissFlag));
+        assert!(has(&regions[1], splice::Out::GatherId8Packed) && !has(&regions[1], splice::Out::GatherId8));
+        assert_eq!(regions[2].outs, [(7, splice::Out::Id9)]);
+    }
+
+    /// Each region leaves for the code after it exactly what its stand-in
+    /// writes, and the splice is made.
+    #[test]
+    fn every_value_an_alpha_region_leaves_is_accounted_for() {
+        let Some(bytes) = container() else { return };
+        let native = native(&bytes);
+        let p = crate::spill::build(&native).unwrap();
+        let st = crate::structure::structure(&p).unwrap();
+        let mut wrong = Vec::new();
+        for r in splice::alpha_gather_regions() {
+            let at = splice::escaping_at(&p, &st, &r).unwrap();
+            let shown: Vec<String> = at.iter().map(|(reg, o)| format!("{reg:?}@{o:#x}")).collect();
+            eprintln!("{:?} [{:#x}, {:#x}) leaves {}", r.query, r.entry, r.exit, shown.join(" "));
+            let mut left: Vec<Reg> = at.iter().map(|e| e.0).collect();
+            left.sort();
+            let mut want = splice::written(&r);
+            want.extend(r.exec_copy.map(Reg::S));
+            want.sort();
+            if left != want {
+                wrong.push(format!("{:?}: leaves {left:?}, its stand-in writes {want:?}", r.query));
+            }
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+        splice::build(&native, &p, &ALPHA_GATHER_PROGRAM).unwrap();
+    }
+
+    /// Inside each region only its kept material loads and its stand-in;
+    /// no node test, no load through a structure's address and no LDS
+    /// stack left anywhere in the program; and every instruction outside
+    /// the regions is there as it was.
+    #[test]
+    fn no_node_test_or_structure_load_is_left() {
+        let Some(bytes) = container() else { return };
+        let native = native(&bytes);
+        let p0 = crate::spill::build(&native).unwrap();
+        let p = splice::build(&native, &p0, &ALPHA_GATHER_PROGRAM).unwrap();
+        let regions = splice::alpha_gather_regions();
+        let insts = || p.blocks.iter().flat_map(|b| &b.insts);
+        for r in &regions {
+            let mut inside: Vec<(usize, &str)> =
+                insts().filter(|i| r.contains(i.machine.offset)).map(|i| (i.machine.offset, i.name())).collect();
+            inside.sort();
+            let names: Vec<&str> = inside.iter().map(|i| i.1).collect();
+            let mut want: Vec<&str> = r.materials.iter().map(|_| "buffer_load_dword").collect();
+            want.push(crate::gfx10::HOSTED);
+            assert_eq!(names, want, "{:?}", r.query);
+            let kept: Vec<usize> = inside.iter().filter(|i| i.1 == "buffer_load_dword").map(|i| i.0).collect();
+            assert_eq!(kept, r.materials, "{:?}", r.query);
+        }
+        for i in insts() {
+            let name = i.name();
+            assert!(!name.starts_with("image_bvh"), "a node test at {:#x}", i.machine.offset);
+            assert!(
+                !(name.starts_with("global_") || name.starts_with("flat_") || name.starts_with("ds_")),
+                "{name} at {:#x}",
+                i.machine.offset
+            );
+        }
+        let before = p0.blocks.iter().flat_map(|b| &b.insts).filter(|i| i.name().starts_with("image_bvh")).count();
+        assert_eq!(before, 4);
+        let outside = |p: &crate::ir::Program| {
+            let mut v: Vec<(usize, Vec<u32>)> = p
+                .blocks
+                .iter()
+                .flat_map(|b| &b.insts)
+                .filter(|i| !regions.iter().any(|r| r.contains(i.machine.offset)))
+                .map(|i| (i.machine.offset, i.machine.words.clone()))
+                .collect();
+            v.sort();
+            v.dedup();
+            v
+        };
+        assert_eq!(outside(&p), outside(&p0), "an instruction outside the regions changed");
+    }
+
+    /// L1, L2 and L3 are the irradiance cache gather's L2, L5 and L8 (and
+    /// the sphere step its own), instruction for instruction as many of
+    /// each (registers and branch targets aside, `shape`), the instance
+    /// mask 0x48 for 0x58; the post-blocks are G2's and G58's up to their
+    /// last lines; and L4 is what `emit::hosted`'s `alpha_up` reads.
+    #[test]
+    fn its_loops_are_the_irradiance_cache_gathers() {
+        let Some(bytes) = container() else { return };
+        let Some(ic_bytes) = container_of("VICTORY_IC_GATHER_CONTAINER") else { return };
+        let own = crate::gfx10::decode(&native(&bytes).patched_code()).unwrap();
+        let ic = crate::gfx10::decode(&native(&ic_bytes).patched_code()).unwrap();
+        let shape = |i: &crate::gfx10::Instruction| {
+            super::primary_gather::shape(i).replace("lit(0x48000000)", "lit(0x58000000)")
+        };
+        let shapes = |list: &[crate::gfx10::Instruction], from: usize, to: usize| {
+            let mut m: BTreeMap<String, u32> = BTreeMap::new();
+            for i in list.iter().filter(|i| (from..to).contains(&i.offset)) {
+                *m.entry(shape(i)).or_default() += 1;
+            }
+            m
+        };
+        // (L1 / L2, L2 / L5, the step, L3 / L8, the post-blocks' heads)
+        for ((a0, a1), (b0, b1)) in [
+            ((0x1b30, 0x2510), (0x510, 0xef0)),
+            ((0x4568, 0x5040), (0x1410, 0x1ee8)),
+            ((0x5074, 0x50c4), (0x1f1c, 0x1f6c)),
+            ((0x84e8, 0x8eb0), (0x2018, 0x29e0)),
+            ((0x2510, 0x2754), (0xef0, 0x1134)),
+            ((0x8eb0, 0x9114), (0x29e0, 0x2c44)),
+        ] {
+            let (sa, sb) = (shapes(&ic, a0, a1), shapes(&own, b0, b1));
+            assert!(sa.values().sum::<u32>() > 15);
+            assert_eq!(sa, sb, "[{b0:#x}, {b1:#x}) is not [{a0:#x}, {a1:#x})");
+        }
+        let masks = |list: &[crate::gfx10::Instruction], m: &str| list.iter().filter(|i| i.text(false).contains(m)).count();
+        assert_eq!((masks(&own, "lit(0x48000000)"), masks(&own, "lit(0x58000000)")), (3, 1));
+        let at = |o: usize| {
+            let n = own.binary_search_by_key(&o, |i| i.offset).unwrap_or_else(|_| panic!("no instruction at {o:#x}"));
+            own[n].text(false)
+        };
+        // A4: straight up (x, y 0 from v7, v8 at 0x39d4-0x39d8; z 1.0), mask
+        // 0x58, the cull sign times 1, its one material load, the post.
+        for (o, text) in [
+            (0x39d4, "v_mov_b32 v7, 0"),
+            (0x3a00, "v_mov_b32 v13, v8"),
+            (0x3a1c, "v_mov_b32 v28, 1.0"),
+            (0x3e04, "v_and_b32 v37, lit(0x58000000), v30"),
+            (0x3f58, "v_mul_i32_i24 v36, 1, v36"),
+            (0x40f0, "buffer_load_dword v46, v46, s[24:27], 0 idxen"),
+            (0x434c, "v_cmp_le_f32 vcc_lo, v9, v4"),
+            (0x4350, "v_cndmask_b32 v7, 31, v25, vcc_lo"),
+        ] {
+            assert!(at(o).starts_with(text), "{o:#x}: {}", at(o));
+        }
+        // ... and the loops of A1, A2 cull nothing, as the gather's.
+        let culls = |list: &[crate::gfx10::Instruction]| {
+            list.iter().filter(|i| i.text(false).starts_with("v_mul_i32_i24") && i.text(false).contains(", 0, v")).count()
+        };
+        assert_eq!((culls(&ic), culls(&own)), (8, 3));
+    }
+
+    /// The program changes only with the probes' switch and `alpha`; with
+    /// both, two host top levels as root SRVs (views 11, 12) and their
+    /// user-data words for t356 (table dword 8) and t355 (24) of slot 1,
+    /// and title memory by address no longer read.
+    #[test]
+    fn the_alpha_switch_changes_the_alpha_gather() {
+        let Some(bytes) = container() else { return };
+        let unset = translated(&bytes, false, false, false).unwrap();
+        for (probes, others, alpha) in [(true, false, false), (false, false, true), (true, true, false), (false, true, true)] {
+            let other = translated(&bytes, probes, others, alpha).unwrap();
+            assert_eq!(other.dxil, unset.dxil, "changed with probes {probes} others {others} alpha {alpha}");
+        }
+        let spliced = translated(&bytes, true, false, true).unwrap();
+        assert_ne!(spliced.dxil, unset.dxil);
+        assert_eq!(translated(&bytes, true, true, true).unwrap().dxil, spliced.dxil, "another gather's switch changed it");
+        let first = ALPHA_GATHER_PROGRAM.first_view;
+        for k in 0..splice::VIEWS {
+            let own = (first..first + 2).contains(&k);
+            assert_eq!(spliced.root_srvs.contains(&(SLOT_TLAS + k)), own, "{:?}", spliced.root_srvs);
+            assert!(!unset.root_srvs.contains(&(SLOT_TLAS + k)));
+        }
+        let mut views: Vec<(u32, u8, u32)> = spliced
+            .user_data
+            .iter()
+            .filter_map(|u| match u.root {
+                RootType::Other(code) if (USER_HOST_TLAS..USER_HOST_TLAS + u32::from(splice::VIEWS)).contains(&code) => {
+                    Some((code - USER_HOST_TLAS, u.slot, u.dword))
+                }
+                _ => None,
+            })
+            .collect();
+        views.sort();
+        assert_eq!(views, [(11, 1, 8), (12, 1, 24)]);
+        assert!(
+            unset.root_srvs.contains(&super::super::SLOT_MEMORY),
+            "the unspliced alpha gather reads title memory by address"
+        );
+        assert!(
+            !spliced.root_srvs.contains(&super::super::SLOT_MEMORY),
+            "the spliced alpha gather still reads title memory by address"
+        );
+        assert_eq!(spliced.root_uavs.contains(&super::super::SLOT_HITS), splice::HITS_COUNTED);
+        eprintln!(
+            "unset {}: root srvs {:?}; spliced {}: root srvs {:?}, uavs {:?}",
+            &blake3::hash(&unset.dxil).to_hex()[..32],
+            unset.root_srvs,
+            &blake3::hash(&spliced.dxil).to_hex()[..32],
+            spliced.root_srvs,
+            spliced.root_uavs
+        );
+        // The other gathers do not change with `alpha`.
+        for name in ["VICTORY_IC_GATHER_CONTAINER", "VICTORY_PRIMARY_GATHER_CONTAINER"] {
+            if let Some(other) = container_of(name) {
+                let with = translated(&other, true, true, true).unwrap();
+                let without = translated(&other, true, true, false).unwrap();
+                assert_eq!(with.dxil, without.dxil, "`alpha` changed {name}'s program");
+            }
+        }
+    }
+
+    /// dxil-spirv takes the spliced alpha gather with `--validate`: four ray
+    /// queries (L1-L4), each initialized, proceeded, with a commit and an
+    /// abort. Skipped without `VICTORY_DXIL_SPIRV`.
+    #[test]
+    fn dxil_spirv_takes_the_spliced_alpha_gather() {
+        let Some(bytes) = container() else { return };
+        let Some(tool) = std::env::var_os("VICTORY_DXIL_SPIRV") else {
+            eprintln!("VICTORY_DXIL_SPIRV names no dxil-spirv; skipped");
+            return;
+        };
+        let dir = std::env::temp_dir().join(format!("victory-alpha-gather-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut atomics = Vec::new();
+        for (name, on) in [("unset", false), ("spliced", true)] {
+            let host = translated(&bytes, on, false, on).unwrap();
+            let mut roots = Vec::new();
+            for (kind, slots) in [("cbv", &host.root_cbvs), ("srv", &host.root_srvs), ("uav", &host.root_uavs)] {
+                for &slot in slots {
+                    roots.extend(["--root-descriptor".to_owned(), kind.into(), "1".into(), slot.to_string()]);
+                }
+            }
+            let dwords = host.user_data_dwords().max(4).to_string();
+            let (input, spv) = (dir.join(format!("{name}.dxil")), dir.join(format!("{name}.spv")));
+            std::fs::write(&input, &host.dxil).unwrap();
+            let out = std::process::Command::new(&tool)
+                .arg(&input)
+                .args(["--validate", "--bindless", "--root-constant", "0", "0", "0", &dwords])
+                .args(&roots)
+                .arg("--output")
+                .arg(&spv)
+                .output()
+                .unwrap();
+            let said = |b: &[u8]| String::from_utf8_lossy(b).into_owned();
+            assert!(out.status.success(), "{name}: {}{}", said(&out.stdout), said(&out.stderr));
+            let words: Vec<u32> =
+                std::fs::read(&spv).unwrap().chunks_exact(4).map(|w| u32::from_le_bytes(w.try_into().unwrap())).collect();
+            assert_eq!(words[0], 0x0723_0203, "{name}: not SPIR-V");
+            let mut codes = Vec::new();
+            let mut at = 5;
+            while at < words.len() {
+                let len = (words[at] >> 16) as usize;
+                assert!(len > 0 && at + len <= words.len(), "{name}: bad instruction at word {at}");
+                codes.push(words[at] & 0xffff);
+                at += len;
+            }
+            let count = |code: u32| codes.iter().filter(|&&c| c == code).count();
+            eprintln!(
+                "{name}: {} words; initialize {}, proceed {}, confirm {}, terminate {}, from address {}, atomics {}",
+                words.len(),
+                count(4473),
+                count(4477),
+                count(4476),
+                count(4474),
+                count(4447),
+                count(234)
+            );
+            let queries = if on { 4 } else { 0 };
+            for code in [4473, 4477, 4476, 4474] {
+                assert_eq!(count(code), queries, "{name}: SPIR-V opcode {code}");
+            }
+            if on {
+                assert!(count(4447) >= 1, "no structure from an address");
+            }
+            atomics.push(count(234));
+        }
+        // OpAtomicIAdd: the title's own, and five per query in diagnostics
+        // builds.
+        assert_eq!(atomics[1], atomics[0] + if splice::HITS_COUNTED { 20 } else { 0 }, "OpAtomicIAdd");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// The reflections' sun shadow trace (`splice::reflect_shadow_regions`,
+/// `VICTORY_HOST_RT_REFLECT=shadows`) on the title's own container:
+/// `VICTORY_REFLECT_SHADOWS_CONTAINER=<file>` (`0873f80dd84a3c5c.compute`,
+/// or as `VICTORY_DUMP_MATCH` writes it); skipped without it.
+mod reflect_shadow {
+    use super::{SLOT_TLAS, USER_HOST_TLAS, lower, native, translate};
+    use crate::gfx10::{Fields, Instruction, Operand};
+    use crate::ir::Reg;
+    use crate::native::RootType;
+    use crate::splice::{
+        self, REFLECT_SHADOWS_PROGRAM, TEST_IC_GATHER, TEST_IC_SHADOW, TEST_PROBES, TEST_REFLECT_SHADOWS,
+    };
+    use std::collections::HashMap;
+
+    fn container() -> Option<Vec<u8>> {
+        let Some(path) = std::env::var_os("VICTORY_REFLECT_SHADOWS_CONTAINER") else {
+            eprintln!("VICTORY_REFLECT_SHADOWS_CONTAINER names no container; skipped");
+            return None;
+        };
+        Some(std::fs::read(path).unwrap())
+    }
+
+    /// `bytes` translated for waves of 32 with the probes' switch, the
+    /// irradiance cache's two and the reflections' as given.
+    fn translated(bytes: &[u8], probes: bool, ic: bool, shadows: bool) -> Result<super::HostShader, crate::ShaderError> {
+        let wave = lower::TEST_HOST_WAVE.replace(Some(32));
+        let was = TEST_PROBES.replace(Some(probes));
+        let was_ic = (TEST_IC_SHADOW.replace(Some(ic)), TEST_IC_GATHER.replace(Some(ic)));
+        let was_shadows = TEST_REFLECT_SHADOWS.replace(Some(shadows));
+        let r = translate(bytes);
+        TEST_REFLECT_SHADOWS.set(was_shadows);
+        TEST_IC_SHADOW.set(was_ic.0);
+        TEST_IC_GATHER.set(was_ic.1);
+        TEST_PROBES.set(was);
+        lower::TEST_HOST_WAVE.set(wave);
+        r
+    }
+
+    /// Each region leaves for the code after it exactly what its stand-in
+    /// writes (v15 for RS1, v14 for RS2 and RS3) and its EXEC copy (s9,
+    /// s5, s5), and the splice is made.
+    #[test]
+    fn every_value_a_region_leaves_is_accounted_for() {
+        let Some(bytes) = container() else { return };
+        let native = native(&bytes);
+        let p = crate::spill::build(&native).unwrap();
+        let st = crate::structure::structure(&p).unwrap();
+        let mut wrong = Vec::new();
+        for r in splice::reflect_shadow_regions() {
+            let at = splice::escaping_at(&p, &st, &r).unwrap();
+            let shown: Vec<String> = at.iter().map(|(reg, o)| format!("{reg:?}@{o:#x}")).collect();
+            eprintln!("{:?} [{:#x}, {:#x}) leaves {}", r.query, r.entry, r.exit, shown.join(" "));
+            let mut left: Vec<Reg> = at.iter().map(|e| e.0).collect();
+            left.sort();
+            let mut want = splice::written(&r);
+            want.extend(r.exec_copy.map(Reg::S));
+            want.sort();
+            if left != want {
+                wrong.push(format!("{:?}: leaves {left:?}, its stand-in writes {want:?}", r.query));
+            }
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+        splice::build(&native, &p, &REFLECT_SHADOWS_PROGRAM).unwrap();
+    }
+
+    /// Inside each region only its stand-in, its EXEC copy and, for RS3 (a
+    /// region of two parts), the jumps from its entry and to its exit; no
+    /// node test, no load through a structure's address and no LDS stack
+    /// left anywhere in the program (all were the regions'); every
+    /// instruction outside the regions is there as before, in order.
+    #[test]
+    fn no_node_test_or_structure_load_is_left_and_the_rest_is_unchanged() {
+        let Some(bytes) = container() else { return };
+        let native = native(&bytes);
+        let p0 = crate::spill::build(&native).unwrap();
+        let p = splice::build(&native, &p0, &REFLECT_SHADOWS_PROGRAM).unwrap();
+        let regions = splice::reflect_shadow_regions();
+        let insts = || p.blocks.iter().flat_map(|b| &b.insts);
+        for r in &regions {
+            let mut inside: Vec<(usize, &str)> =
+                insts().filter(|i| r.contains(i.machine.offset)).map(|i| (i.machine.offset, i.name())).collect();
+            inside.sort();
+            let names: Vec<&str> = inside.iter().map(|i| i.1).collect();
+            let mut want = Vec::new();
+            if !r.holes.is_empty() {
+                want.push("s_branch");
+            }
+            want.push(crate::gfx10::HOSTED);
+            want.push("s_mov_b32");
+            if !r.holes.is_empty() {
+                want.push("s_branch");
+            }
+            assert_eq!(names, want, "{:?}", r.query);
+            if !r.holes.is_empty() {
+                assert_eq!(inside[0].0, r.entry, "{:?}: the entry's jump", r.query);
+            }
+            let stand_ins = insts().filter(|i| i.machine.hosted_region() == Some(r.query as u8)).count();
+            assert_eq!(stand_ins, 1, "{:?}", r.query);
+        }
+        for i in insts() {
+            let name = i.name();
+            assert!(!name.starts_with("image_bvh"), "a node test at {:#x}", i.machine.offset);
+            assert!(
+                !(name.starts_with("global_") || name.starts_with("flat_") || name.starts_with("ds_")),
+                "{name} at {:#x}",
+                i.machine.offset
+            );
+        }
+        let all0 = || p0.blocks.iter().flat_map(|b| &b.insts);
+        assert_eq!(all0().filter(|i| i.name().starts_with("image_bvh")).count(), 3);
+        // The words of every instruction outside the regions, by offset.
+        let outside = |i: &&crate::ir::Inst| !regions.iter().any(|r| r.contains(i.machine.offset));
+        let words = |list: Vec<&crate::ir::Inst>| -> Vec<(usize, Vec<u32>)> {
+            let mut w: Vec<(usize, Vec<u32>)> = list.iter().map(|i| (i.machine.offset, i.machine.words.clone())).collect();
+            w.sort();
+            w.dedup();
+            w
+        };
+        let (before, after) = (words(all0().filter(outside).collect()), words(insts().filter(outside).collect()));
+        assert!(before.len() > 300, "{}", before.len());
+        assert_eq!(before, after, "the code outside the regions changed");
+    }
+
+    /// The program changes only with the probes' switch and `shadows`
+    /// both: with either alone, or with the irradiance cache's switches, it
+    /// translates as without any; with both, two host top levels as root
+    /// SRVs (views 13 and 14, and no other program's) and their user-data
+    /// words for the title views t355 (table dword 8) and t354 (32) of
+    /// slot 1, and title memory by address no longer read.
+    #[test]
+    fn the_reflections_switch_changes_the_sun_shadow_trace() {
+        let Some(bytes) = container() else { return };
+        let unset = translated(&bytes, false, false, false).unwrap();
+        for (probes, ic, shadows) in [(true, false, false), (false, false, true), (true, true, false), (false, true, true)] {
+            let other = translated(&bytes, probes, ic, shadows).unwrap();
+            assert_eq!(other.dxil, unset.dxil, "changed with probes {probes} ic {ic} shadows {shadows}");
+        }
+        assert!(unset.root_srvs.contains(&super::super::SLOT_MEMORY), "the program walks title memory by address");
+        let spliced = translated(&bytes, true, false, true).unwrap();
+        assert_ne!(spliced.dxil, unset.dxil);
+        assert_eq!(translated(&bytes, true, true, true).unwrap().dxil, spliced.dxil);
+        let first = REFLECT_SHADOWS_PROGRAM.first_view;
+        for k in 0..splice::VIEWS {
+            let ours = (first..first + 2).contains(&k);
+            assert_eq!(spliced.root_srvs.contains(&(SLOT_TLAS + k)), ours, "{:?}", spliced.root_srvs);
+            assert!(!unset.root_srvs.contains(&(SLOT_TLAS + k)));
+        }
+        let mut views: Vec<(u32, u8, u32)> = spliced
+            .user_data
+            .iter()
+            .filter_map(|u| match u.root {
+                RootType::Other(code)
+                    if (USER_HOST_TLAS..USER_HOST_TLAS + u32::from(splice::VIEWS)).contains(&code) =>
+                {
+                    Some((code - USER_HOST_TLAS, u.slot, u.dword))
+                }
+                _ => None,
+            })
+            .collect();
+        views.sort();
+        assert_eq!(views, [(13, 1, 8), (14, 1, 32)]);
+        assert!(
+            !spliced.root_srvs.contains(&super::super::SLOT_MEMORY),
+            "the spliced program still reads title memory by address"
+        );
+        assert_eq!(spliced.root_uavs.contains(&super::super::SLOT_HITS), splice::HITS_COUNTED);
+        // Our root SRVs end below the next slot of ours.
+        assert!(SLOT_TLAS + splice::VIEWS <= super::super::shader::SLOT_VIEW_KINDS);
+        eprintln!(
+            "unset {}: root srvs {:?}; spliced {}: root srvs {:?}, uavs {:?}",
+            &blake3::hash(&unset.dxil).to_hex()[..32],
+            unset.root_srvs,
+            &blake3::hash(&spliced.dxil).to_hex()[..32],
+            spliced.root_srvs,
+            spliced.root_uavs
+        );
+        if let Ok(dir) = std::env::var("VICTORY_PROBES_OUT") {
+            std::fs::write(std::path::Path::new(&dir).join("reflect-shadows-spliced.dxil"), &spliced.dxil).unwrap();
+        }
+    }
+
+    /// dxil-spirv takes the spliced program with `--validate`: three ray
+    /// queries (RS1, RS2, RS3), each initialized, proceeded, with a commit
+    /// and an abort. Skipped without `VICTORY_DXIL_SPIRV`.
+    #[test]
+    fn dxil_spirv_takes_the_spliced_sun_shadow_trace() {
+        let Some(bytes) = container() else { return };
+        let Some(tool) = std::env::var_os("VICTORY_DXIL_SPIRV") else {
+            eprintln!("VICTORY_DXIL_SPIRV names no dxil-spirv; skipped");
+            return;
+        };
+        let dir = std::env::temp_dir().join(format!("victory-reflect-shadows-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let host = translated(&bytes, true, false, true).unwrap();
+        let mut roots = Vec::new();
+        for (kind, slots) in [("cbv", &host.root_cbvs), ("srv", &host.root_srvs), ("uav", &host.root_uavs)] {
+            for &slot in slots {
+                roots.extend(["--root-descriptor".to_owned(), kind.into(), "1".into(), slot.to_string()]);
+            }
+        }
+        let dwords = host.user_data_dwords().max(4).to_string();
+        let (input, spv) = (dir.join("shadows.dxil"), dir.join("shadows.spv"));
+        std::fs::write(&input, &host.dxil).unwrap();
+        let out = std::process::Command::new(&tool)
+            .arg(&input)
+            .args(["--validate", "--bindless", "--root-constant", "0", "0", "0", &dwords])
+            .args(&roots)
+            .arg("--output")
+            .arg(&spv)
+            .output()
+            .unwrap();
+        let said = |b: &[u8]| String::from_utf8_lossy(b).into_owned();
+        assert!(out.status.success(), "{}{}", said(&out.stdout), said(&out.stderr));
+        let words: Vec<u32> =
+            std::fs::read(&spv).unwrap().chunks_exact(4).map(|w| u32::from_le_bytes(w.try_into().unwrap())).collect();
+        assert_eq!(words[0], 0x0723_0203, "not SPIR-V");
+        let mut codes = Vec::new();
+        let mut at = 5;
+        while at < words.len() {
+            let len = (words[at] >> 16) as usize;
+            assert!(len > 0 && at + len <= words.len(), "bad instruction at word {at}");
+            codes.push(words[at] & 0xffff);
+            at += len;
+        }
+        let count = |code: u32| codes.iter().filter(|&&c| c == code).count();
+        // OpRayQueryInitializeKHR, Proceed, ConfirmIntersection, Terminate
+        for code in [4473, 4477, 4476, 4474] {
+            assert_eq!(count(code), 3, "SPIR-V opcode {code}");
+        }
+        assert!(count(4447) >= 1, "no structure from an address");
+        // OpAtomicIAdd: five per query in diagnostics builds, none else.
+        assert_eq!(count(234), if splice::HITS_COUNTED { 15 } else { 0 }, "OpAtomicIAdd");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// One lane of the title's straight-line code `code`: its VGPRs, and
+    /// the scalars its compares write (VCC, EXEC).
+    fn run(code: &[Instruction], v: &mut HashMap<u8, u32>) -> HashMap<u8, u32> {
+        let mut s: HashMap<u8, u32> = HashMap::new();
+        for inst in code {
+            let name = inst.name().unwrap();
+            let Fields::Valu(f) = inst.fields(false) else {
+                assert_eq!(name, "s_mov_b32", "{name}");
+                continue;
+            };
+            assert!(f.dpp.is_none() && f.sdwa.is_none() && f.abs == 0 && f.neg == 0, "{name}");
+            let src: Vec<u32> = f
+                .src
+                .iter()
+                .map(|o| match *o {
+                    Operand::Vector { reg, .. } => v.get(&reg).copied().unwrap_or(0),
+                    Operand::Scalar { code, .. } => s.get(&code).copied().unwrap_or(0),
+                    Operand::Literal(x) => x,
+                    Operand::Const(c @ 128..=192) => u32::from(c - 128),
+                    ref other => panic!("{name}: operand {other:?}"),
+                })
+                .collect();
+            let r = match name {
+                "v_and_b32" => src[0] & src[1],
+                "v_cmp_gt_u32" => u32::from(src[0] > src[1]),
+                "v_cmp_ne_u32" | "v_cmpx_ne_u32" => u32::from(src[0] != src[1]),
+                "v_cndmask_b32" => {
+                    if src[2] & 1 != 0 { src[1] } else { src[0] }
+                }
+                other => panic!("{other} in the code after a region"),
+            };
+            match f.dst {
+                Some(Operand::Vector { reg, .. }) => {
+                    v.insert(reg, r);
+                }
+                Some(Operand::Scalar { code, .. }) => {
+                    s.insert(code, r);
+                }
+                ref d => panic!("{name}: destination {d:?}"),
+            }
+        }
+        s
+    }
+
+    /// What the title's code after each region does with the hit register:
+    /// it stores the ray's record with bit 15 (0x1dc4, 0x1e24) for the
+    /// lanes its `v_cmpx_ne_u32` keeps, and keeps a lane exactly where the
+    /// register is not 0, whatever else it holds (the title's triangle
+    /// node pointer with bit 2 either way; the stand-in's 1). So the
+    /// stand-in's 1 and 0 store what the title's hit and miss store.
+    #[test]
+    fn a_hit_marks_the_ray_and_a_miss_does_not() {
+        let Some(bytes) = container() else { return };
+        let native = native(&bytes);
+        let list = crate::gfx10::decode(&native.patched_code()).unwrap();
+        // (the code after RS2, RS3 and RS1: its first instruction, its
+        // compare, the hit register)
+        let after = [
+            (0x1634, 0x164c, splice::REFLECT_SHADOW_HIT),
+            (0x1d74, 0x1d90, splice::REFLECT_SHADOW_HIT),
+            (0x1dd8, 0x1df0, splice::REFLECT_SHADOW_FIELD_HIT),
+        ];
+        for (from, last, reg) in after {
+            let (a, b) = (list.partition_point(|i| i.offset < from), list.partition_point(|i| i.offset <= last));
+            assert_eq!(list[b - 1].name(), Some("v_cmpx_ne_u32"), "{last:#x}");
+            for (hit, kept) in [(0u32, false), (1, true), (0x0012_3458, true), (0x0012_345c, true), (4, true)] {
+                let mut v = HashMap::from([(reg, hit)]);
+                let s = run(&list[a..b], &mut v);
+                let exec = s[&crate::ir::EXEC];
+                assert_eq!(exec != 0, kept, "v{reg} = {hit:#x} after {from:#x}");
+            }
+        }
+        // The stores those lanes reach set bit 15 of the record.
+        for store in [0x1dc4usize, 0x1e24] {
+            let n = list.partition_point(|i| i.offset < store);
+            assert_eq!(list[n].name(), Some("buffer_store_format_xyzw"));
+            let marks = list[..n].iter().rev().take(8).any(|i| {
+                i.name() == Some("v_or3_b32") && i.words.iter().any(|&w| w == 0x0000_8000)
+            });
+            assert!(marks, "no bit 15 before the store at {store:#x}");
+        }
+    }
+}
+
+/// The lamp shadow tracer's and the laser's splices (`splice::lamps`,
+/// `VICTORY_HOST_RT_LAMPS`) on the title's own containers.
+#[path = "splice_lamps_tests.rs"]
+mod lamps;
+
+/// The reflections' ray tracers, left as they are (`splice::REFLECT_RAYS`,
+/// `splice::REFLECT_RAYS_TWIN`), on the title's own containers.
+#[path = "splice_reflect_tests.rs"]
+mod reflect_rays;
+/// The particle collision tracer (`splice::particles`): not spliced, and
+/// why, on the title's own container.
+#[path = "splice_particles_tests.rs"]
+mod particles;

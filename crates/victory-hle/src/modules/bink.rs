@@ -1,10 +1,25 @@
-//! Test-run shortcut, off by default: with `VICTORY_SKIP_BINK=1` every
-//! Bink movie that does not loop (the studio logos, the intro video) stops
-//! once its first frame is decoded. Runs b0 and b1 spent 15.4 and 15.6 s in
+//! Test-run shortcut, off by default: with `VICTORY_SKIP_BINK=intro` every
+//! Bink movie that does not loop and that the title opened from memory
+//! (the studio logos and the intro video, which it loads whole before its
+//! streaming is up) stops once its first frame is decoded; with
+//! `VICTORY_SKIP_BINK=1` every movie that does not loop stops, the ones
+//! that play in the world too. Runs b0 and b1 spent 15.4 and 15.6 s in
 //! the intro, and the title only starts its story load after it (no
 //! DirectStorage request in the intro's last 5 to 10 s). The intro keeps
 //! the movie's own clock (`BinkWait`), so `VICTORY_FRAME_SPEED` cannot
 //! shorten it (b0).
+//!
+//! Why `intro`: `1` also stops the clips of a television in the world.
+//! Each clip is then held on its first frame until the title, finding it
+//! over, opens the next one a second or two later, so the diner's
+//! television showed one flat colour (run tg, 2026-12-01: the video
+//! target at frame 740 is a clip's opening blue card, [25, 166, 254] in
+//! every texel; at 760 and 780 it holds true first frames of two other
+//! clips, and 46 movies were opened in 110 s). With the movies playing
+//! the same television shows the film. In both runs with the names
+//! logged (tv1, tg) the intro is the only movie whose open names memory
+//! that starts with a Bink header (`KB2n`); the television's clips and
+//! the phone's screen are opened by another route.
 //!
 //! How: the title keeps using its own Bink2Scarlett.dll, which opens,
 //! decodes and closes every movie. With the switch set, the imports of a
@@ -26,50 +41,93 @@
 //! back to the DLL. An export the title looks up with `GetProcAddress`
 //! would not be thunked; this title imports all of the ones used here.
 //!
+//! Each movie is logged once ("Bink movie seen", with what was decided for
+//! it), and a line at most every 5 s counts them: "Bink movies since the
+//! last line: ...".
+//!
 //! The switch unset, empty or `0`: no import is bound differently and this
 //! file logs nothing.
-// shortcut: whether a movie stops is decided by its loop flag alone, so a
-// movie that plays once in a scene stops too; each movie is logged
-// ("Bink movie seen", with its name), which names any such case.
+// shortcut: with `1`, whether a movie stops is decided by its loop flag
+// alone, so a movie that plays once in a scene stops too; with `intro`,
+// by that and by how it was opened, so a movie of the world that the title
+// opened from memory would stop and an intro it streamed would play. Each
+// movie is logged, which names any such case.
 // Credit: ending a skipped movie by moving it to its last frame is an idea
 // seen in another VIctory fork (trustno1 e31f4740); none of its code is
 // used here.
 
 use std::collections::BTreeMap;
 use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
+use std::time::{Duration, Instant};
 
 use victory_loader::{ImportResolver, Provenance, Resolution};
 use victory_pe::ImportSymbol;
 
-/// `VICTORY_SKIP_BINK`: `Some(true)` for `1`, `Some(false)` when unset,
-/// empty or `0`, `None` for any other value.
-fn switch_value(raw: Option<&str>) -> Option<bool> {
+/// What `VICTORY_SKIP_BINK` asks for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Mode {
+    /// Every movie plays.
+    Off,
+    /// Every movie that does not loop stops.
+    All,
+    /// Of those, only the ones the title opened from memory.
+    Intro,
+}
+
+/// `VICTORY_SKIP_BINK`: [`Mode::All`] for `1`, [`Mode::Intro`] for
+/// `intro`, [`Mode::Off`] when unset, empty or `0`, `None` for any other
+/// value.
+fn switch_value(raw: Option<&str>) -> Option<Mode> {
     match raw.unwrap_or_default().trim() {
-        "" | "0" => Some(false),
-        "1" => Some(true),
+        "" | "0" => Some(Mode::Off),
+        "1" => Some(Mode::All),
+        "intro" => Some(Mode::Intro),
         _ => None,
     }
 }
 
-/// Whether movies are stopped early, read from the environment once.
-fn requested() -> bool {
-    static REQUESTED: OnceLock<bool> = OnceLock::new();
-    *REQUESTED.get_or_init(|| {
+/// Which movies are stopped early, read from the environment once.
+fn mode() -> Mode {
+    static MODE: OnceLock<Mode> = OnceLock::new();
+    *MODE.get_or_init(|| {
         let raw = std::env::var("VICTORY_SKIP_BINK").ok();
-        let Some(on) = switch_value(raw.as_deref()) else {
+        let Some(mode) = switch_value(raw.as_deref()) else {
             tracing::warn!(
                 value = raw.as_deref().unwrap_or_default(),
-                "VICTORY_SKIP_BINK: not 1 or 0, so every movie plays"
+                "VICTORY_SKIP_BINK: not 1, intro or 0, so every movie plays"
             );
-            return false;
+            return Mode::Off;
         };
-        if on {
-            tracing::info!(
+        match mode {
+            Mode::Off => {}
+            Mode::All => tracing::info!(
                 "VICTORY_SKIP_BINK: Bink movies that do not loop stop after their first frame"
-            );
+            ),
+            Mode::Intro => tracing::info!(
+                "VICTORY_SKIP_BINK=intro: Bink movies opened from memory that do not loop stop \
+                 after their first frame; the others play"
+            ),
         }
-        on
+        mode
     })
+}
+
+/// Whether a movie stops once its first frame is decoded. `from_memory`:
+/// its open named a Bink file in memory, not a name.
+fn stops(mode: Mode, loops: bool, frames: u32, from_memory: bool) -> bool {
+    let once = !loops && frames > 1;
+    match mode {
+        // A thunk only runs with the switch set; `Off` here is a test,
+        // which binds the thunks itself.
+        Mode::Off | Mode::All => once,
+        Mode::Intro => once && from_memory,
+    }
+}
+
+/// Whether `head`, the first bytes an open names, starts a Bink file:
+/// `BIK` (Bink 1) or `KB2` (Bink 2) and a revision letter.
+fn is_bink_header(head: [u8; 4]) -> bool {
+    (head.starts_with(b"BIK") || head.starts_with(b"KB2")) && head[3].is_ascii_alphabetic()
 }
 
 // Byte offsets of the u32 fields read or written in the Bink 2 movie that
@@ -240,9 +298,66 @@ struct OpenMovie {
     /// The name the title opened it by (empty when it was opened before
     /// the thunks were bound).
     name: String,
+    /// The open named a Bink file in memory ([`is_bink_header`]).
+    from_memory: bool,
     /// Decided at the first call after the open, once the title has set
     /// the loop flag (it sets it before every step).
     fate: Option<Fate>,
+}
+
+/// Movies by what was decided for them at their first call.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Tally {
+    seen: u64,
+    /// Stopped once their first frame was decoded.
+    stopped: u64,
+    /// Left playing because they loop or have one frame.
+    looping: u64,
+    /// Left playing with `intro` because they were not opened from memory.
+    of_the_world: u64,
+}
+
+impl Tally {
+    const NONE: Tally = Tally {
+        seen: 0,
+        stopped: 0,
+        looping: 0,
+        of_the_world: 0,
+    };
+
+    fn count(&mut self, stop: bool, once: bool) {
+        self.seen += 1;
+        if stop {
+            self.stopped += 1;
+        } else if once {
+            self.of_the_world += 1;
+        } else {
+            self.looping += 1;
+        }
+    }
+}
+
+/// The least time between two counting lines.
+const LINE_EVERY: Duration = Duration::from_secs(5);
+
+/// The counting line for `now` after `told` was said, if anything was
+/// counted since.
+fn tally_line(now: Tally, told: Tally) -> Option<String> {
+    (now != told).then(|| {
+        format!(
+            "Bink movies since the last line: seen {} (since the start {}); stopped after their \
+             first frame {} ({}); left playing: looping or of one frame {} ({}), not opened from \
+             memory (VICTORY_SKIP_BINK=intro) {} ({})",
+            now.seen - told.seen,
+            now.seen,
+            now.stopped - told.stopped,
+            now.stopped,
+            now.looping - told.looping,
+            now.looping,
+            now.of_the_world - told.of_the_world,
+            now.of_the_world,
+        )
+    })
 }
 
 struct Skipper {
@@ -251,11 +366,18 @@ struct Skipper {
     dll_entry: [usize; EXPORTS],
     /// The movies open now, by handle.
     open: BTreeMap<usize, OpenMovie>,
+    /// Every movie decided so far, and what the last counting line said.
+    tally: Tally,
+    told: Tally,
+    told_at: Option<Instant>,
 }
 
 static SKIPPER: Mutex<Skipper> = Mutex::new(Skipper {
     dll_entry: [0; EXPORTS],
     open: BTreeMap::new(),
+    tally: Tally::NONE,
+    told: Tally::NONE,
+    told_at: None,
 });
 
 fn skipper() -> MutexGuard<'static, Skipper> {
@@ -289,11 +411,43 @@ fn name_at(at: usize) -> String {
     String::from_utf8_lossy(&bytes).into_owned()
 }
 
+/// Whether the open's first argument, `at`, points at a Bink file in
+/// memory ([`is_bink_header`]), not at a name.
+fn opened_from_memory(at: usize) -> bool {
+    if at == 0 {
+        return false;
+    }
+    let mut head = [0u8; 4];
+    for (i, byte) in head.iter_mut().enumerate() {
+        // SAFETY: as in `name_at`: a NUL-ended name, read up to its NUL,
+        // or a Bink file, which is longer than its header.
+        *byte = unsafe { ((at + i) as *const u8).read() };
+        if *byte == 0 {
+            break;
+        }
+    }
+    is_bink_header(head)
+}
+
+/// Says the counting line when one is due.
+fn say_tally(skipper: &mut Skipper) {
+    if skipper.told_at.is_some_and(|at| at.elapsed() < LINE_EVERY) {
+        return;
+    }
+    if let Some(line) = tally_line(skipper.tally, skipper.told) {
+        tracing::info!("{line}");
+        skipper.told = skipper.tally;
+        skipper.told_at = Some(Instant::now());
+    }
+}
+
 /// The fate of `movie`, decided and logged at its first call.
 fn fate_of(movie: usize) -> Fate {
     let mut skipper = skipper();
+    say_tally(&mut skipper);
     let open = skipper.open.entry(movie).or_insert_with(|| OpenMovie {
         name: String::new(),
+        from_memory: false,
         fate: None,
     });
     if let Some(fate) = open.fate {
@@ -310,13 +464,15 @@ fn fate_of(movie: usize) -> Fate {
         )
     };
     let loops = flags & LOOP_BIT != 0;
-    let stop = !loops && frames > 1;
+    let from_memory = open.from_memory;
+    let stop = stops(mode(), loops, frames, from_memory);
     tracing::info!(
         name = %open.name,
         width,
         height,
         frames,
         loops,
+        from_memory,
         stop,
         "Bink movie seen"
     );
@@ -328,6 +484,7 @@ fn fate_of(movie: usize) -> Fate {
         Fate::Plays
     };
     open.fate = Some(fate);
+    skipper.tally.count(stop, !loops && frames > 1);
     fate
 }
 
@@ -341,6 +498,7 @@ fn intercept(export: Export, args: [usize; 4]) -> usize {
             if handle != 0 {
                 let open = OpenMovie {
                     name: name_at(movie),
+                    from_memory: opened_from_memory(movie),
                     fate: None,
                 };
                 skipper().open.insert(handle, open);
@@ -384,10 +542,10 @@ fn intercept(export: Export, args: [usize; 4]) -> usize {
 }
 
 /// The address the title gets for the import `dll!symbol` that the loader
-/// found at `address`: a thunk when `VICTORY_SKIP_BINK=1` and it is one of
-/// the exports above.
+/// found at `address`: a thunk when `VICTORY_SKIP_BINK` is `1` or `intro`
+/// and it is one of the exports above.
 pub fn rebind(dll: &str, symbol: &str, address: usize) -> usize {
-    rebind_when(requested(), dll, symbol, address)
+    rebind_when(mode() != Mode::Off, dll, symbol, address)
 }
 
 fn rebind_when(on: bool, dll: &str, symbol: &str, address: usize) -> usize {
@@ -442,14 +600,86 @@ mod tests {
     use super::*;
 
     #[test]
-    fn switch_is_one_or_off() {
-        assert_eq!(switch_value(None), Some(false));
-        assert_eq!(switch_value(Some("")), Some(false));
-        assert_eq!(switch_value(Some("0")), Some(false));
-        assert_eq!(switch_value(Some("1")), Some(true));
-        assert_eq!(switch_value(Some("\t1 ")), Some(true));
+    fn switch_is_one_intro_or_off() {
+        assert_eq!(switch_value(None), Some(Mode::Off));
+        assert_eq!(switch_value(Some("")), Some(Mode::Off));
+        assert_eq!(switch_value(Some("0")), Some(Mode::Off));
+        assert_eq!(switch_value(Some("1")), Some(Mode::All));
+        assert_eq!(switch_value(Some("\t1 ")), Some(Mode::All));
+        assert_eq!(switch_value(Some("intro")), Some(Mode::Intro));
+        assert_eq!(switch_value(Some(" intro\n")), Some(Mode::Intro));
+        assert_eq!(switch_value(Some("Intro")), None);
         assert_eq!(switch_value(Some("yes")), None);
         assert_eq!(switch_value(Some("all")), None);
+    }
+
+    #[test]
+    fn intro_stops_only_movies_opened_from_memory() {
+        // `1` (and a test's thunks, bound with the switch unset): the loop
+        // flag and the frame count alone, as before `intro` existed.
+        for mode in [Mode::All, Mode::Off] {
+            for from_memory in [false, true] {
+                assert!(stops(mode, false, 450, from_memory));
+                assert!(!stops(mode, true, 151, from_memory));
+                assert!(!stops(mode, false, 1, from_memory));
+            }
+        }
+        // `intro`: the intro (run tg: 3840x2160, 450 frames, its open names
+        // `KB2n`) stops; a television clip (1920x1080, 11974 frames, not
+        // from memory) plays; so do a looping phone screen and a still.
+        assert!(stops(Mode::Intro, false, 450, true));
+        assert!(!stops(Mode::Intro, false, 11974, false));
+        assert!(!stops(Mode::Intro, true, 151, false));
+        assert!(!stops(Mode::Intro, true, 151, true));
+        assert!(!stops(Mode::Intro, false, 1, true));
+
+        assert!(is_bink_header(*b"KB2n"));
+        assert!(is_bink_header(*b"KB2a"));
+        assert!(is_bink_header(*b"BIKi"));
+        // A name, a short name (the rest is zero), other bytes.
+        assert!(!is_bink_header(*b"movi"));
+        assert!(!is_bink_header(*b"KB2\0"));
+        assert!(!is_bink_header(*b"KB\0\0"));
+        assert!(!is_bink_header(*b"KB2/"));
+        assert!(!is_bink_header([0xf0, 0x2e, 0x6f, 0xba]));
+
+        // What an open names: a Bink file in memory, a name, nothing.
+        let file = *b"KB2n\x10\x5f\x00\x01 the rest of the file";
+        assert!(opened_from_memory(file.as_ptr() as usize));
+        assert!(!opened_from_memory(c"movies\\intro.bk2".as_ptr() as usize));
+        assert!(!opened_from_memory(c"KB".as_ptr() as usize));
+        assert!(!opened_from_memory(0));
+    }
+
+    #[test]
+    fn the_counting_line_tells_what_changed() {
+        let mut tally = Tally::NONE;
+        assert_eq!(tally_line(tally, Tally::NONE), None);
+        // The intro stops; two television clips play under `intro`; the
+        // phone's screen loops.
+        tally.count(true, true);
+        let told = tally;
+        tally.count(false, true);
+        tally.count(false, true);
+        tally.count(false, false);
+        assert_eq!(
+            tally,
+            Tally {
+                seen: 4,
+                stopped: 1,
+                looping: 1,
+                of_the_world: 2
+            }
+        );
+        assert_eq!(
+            tally_line(tally, told).as_deref(),
+            Some(
+                "Bink movies since the last line: seen 3 (since the start 4); stopped after \
+                 their first frame 0 (1); left playing: looping or of one frame 1 (1), not \
+                 opened from memory (VICTORY_SKIP_BINK=intro) 2 (2)"
+            )
+        );
+        assert_eq!(tally_line(tally, tally), None);
     }
 
     #[test]

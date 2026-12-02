@@ -40,6 +40,7 @@ pub mod op {
     pub const COMMITTED_OBJECT_TO_WORLD_3X4: u32 = 188;
     pub const COMMITTED_WORLD_TO_OBJECT_3X4: u32 = 189;
     pub const COMMITTED_TRIANGLE_FRONT_FACE: u32 = 192;
+    pub const CANDIDATE_TRIANGLE_BARYCENTRICS: u32 = 193;
     pub const COMMITTED_TRIANGLE_BARYCENTRICS: u32 = 194;
     pub const COMMITTED_RAY_T: u32 = 200;
     pub const COMMITTED_INSTANCE_INDEX: u32 = 207;
@@ -202,6 +203,17 @@ impl Shader {
             _ => ("rayQuery_StateScalar.i1", self.t.i1),
         };
         self.op(block, name, Attr::ReadOnly, ty, code, &[query])
+    }
+
+    /// The candidate triangle's barycentrics (u, v), as `f32`
+    /// (`rayQuery_StateVector`, one call a component).
+    pub fn ray_query_candidate_barycentrics(&mut self, block: usize, query: V) -> [V; 2] {
+        let f32t = self.t.f32;
+        let code = op::CANDIDATE_TRIANGLE_BARYCENTRICS;
+        [0u8, 1].map(|c| {
+            let c = self.m.i8(c);
+            self.op(block, "rayQuery_StateVector.f32", Attr::ReadOnly, f32t, code, &[query, c])
+        })
     }
 
     /// The committed triangle hit's barycentrics (u, v), as `f32`

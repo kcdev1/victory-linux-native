@@ -114,7 +114,8 @@ enum Command {
         accept_changed_output: bool,
     },
     /// The pipeline prebuild from the recipes past runs recorded
-    /// (`VICTORY_PREBUILD_RECORD`); for now only its offline check.
+    /// (`VICTORY_PREBUILD_RECORD`): its offline check, or the pipelines
+    /// made on the card with no title.
     Prebuild {
         /// Check without the GPU whether each recipe gives its host
         /// pipeline: its containers there, their translations in the
@@ -125,6 +126,27 @@ enum Command {
         /// translated or written.
         #[arg(long)]
         check: bool,
+        /// Make on the card the host pipelines of the recipes recorded for
+        /// this title executable (read for its key, never loaded or run),
+        /// as a title run's VICTORY_PREBUILD=wait prebuild makes them, with
+        /// the environment's switches and the configured cache; save the
+        /// pipeline library and end. A line every second (made of all,
+        /// refused, time gone and left), and with --window a window with
+        /// the same. No limit unless VICTORY_PREBUILD_LIMIT_S is set.
+        #[arg(long, value_name = "EXE", conflicts_with_all = ["check", "recipes", "cache", "as_key_file", "list"])]
+        make: Option<PathBuf>,
+        /// With --make: the console model (else VICTORY_CONSOLE, else
+        /// Series X), as `run` takes it.
+        #[arg(long, value_enum, requires = "make")]
+        console: Option<Console>,
+        /// With --make: the progress in a window too (Linux), drawn with
+        /// clears into the swap chain's back buffer only. Off by default:
+        /// the first window's card runs faulted (2026-12-02).
+        #[arg(long, requires = "make", conflicts_with = "no_window")]
+        window: bool,
+        /// With --make: the console line only, no window (the default).
+        #[arg(long, requires = "make")]
+        no_window: bool,
         /// Recipe files (default: every `recipes-*.bin` in the cache's
         /// `pipelines` folder).
         recipes: Vec<PathBuf>,
@@ -291,12 +313,19 @@ fn main() -> Result<()> {
         }
         Command::Prebuild {
             check,
+            make,
+            console,
+            window,
+            no_window: _,
             recipes,
             cache,
             as_key_file,
             list,
         } => {
-            anyhow::ensure!(check, "prebuild has only --check for now");
+            if let Some(exe) = make {
+                return prebuild::make(&exe, console, window);
+            }
+            anyhow::ensure!(check, "prebuild takes --check or --make <EXE>");
             prebuild::check(recipes, cache, as_key_file, list)
         }
         Command::Run {
@@ -442,4 +471,34 @@ pub(crate) fn default_paths(paths: Vec<PathBuf>) -> Result<Vec<PathBuf>> {
         "no paths given and none configured (see victory.example.toml)"
     );
     Ok(all)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn made(args: &[&str]) -> Option<(bool, bool)> {
+        let cli = Cli::try_parse_from(args).ok()?;
+        match cli.command {
+            Command::Prebuild {
+                make: Some(_),
+                window,
+                no_window,
+                ..
+            } => Some((window, no_window)),
+            _ => None,
+        }
+    }
+
+    /// `prebuild --make` opens no window unless asked (the first window's
+    /// card runs faulted); `--no-window` is still taken, and the two are
+    /// not taken together.
+    #[test]
+    fn prebuild_make_has_no_window_by_default() {
+        assert_eq!(made(&["victory", "prebuild", "--make", "game.exe"]), Some((false, false)));
+        assert_eq!(made(&["victory", "prebuild", "--make", "game.exe", "--no-window"]), Some((false, true)));
+        assert_eq!(made(&["victory", "prebuild", "--make", "game.exe", "--window"]), Some((true, false)));
+        assert_eq!(made(&["victory", "prebuild", "--make", "game.exe", "--window", "--no-window"]), None);
+        assert_eq!(made(&["victory", "prebuild", "--check", "--window"]), None);
+    }
 }

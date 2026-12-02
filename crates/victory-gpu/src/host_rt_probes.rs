@@ -47,7 +47,13 @@
 //! back), or after [`LEAVE_FRAMES`] in a row with no spliced dispatch.
 //! Held past a picture with a view given none, the light would alternate
 //! picture by picture between the two whenever such pictures come between
-//! whole ones, and no switch would count it. In a picture decided as
+//! whole ones, and no switch would count it. `VICTORY_HOST_RT_HOLD=<n>`
+//! ([`hold_from`]) holds it through at most `n` such pictures in a row
+//! after [`SETTLE_FRAMES`] whole ones (each keeps the stand-in itself,
+//! counted): a gap of a picture or two is then one picture of the
+//! stand-in, not [`SPAN_FRAMES`] (m89x, Series X at about 5 pictures a
+//! second: one view given none in a 5 s window kept the stand-in for all
+//! of it). In a picture decided as
 //! traced a view whose top level cannot be given gets the address's
 //! previous one up to `host_rt::STRETCH_FRAMES` older than usual, counted
 //! apart, before the picture is taken back.
@@ -117,6 +123,44 @@
 //! while the title orders their instances alike (its hit records name the
 //! instance they hit, as the probe tracer's do).
 //!
+//! The reflections' sun shadow trace (`VICTORY_HOST_RT_REFLECT=shadows`,
+//! `victory_shader::splice::REFLECT_SHADOWS_PROGRAM`) binds its views 13
+//! (t355) and 14 (t354) the same way, bind at submission included, and is
+//! counted on a line of its own every 5 s while it dispatches
+//! ([`reflect_shadow_dispatched`]: as the irradiance cache shadow trace's).
+//! Like that one it reads only hit or miss, has no say in any light and is
+//! not stretched.
+//!
+//! The reflections' stand-in (`VICTORY_AMBIENT_REFLECT`, `crate::ambient`'s
+//! hold after the reflections' last pass) follows the reflections' own ray
+//! tracer (`victory_shader::splice::REFLECT_RAYS`), not the probe tracer:
+//! [`reflect_stand_in_aside`] decides it picture by picture with the rule
+//! of [`Light`] over that tracer's views ([`reflect_ray_view`]), pictures
+//! opened by the frame tick (the reflections have no ray picker of ours).
+//! That tracer is not spliced (alpha tests inside its loops), so no view
+//! is its and the hold stays in every picture, those lit by the spliced
+//! probe tracer included: its rays still miss, and without the hold a
+//! glossy surface indoors shows the sky.
+//!
+//! The lamp shadow tracer and the laser (`VICTORY_HOST_RT_LAMPS`,
+//! `victory_shader::splice::lamps`) bind their views 15 (t353) and 16 (t354)
+//! the same way, each counted on a line of its own ([`lamps`]).
+//!
+//! The sun family's other programs (`VICTORY_HOST_RT_WALKS=upsample`,
+//! `leak`, `leakup`; `victory_shader::splice::walks`) bind their views
+//! (24-25, 26-28, 29-31) the same way as the sun trace below, each program
+//! counted on a line of its own ([`walks`]).
+//!
+//! The distant sun shadow trace (`VICTORY_HOST_RT_SUN=trace`,
+//! `victory_shader::splice::sun::TRACE_PROGRAM`) binds its views 17 (t356)
+//! and 18 (t355) the same way, bind at submission included, and is counted
+//! on a line of its own every 5 s while it dispatches ([`sun_dispatched`]:
+//! as the shadow trace's). It has no say in the light and is not
+//! stretched; its previous top levels are given whatever order the title's
+//! newest build gives their instances (it reads whether a ray hit, the
+//! hit's distance, and of the hit's instance only what the host instance
+//! itself holds: its contribution).
+//!
 //! Counters, on a line every 5 s while a spliced program dispatches: its
 //! dispatches, per view the binds whose view gave an address, those given
 //! the host top level named there and those given the previous one, those
@@ -139,6 +183,14 @@ use std::time::{Duration, Instant};
 
 use crate::descriptor::View;
 use crate::host_rt::{AtSubmission, Fill, Miss, Resolved, Taken};
+
+/// The lamp shadow tracer's and the laser's lines (`VICTORY_HOST_RT_LAMPS`).
+#[path = "host_rt_lamps.rs"]
+pub(crate) mod lamps;
+
+/// The distant sun family's other walks' lines (`VICTORY_HOST_RT_WALKS`).
+#[path = "host_rt_walks.rs"]
+pub(crate) mod walks;
 
 /// `D3D12_SRV_DIMENSION_RAYTRACING_ACCELERATION_STRUCTURE`.
 const RTAS_DIMENSION: u32 = 11;
@@ -185,7 +237,11 @@ pub(crate) fn probe_tlas(title: u64, list: &crate::host::HostList, stretch: bool
 /// (the probe tracer's and the gather's hit records; the shadow trace
 /// writes only hit or miss).
 fn reads_instances(k: usize) -> bool {
-    probe_view(k) || GATHER_VIEWS.contains(&k)
+    probe_view(k)
+        || GATHER_VIEWS.contains(&k)
+        || PRIMARY_GATHER_VIEWS.contains(&k)
+        || ALPHA_GATHER_VIEWS.contains(&k)
+        || REFLECT_RAY_VIEWS.contains(&k)
 }
 
 /// The GPU address of the ray tracing structure a title view names: an
@@ -245,6 +301,12 @@ const AT_KINDS: usize = 6;
 /// view `k` is one of the probe tracer's (the others are the shadow
 /// trace's: [`shadow_dispatched`]).
 const VIEWS: usize = victory_shader::emit::HOST_TLAS_VIEWS as usize;
+/// Every counted view (`victory_shader::emit::HITS_VIEWS`): the host views,
+/// then two that only count, the reflection tracer's second half on t355
+/// and on t354 ([`REFLECT_SECOND_VIEWS`]).
+const HITS_VIEWS: usize = victory_shader::emit::HITS_VIEWS as usize;
+const REFLECT_SECOND_VIEWS: [usize; 2] =
+    [victory_shader::emit::REFLECT_SECOND_MAIN as usize, victory_shader::emit::REFLECT_SECOND_MAIN as usize + 1];
 fn probe_view(k: usize) -> bool {
     u8::try_from(k)
         .ok()
@@ -258,6 +320,13 @@ const SHADOW_VIEWS: [usize; 2] = [
     victory_shader::splice::IC_SHADOW_PROGRAM.first_view as usize + 1,
 ];
 
+/// The distant sun shadow trace's views: t356 (walks B, D), t355 (walks
+/// A, C).
+const SUN_VIEWS: [usize; 2] = [
+    victory_shader::splice::sun::TRACE_PROGRAM.first_view as usize,
+    victory_shader::splice::sun::TRACE_PROGRAM.first_view as usize + 1,
+];
+
 /// The gather's views: t356 (L2, L3, L6, L8), t355 (L1, L4, L5), t357
 /// (L7).
 const GATHER_VIEWS: [usize; 3] = [
@@ -265,6 +334,36 @@ const GATHER_VIEWS: [usize; 3] = [
     victory_shader::splice::IC_GATHER_PROGRAM.first_view as usize + 1,
     victory_shader::splice::IC_GATHER_PROGRAM.first_view as usize + 2,
 ];
+
+/// The reflections' sun shadow trace's views: t355 (RS2, RS3: the main
+/// structure), t354 (RS1: the near field).
+const REFLECT_SHADOW_VIEWS: [usize; 2] = [
+    victory_shader::splice::REFLECT_SHADOWS_PROGRAM.first_view as usize,
+    victory_shader::splice::REFLECT_SHADOWS_PROGRAM.first_view as usize + 1,
+];
+
+/// The reflections' ray tracer's views (`VICTORY_HOST_RT_REFLECT=
+/// rays-lane`, `victory_shader::splice::reflect::RAYS_PROGRAM`): t355
+/// (loops 1, 3, 5 and 6), t354 (loops 2 and 4), t356 (the far loop). They read
+/// instances ([`reads_instances`]): the post-blocks name the instance hit.
+const REFLECT_RAY_VIEWS: [usize; 3] = [
+    victory_shader::splice::reflect::RAYS_PROGRAM.first_view as usize,
+    victory_shader::splice::reflect::RAYS_PROGRAM.first_view as usize + 1,
+    victory_shader::splice::reflect::RAYS_PROGRAM.first_view as usize + 2,
+];
+
+/// Whether view `k` is one of the reflections' ray tracer's
+/// (`victory_shader::splice::REFLECT_RAYS`) for its stand-in's rule
+/// ([`reflect_stand_in_aside`]): none while that program is not spliced
+/// whole (`victory_shader::splice::reflect::WHOLE`).
+fn reflect_ray_view(k: usize) -> bool {
+    victory_shader::splice::reflect::WHOLE
+        && victory_shader::splice::spliced_named(victory_shader::splice::REFLECT_RAYS).is_some()
+        && u8::try_from(k)
+            .ok()
+            .and_then(victory_shader::splice::view_program)
+            .is_some_and(|s| s.hash == victory_shader::splice::REFLECT_RAYS)
+}
 
 fn kind(miss: Miss) -> usize {
     match miss {
@@ -291,6 +390,15 @@ struct Counts {
     /// Dispatches of the spliced shadow trace, and of the gather.
     shadow_dispatches: AtomicU64,
     gather_dispatches: AtomicU64,
+    /// Dispatches of the spliced sun shadow trace of the reflections.
+    reflect_shadow_dispatches: AtomicU64,
+    reflect_ray_dispatches: AtomicU64,
+    /// Of those, by the half their pass picks (`s13`, the root constants'
+    /// first dword: `victory_shader::splice::reflect::FIRST_HALF` the
+    /// first): first, second, pass not read.
+    reflect_ray_halves: [AtomicU64; 3],
+    /// Dispatches of the spliced distant sun shadow trace.
+    sun_dispatches: AtomicU64,
     /// Dispatches of the program that picks the probes' rays: run, left out.
     picked: AtomicU64,
     left_out: AtomicU64,
@@ -302,11 +410,11 @@ struct Counts {
     /// traced and rays asked per view, and the copies read ([`hits`]; the
     /// probes line and the shadow trace's each take their own views, the
     /// copies read only the probes line).
-    hits: [AtomicU64; VIEWS],
-    rays: [[AtomicU64; VIEWS]; 2],
+    hits: [AtomicU64; HITS_VIEWS],
+    rays: [[AtomicU64; HITS_VIEWS]; 2],
     /// Per view the rays traced that met a candidate (a triangle not
     /// opaque, seen by the title's candidate code) facing front, and back.
-    faces: [[AtomicU64; VIEWS]; 2],
+    faces: [[AtomicU64; HITS_VIEWS]; 2],
     hit_reads: AtomicU64,
 }
 
@@ -315,7 +423,7 @@ const ZERO: AtomicU64 = AtomicU64::new(0);
 #[allow(clippy::declare_interior_mutable_const)]
 const VIEW: [AtomicU64; KINDS] = [ZERO; KINDS];
 #[allow(clippy::declare_interior_mutable_const)]
-const PER_VIEW: [AtomicU64; VIEWS] = [ZERO; VIEWS];
+const PER_VIEW: [AtomicU64; HITS_VIEWS] = [ZERO; HITS_VIEWS];
 #[allow(clippy::declare_interior_mutable_const)]
 const AT_VIEW: [AtomicU64; AT_KINDS] = [ZERO; AT_KINDS];
 
@@ -323,11 +431,15 @@ static COUNTS: Counts = Counts {
     dispatches: ZERO,
     shadow_dispatches: ZERO,
     gather_dispatches: ZERO,
+    reflect_shadow_dispatches: ZERO,
+    reflect_ray_dispatches: ZERO,
+    reflect_ray_halves: [ZERO; 3],
+    sun_dispatches: ZERO,
     picked: ZERO,
     left_out: ZERO,
     binds: [VIEW; VIEWS],
     at_submission: [AT_VIEW; VIEWS],
-    hits: [ZERO; VIEWS],
+    hits: [ZERO; HITS_VIEWS],
     rays: [PER_VIEW; 2],
     faces: [PER_VIEW; 2],
     hit_reads: ZERO,
@@ -401,6 +513,54 @@ pub(crate) struct Light {
     taken_back_frames: u64,
     early_frames: u64,
     early_wrong_frames: u64,
+    /// [`hold_from`] (`VICTORY_HOST_RT_HOLD`): pictures in a row not given
+    /// every view through which a traced light stays the tracer's, after
+    /// at least [`SETTLE_FRAMES`] whole ones (0: none, as before); the
+    /// whole pictures in a row before the gap being closed; and, in the
+    /// report window, the gaps held so and their pictures.
+    hold: u32,
+    gap_after: u32,
+    held_gaps: u64,
+    held_frames: u64,
+}
+
+/// `VICTORY_HOST_RT_HOLD` (`text`): through how many pictures in a row
+/// not given a host top level for every view the probes' light stays the
+/// tracer's once settled ([`Light::at`]): a number, at most one less than
+/// [`LEAVE_FRAMES`]; unset, `0` or `off`: none, as before. Each such
+/// picture still keeps the stand-in itself where a view was given none
+/// ([`Light::aside`]: taken back), and a view given none at a submission
+/// keeps it in the pictures after until a submission gives that view one
+/// again ([`Light::deferred`]); only the switch back, with its
+/// [`SPAN_FRAMES`] before the tracer's light may return, is left out. No
+/// image of an earlier traced picture is shown in its place: none is kept.
+fn hold_from(text: Option<&str>) -> u32 {
+    match text.map(str::trim) {
+        None | Some("" | "0" | "off") => 0,
+        Some(t) => match t.parse::<u32>() {
+            Ok(n) => n.min(LEAVE_FRAMES - 1),
+            Err(_) => {
+                tracing::warn!(value = t, "VICTORY_HOST_RT_HOLD: not a number of pictures, no gap is held");
+                0
+            }
+        },
+    }
+}
+
+/// [`hold_from`] from the environment (said once).
+fn hold_frames() -> u32 {
+    static ON: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let n = hold_from(std::env::var("VICTORY_HOST_RT_HOLD").ok().as_deref());
+        if n > 0 {
+            tracing::info!(
+                pictures = n,
+                "VICTORY_HOST_RT_HOLD: the probes' light stays the tracer's through this many pictures in a row not \
+                 given every view once settled (each keeps the stand-in itself; host rt probes lines count them)"
+            );
+        }
+        n
+    })
 }
 
 /// A switch of the light ([`Light::at`]): its frame, the new light, and
@@ -438,6 +598,9 @@ impl Light {
             let late = self.late.take();
             let fed = self.dispatched && self.short.is_none() && late.is_none();
             let whole = fed && next;
+            if !whole && self.unfed == 0 {
+                self.gap_after = self.streak;
+            }
             self.streak = if whole { self.streak.saturating_add(1) } else { 0 };
             self.unfed = if whole { 0 } else { self.unfed.saturating_add(1) };
             self.since = self.since.saturating_add(1);
@@ -461,9 +624,19 @@ impl Light {
         // Hysteresis: in after SETTLE_FRAMES whole pictures, at least
         // SPAN_FRAMES pictures after the switch out; out after a picture
         // with a view given none, or LEAVE_FRAMES in a row with no spliced
-        // dispatch.
+        // dispatch. With [`Light::hold`], a gap of at most that many
+        // pictures with a view given none after SETTLE_FRAMES whole ones
+        // is held (counted).
         let traced = if self.traced {
-            !(missed.is_some() || self.unfed >= LEAVE_FRAMES)
+            let held = missed.is_some()
+                && self.unfed <= self.hold
+                && self.unfed < LEAVE_FRAMES
+                && self.gap_after >= SETTLE_FRAMES;
+            if held {
+                self.held_frames += 1;
+                self.held_gaps += u64::from(self.unfed == 1);
+            }
+            held || !(missed.is_some() || self.unfed >= LEAVE_FRAMES)
         } else {
             self.streak >= SETTLE_FRAMES && self.since >= SPAN_FRAMES
         };
@@ -592,10 +765,18 @@ static LIGHT: Mutex<Light> = Mutex::new(Light {
     taken_back_frames: 0,
     early_frames: 0,
     early_wrong_frames: 0,
+    hold: 0,
+    gap_after: 0,
+    held_gaps: 0,
+    held_frames: 0,
 });
 
 fn light() -> std::sync::MutexGuard<'static, Light> {
-    LIGHT.lock().unwrap_or_else(|e| e.into_inner())
+    let mut l = LIGHT.lock().unwrap_or_else(|e| e.into_inner());
+    if !l.started {
+        l.hold = hold_frames();
+    }
+    l
 }
 
 /// Logs a switch of the light (the first [`SWITCHES_LOGGED`]: the frames
@@ -696,6 +877,11 @@ fn bind_in(
             (None, Some(miss))
         }
     };
+    // The reflections' ray tracer's views are the word for the
+    // reflections' stand-in ([`reflect_stand_in_aside`]).
+    if reflect_ray_view(k) {
+        reflect_noted(frame, k, deferred, miss);
+    }
     if !probes {
         return host;
     }
@@ -725,6 +911,130 @@ pub(crate) fn resolved(resolved: &[(Fill, Resolved)]) {
     if let Some((k, miss)) = first {
         l.late(k, miss);
     }
+    drop(l);
+    reflect_resolved(resolved);
+}
+
+/// The light of the reflections, picture by picture: [`Light`]'s rule over
+/// the views of the reflections' ray tracer ([`reflect_ray_view`]), each
+/// picture opened by the frame tick of its first bind or pass.
+static REFLECT_LIGHT: Mutex<Light> = Mutex::new(Light::idle());
+
+fn reflect_light() -> std::sync::MutexGuard<'static, Light> {
+    REFLECT_LIGHT.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+impl Light {
+    /// No picture yet, the stand-in's light.
+    const fn idle() -> Self {
+        Light {
+            started: false,
+            frame: 0,
+            picked: false,
+            dispatched: false,
+            short: None,
+            taken_back: false,
+            early: false,
+            traced: false,
+            streak: 0,
+            unfed: 0,
+            since: 0,
+            traced_run: 0,
+            last_fed: false,
+            late: None,
+            deferred_given: [false; VIEWS],
+            deferred_doubted: 0,
+            switches: 0,
+            traced_frames: 0,
+            stand_in_frames: 0,
+            taken_back_frames: 0,
+            early_frames: 0,
+            early_wrong_frames: 0,
+            hold: 0,
+            gap_after: 0,
+            held_gaps: 0,
+            held_frames: 0,
+        }
+    }
+}
+
+/// A bind of view `k` of the reflections' ray tracer recorded at tick
+/// `frame`: given a top level, left to its list's submission (`deferred`)
+/// or given none for `miss`.
+fn reflect_noted(frame: u64, k: usize, deferred: bool, miss: Option<Miss>) {
+    let mut l = reflect_light();
+    let switch = if deferred { l.deferred(frame, k) } else { l.note(frame, k, miss) };
+    let switches = l.switches;
+    drop(l);
+    reflect_said(switch, switches);
+}
+
+/// What the binds of the reflections' ray tracer left to their list's
+/// submission were given there (as [`resolved`] does for the probe
+/// tracer's): each view's is the word for its next such bind, and one
+/// given none ends a traced light from the next picture.
+fn reflect_resolved(resolved: &[(Fill, Resolved)]) {
+    if !resolved.iter().any(|(f, _)| reflect_ray_view(f.view)) {
+        return;
+    }
+    let mut l = reflect_light();
+    for (f, r) in resolved.iter().filter(|(f, _)| reflect_ray_view(f.view)) {
+        l.resolved(f.view, !matches!(r.given, AtSubmission::None(_)));
+        if let AtSubmission::None(miss) = r.given {
+            l.late(f.view, miss);
+        }
+    }
+}
+
+/// Logs a switch of the reflections' light (the first [`SWITCHES_LOGGED`]).
+fn reflect_said(switch: Option<Switch>, switches: u64) {
+    let Some(s) = switch else { return };
+    if switches > SWITCHES_LOGGED {
+        return;
+    }
+    if s.traced {
+        tracing::info!(
+            frame = s.frame,
+            switches,
+            "host rt reflect: from this frame the reflections are the spliced tracer's (the reflection stand-in \
+             steps aside): every view of the pictures before was given a host top level"
+        );
+    } else {
+        let (view, why) = match s.missed {
+            Some((k, m)) => (Some(k), miss_name(m)),
+            None => (None, "no spliced dispatch"),
+        };
+        tracing::info!(
+            frame = s.frame,
+            switches,
+            view = ?view,
+            why,
+            "host rt reflect: from this frame the reflection stand-in is back: the picture before was not given a \
+             host top level for every view"
+        );
+    }
+}
+
+/// The reflections' hold after their last pass (`crate::ambient::hold`,
+/// `VICTORY_AMBIENT_REFLECT`): whether it steps aside, the picture's
+/// reflections being the spliced ray tracer's and its spliced dispatches
+/// given a structure for every view ([`Light::aside`] over
+/// [`reflect_ray_view`]). False while the reflections' ray tracer is not
+/// spliced whole (`victory_shader::splice::reflect::WHOLE`: `rays-lane`
+/// now splices all seven loops) or not spliced in this process: the hold
+/// then stays in every picture.
+pub(crate) fn reflect_stand_in_aside() -> bool {
+    if !victory_shader::splice::reflect::WHOLE
+        || victory_shader::splice::spliced_named(victory_shader::splice::REFLECT_RAYS).is_none()
+    {
+        return false;
+    }
+    let mut l = reflect_light();
+    let (aside, switch) = l.aside(crate::frame::current());
+    let switches = l.switches;
+    drop(l);
+    reflect_said(switch, switches);
+    aside
 }
 
 /// What a probe view's bind at the record gave it, for the light tally
@@ -742,14 +1052,15 @@ fn bound_at_record(taken: Taken) -> Option<crate::host_rt_light::Bound> {
 }
 
 /// What a probe view's bind left to the submission gave it, for the light
-/// tally: its own build at the record's, a newer one named there since,
-/// the previous one (stretched or not), none.
+/// tally: its own build at the record's, a newer one named there since
+/// (its own frame's recorded after it among them), the previous one
+/// (stretched or not), none.
 #[cfg(feature = "diagnostics")]
 fn bound_at_submission(given: AtSubmission) -> crate::host_rt_light::Bound {
     use crate::host_rt_light::Bound;
     match given {
         AtSubmission::Own => Bound::AtRecord,
-        AtSubmission::Newer => Bound::Since,
+        AtSubmission::Newer | AtSubmission::Frame => Bound::Since,
         AtSubmission::Previous | AtSubmission::Stretched => Bound::Previous,
         AtSubmission::None(_) => Bound::None,
     }
@@ -762,7 +1073,7 @@ fn tally(resolved: &[(Fill, Resolved)]) -> Option<(usize, Miss)> {
         let Some(n) = COUNTS.at_submission.get(f.view) else { continue };
         let what = match r.given {
             AtSubmission::Own => AT_OWN,
-            AtSubmission::Newer => AT_NEWER,
+            AtSubmission::Newer | AtSubmission::Frame => AT_NEWER,
             AtSubmission::Previous | AtSubmission::Stretched => AT_PREVIOUS,
             AtSubmission::None(_) => AT_NONE,
         };
@@ -862,7 +1173,7 @@ pub(crate) fn dispatched(budget_view: impl FnOnce() -> Option<View>) {
         let n = COUNTS.at_submission[k].each_ref().map(take);
         format!("{}/{}/{}/{}/{}/{}", n[0], n[1], n[2], n[3], n[4], n[5])
     };
-    let (traced, stand_in, taken_back, early, early_wrong, doubted, switches, now_traced) = {
+    let (traced, stand_in, taken_back, early, early_wrong, doubted, switches, now_traced, held) = {
         let mut guard = light();
         let l = &mut *guard;
         let n = [
@@ -872,9 +1183,11 @@ pub(crate) fn dispatched(budget_view: impl FnOnce() -> Option<View>) {
             &mut l.early_frames,
             &mut l.early_wrong_frames,
             &mut l.deferred_doubted,
+            &mut l.held_gaps,
+            &mut l.held_frames,
         ]
         .map(std::mem::take);
-        (n[0], n[1], n[2], n[3], n[4], n[5], l.switches, l.traced)
+        (n[0], n[1], n[2], n[3], n[4], n[5], l.switches, l.traced, format!("{}/{}/{}", n[6], n[7], l.hold))
     };
     let hits = [0, 1, 2].map(|k| take(&COUNTS.hits[k]));
     let rays = [0, 1].map(|r| [0, 1, 2].map(|k| take(&COUNTS.rays[r][k])));
@@ -897,6 +1210,7 @@ pub(crate) fn dispatched(budget_view: impl FnOnce() -> Option<View>) {
         deferred_doubted = doubted,
         switches,
         traced_now = now_traced,
+        held = %held,
         hits = %format!("{}/{}/{}", hits[0], hits[1], hits[2]),
         hit_reads = take(&COUNTS.hit_reads),
         rays_traced = %format!("{}/{}/{}", rays[0][0], rays[0][1], rays[0][2]),
@@ -909,14 +1223,16 @@ pub(crate) fn dispatched(budget_view: impl FnOnce() -> Option<View>) {
          retired/invalid/of the previous ones given older than usual/none as the previous one's instances are \
          ordered otherwise than the title's now/left to their list's submission; and of those left to the \
          submission, given there the host top level named there at the record (its build submitted before the \
-         tracer's list)/a newer one named there since, ordered alike/the previous one/none (an empty top level)/\
+         tracer's list)/a newer one named there since, ordered alike or its own frame's build recorded after \
+         it/the previous one/none (an empty top level)/\
          with the one named there at the record then still not submitted/with another named there since the \
          record; the ray picker's dispatches run and left out; pictures whose \
          light was the tracer's and the ambient stand-in's, of the tracer's those that kept the stand-in for a \
          view given none in them, those whose stand-in stepped aside before their first spliced dispatch (on \
          the word of the picture before) and of them those then given none for a view or no spliced dispatch, \
          binds left to the submission counted as given none for the light (the view's last one there was), \
-         switches so far, the light now; committed hits per view copied back \
+         switches so far, the light now; gaps of pictures not given every view through which the tracer's \
+         light was held, their pictures, and VICTORY_HOST_RT_HOLD; committed hits per view copied back \
          (diagnostics builds) and the copies read, and per view the rays traced (a walk begun on a top level \
          given) and asked (a query reached) in the same copies, and the rays traced that met a candidate (a triangle \
          not opaque, which the candidate code sees: L1-L3 their non-opaque geometry, L4-L5 every triangle) facing \
@@ -955,7 +1271,7 @@ pub(crate) fn shadow_dispatched() {
         format!("{}/{}/{}/{}/{}/{}", n[0], n[1], n[2], n[3], n[4], n[5])
     };
     let [main, field] = SHADOW_VIEWS;
-    let per = |a: &[AtomicU64; VIEWS]| format!("{}/{}", take(&a[main]), take(&a[field]));
+    let per = |a: &[AtomicU64; HITS_VIEWS]| format!("{}/{}", take(&a[main]), take(&a[field]));
     tracing::info!(
         dispatches = take(&COUNTS.shadow_dispatches),
         main = %view(main),
@@ -1006,7 +1322,7 @@ pub(crate) fn gather_dispatched() {
         format!("{}/{}/{}/{}/{}/{}", n[0], n[1], n[2], n[3], n[4], n[5])
     };
     let [main, field, far] = GATHER_VIEWS;
-    let per = |a: &[AtomicU64; VIEWS]| format!("{}/{}/{}", take(&a[main]), take(&a[field]), take(&a[far]));
+    let per = |a: &[AtomicU64; HITS_VIEWS]| format!("{}/{}/{}", take(&a[main]), take(&a[field]), take(&a[far]));
     tracing::info!(
         dispatches = take(&COUNTS.gather_dispatches),
         main = %view(main),
@@ -1025,11 +1341,325 @@ pub(crate) fn gather_dispatched() {
          binds addressed/given the host top level named there/given the previous one/never built/not submitted yet/\
          retired/invalid/of the previous ones given older than usual/none as the previous one's instances are ordered \
          otherwise than the title's now/left to their list's submission; of those left to the submission, given \
-         there the one named there at the record/a newer one named there since, ordered alike/the previous one/none/\
+         there the one named there at the record/a newer one named there since, ordered alike or its own frame's \
+         build recorded after it/the previous one/none/\
          with the one named there at the record then still not submitted/with another named there since the record; \
          per view main/field/far the committed hits (diagnostics builds), the rays traced (a walk begun on a top level \
          given) and asked (a query reached), from the probes line's copies, and those that met a candidate (a \
          triangle not opaque, which the candidate code sees) facing front and back)"
+    );
+}
+
+/// The primary gather's views (`VICTORY_HOST_RT_GATHERS=primary`,
+/// `victory_shader::splice::PRIMARY_GATHER_PROGRAM`): t356 (L2, L3, L6,
+/// L8), t355 (L1, L4, L5), t357 (L7), bound as the irradiance cache
+/// gather's are, bind at submission included. As that gather it has no say
+/// in the light and is not stretched, and its previous top levels are
+/// given only while the title orders their instances alike (its hit
+/// records name the instance they hit: [`reads_instances`]).
+const PRIMARY_GATHER_VIEWS: [usize; 3] = [
+    victory_shader::splice::PRIMARY_GATHER_PROGRAM.first_view as usize,
+    victory_shader::splice::PRIMARY_GATHER_PROGRAM.first_view as usize + 1,
+    victory_shader::splice::PRIMARY_GATHER_PROGRAM.first_view as usize + 2,
+];
+
+/// Dispatches of the spliced primary gather since its line before.
+static PRIMARY_GATHER_DISPATCHES: AtomicU64 = AtomicU64::new(0);
+
+/// A dispatch of the spliced primary gather: counted, and its line every
+/// 5 s (its views as the irradiance cache gather's line has that one's).
+pub(crate) fn primary_gather_dispatched() {
+    static LAST: Mutex<Option<Instant>> = Mutex::new(None);
+    PRIMARY_GATHER_DISPATCHES.fetch_add(1, Relaxed);
+    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+    let now = Instant::now();
+    let Some(was) = *last else {
+        *last = Some(now);
+        return;
+    };
+    if now.duration_since(was) < REPORT {
+        return;
+    }
+    *last = Some(now);
+    drop(last);
+    let take = |a: &AtomicU64| a.swap(0, Relaxed);
+    let view = |k: usize| {
+        let n = COUNTS.binds[k].each_ref().map(take);
+        format!("{}/{}/{}/{}/{}/{}/{}/{}/{}/{}", n[0], n[1], n[2], n[3], n[4], n[5], n[6], n[7], n[8], n[9])
+    };
+    let at = |k: usize| {
+        let n = COUNTS.at_submission[k].each_ref().map(take);
+        format!("{}/{}/{}/{}/{}/{}", n[0], n[1], n[2], n[3], n[4], n[5])
+    };
+    let [main, field, far] = PRIMARY_GATHER_VIEWS;
+    let per = |a: &[AtomicU64; HITS_VIEWS]| format!("{}/{}/{}", take(&a[main]), take(&a[field]), take(&a[far]));
+    tracing::info!(
+        dispatches = take(&PRIMARY_GATHER_DISPATCHES),
+        main = %view(main),
+        field = %view(field),
+        far = %view(far),
+        main_at_submission = %at(main),
+        field_at_submission = %at(field),
+        far_at_submission = %at(far),
+        hits = %per(&COUNTS.hits),
+        rays_traced = %per(&COUNTS.rays[0]),
+        rays_asked = %per(&COUNTS.rays[1]),
+        rays_met_front = %per(&COUNTS.faces[0]),
+        rays_met_back = %per(&COUNTS.faces[1]),
+        "host rt primary gather: spliced primary gather 3592426e3e9142d8 dispatches (VICTORY_HOST_RT_GATHERS=primary; \
+         per view t356 main (L2, L3, L6, L8), t355 near field (L1, L4, L5), t357 far field (L7), as on the probes line: \
+         binds addressed/given the host top level named there/given the previous one/never built/not submitted yet/\
+         retired/invalid/of the previous ones given older than usual/none as the previous one's instances are ordered \
+         otherwise than the title's now/left to their list's submission; of those left to the submission, given \
+         there the one named there at the record/a newer one named there since, ordered alike or its own frame's \
+         build recorded after it/the previous one/none/\
+         with the one named there at the record then still not submitted/with another named there since the record; \
+         per view main/field/far the committed hits (diagnostics builds), the rays traced (a walk begun on a top level \
+         given) and asked (a query reached), from the probes line's copies, and those that met a candidate (a \
+         triangle not opaque, which the candidate code sees) facing front and back)"
+    );
+}
+
+/// The alpha gather's views (`VICTORY_HOST_RT_GATHERS=alpha`,
+/// `victory_shader::splice::ALPHA_GATHER_PROGRAM`): t356 (A1's L1, A2's
+/// L3), t355 (A2's L2, A4's ray up), bound as the irradiance cache
+/// gather's are, bind at submission included: no say in the light, not
+/// stretched, previous top levels given only while the title orders
+/// their instances alike ([`reads_instances`]).
+const ALPHA_GATHER_VIEWS: [usize; 2] = [
+    victory_shader::splice::ALPHA_GATHER_PROGRAM.first_view as usize,
+    victory_shader::splice::ALPHA_GATHER_PROGRAM.first_view as usize + 1,
+];
+
+/// Dispatches of the spliced alpha gather since its line before.
+static ALPHA_GATHER_DISPATCHES: AtomicU64 = AtomicU64::new(0);
+
+/// A dispatch of the spliced alpha gather: counted, and its line every 5
+/// s (its views as the primary gather's line has that one's).
+pub(crate) fn alpha_gather_dispatched() {
+    static LAST: Mutex<Option<Instant>> = Mutex::new(None);
+    ALPHA_GATHER_DISPATCHES.fetch_add(1, Relaxed);
+    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+    let now = Instant::now();
+    let Some(was) = *last else {
+        *last = Some(now);
+        return;
+    };
+    if now.duration_since(was) < REPORT {
+        return;
+    }
+    *last = Some(now);
+    drop(last);
+    let take = |a: &AtomicU64| a.swap(0, Relaxed);
+    let view = |k: usize| {
+        let n = COUNTS.binds[k].each_ref().map(take);
+        format!("{}/{}/{}/{}/{}/{}/{}/{}/{}/{}", n[0], n[1], n[2], n[3], n[4], n[5], n[6], n[7], n[8], n[9])
+    };
+    let at = |k: usize| {
+        let n = COUNTS.at_submission[k].each_ref().map(take);
+        format!("{}/{}/{}/{}/{}/{}", n[0], n[1], n[2], n[3], n[4], n[5])
+    };
+    let [main, field] = ALPHA_GATHER_VIEWS;
+    let per = |a: &[AtomicU64; HITS_VIEWS]| format!("{}/{}", take(&a[main]), take(&a[field]));
+    tracing::info!(
+        dispatches = take(&ALPHA_GATHER_DISPATCHES),
+        main = %view(main),
+        field = %view(field),
+        main_at_submission = %at(main),
+        field_at_submission = %at(field),
+        hits = %per(&COUNTS.hits),
+        rays_traced = %per(&COUNTS.rays[0]),
+        rays_asked = %per(&COUNTS.rays[1]),
+        rays_met_front = %per(&COUNTS.faces[0]),
+        rays_met_back = %per(&COUNTS.faces[1]),
+        "host rt alpha gather: spliced alpha gather 36f04a4ed0ad1d9b dispatches (VICTORY_HOST_RT_GATHERS=alpha; \
+         per view t356 main (A1's L1, A2's L3), t355 near field (A2's L2, A4's ray up), as on the probes line: \
+         binds addressed/given the host top level named there/given the previous one/never built/not submitted yet/\
+         retired/invalid/of the previous ones given older than usual/none as the previous one's instances are ordered \
+         otherwise than the title's now/left to their list's submission; of those left to the submission, given \
+         there the one named there at the record/a newer one named there since, ordered alike or its own frame's \
+         build recorded after it/the previous one/none/\
+         with the one named there at the record then still not submitted/with another named there since the record; \
+         per view main/field the committed hits (diagnostics builds), the rays traced (a walk begun on a top level \
+         given) and asked (a query reached), from the probes line's copies, and those that met a candidate (a \
+         triangle not opaque, which the candidate code sees) facing front and back)"
+    );
+}
+
+/// A dispatch of the spliced sun shadow trace of the reflections: counted,
+/// and its line every 5 s (its views as the probes line has the probe
+/// tracer's).
+pub(crate) fn reflect_shadow_dispatched() {
+    static LAST: Mutex<Option<Instant>> = Mutex::new(None);
+    COUNTS.reflect_shadow_dispatches.fetch_add(1, Relaxed);
+    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+    let now = Instant::now();
+    let Some(was) = *last else {
+        *last = Some(now);
+        return;
+    };
+    if now.duration_since(was) < REPORT {
+        return;
+    }
+    *last = Some(now);
+    drop(last);
+    let take = |a: &AtomicU64| a.swap(0, Relaxed);
+    let view = |k: usize| {
+        let n = COUNTS.binds[k].each_ref().map(take);
+        format!("{}/{}/{}/{}/{}/{}/{}/{}/{}/{}", n[0], n[1], n[2], n[3], n[4], n[5], n[6], n[7], n[8], n[9])
+    };
+    let at = |k: usize| {
+        let n = COUNTS.at_submission[k].each_ref().map(take);
+        format!("{}/{}/{}/{}/{}/{}", n[0], n[1], n[2], n[3], n[4], n[5])
+    };
+    let [main, field] = REFLECT_SHADOW_VIEWS;
+    let per = |a: &[AtomicU64; HITS_VIEWS]| format!("{}/{}", take(&a[main]), take(&a[field]));
+    tracing::info!(
+        dispatches = take(&COUNTS.reflect_shadow_dispatches),
+        main = %view(main),
+        field = %view(field),
+        main_at_submission = %at(main),
+        field_at_submission = %at(field),
+        hits = %per(&COUNTS.hits),
+        rays_traced = %per(&COUNTS.rays[0]),
+        rays_asked = %per(&COUNTS.rays[1]),
+        rays_met_front = %per(&COUNTS.faces[0]),
+        rays_met_back = %per(&COUNTS.faces[1]),
+        "host rt reflect shadows: spliced sun shadow trace of the reflections 0873f80dd84a3c5c dispatches \
+         (VICTORY_HOST_RT_REFLECT=shadows; per view t355 main (RS2, RS3), t354 near field (RS1), as on the probes \
+         line: binds addressed/given the host top level named there/given the previous one/never built/not submitted \
+         yet/retired/invalid/of the previous ones given older than usual/none as the previous one's instances are \
+         ordered otherwise/left to their list's submission; of those left to the submission, given there the one \
+         named there at the record/a newer one named there since/the previous one (whatever order the title's newest \
+         build gives its instances: only hit or miss is read)/none/with the one named there at the record then still \
+         not submitted/with another named there since the record; per view main/field the committed hits (reflection \
+         rays whose point the sun does not reach, diagnostics builds), the rays traced (a walk begun on a top level \
+         given) and asked (a query reached), from the probes line's copies, and those that met a candidate facing \
+         front and back (none: every triangle is opaque to it))"
+    );
+}
+
+/// A dispatch of the spliced reflections' ray tracer (`rays-lane`), the
+/// pass it was given (`s13`: the root constants' first dword, which picks
+/// its half; `None` where it was not read): counted, and its line every
+/// 5 s (its views as the probes line has the probe tracer's).
+pub(crate) fn reflect_rays_dispatched(pass: Option<u32>) {
+    static LAST: Mutex<Option<Instant>> = Mutex::new(None);
+    COUNTS.reflect_ray_dispatches.fetch_add(1, Relaxed);
+    let half = match pass {
+        Some(victory_shader::splice::reflect::FIRST_HALF) => 0,
+        Some(_) => 1,
+        None => 2,
+    };
+    COUNTS.reflect_ray_halves[half].fetch_add(1, Relaxed);
+    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+    let now = Instant::now();
+    let Some(was) = *last else {
+        *last = Some(now);
+        return;
+    };
+    if now.duration_since(was) < REPORT {
+        return;
+    }
+    *last = Some(now);
+    drop(last);
+    let take = |a: &AtomicU64| a.swap(0, Relaxed);
+    let view = |k: usize| {
+        let n = COUNTS.binds[k].each_ref().map(take);
+        format!("{}/{}/{}/{}/{}/{}/{}/{}/{}/{}", n[0], n[1], n[2], n[3], n[4], n[5], n[6], n[7], n[8], n[9])
+    };
+    let at = |k: usize| {
+        let n = COUNTS.at_submission[k].each_ref().map(take);
+        format!("{}/{}/{}/{}/{}/{}", n[0], n[1], n[2], n[3], n[4], n[5])
+    };
+    let [main, field, far] = REFLECT_RAY_VIEWS;
+    let [main2, field2] = REFLECT_SECOND_VIEWS;
+    let per = |a: &[AtomicU64; HITS_VIEWS]| {
+        format!("{}/{}/{}/{}/{}", take(&a[main]), take(&a[field]), take(&a[main2]), take(&a[field2]), take(&a[far]))
+    };
+    let halves = COUNTS.reflect_ray_halves.each_ref().map(take);
+    tracing::info!(
+        dispatches = take(&COUNTS.reflect_ray_dispatches),
+        halves = %format!("{}/{}/{}", halves[0], halves[1], halves[2]),
+        main = %view(main),
+        field = %view(field),
+        far = %view(far),
+        main_at_submission = %at(main),
+        field_at_submission = %at(field),
+        far_at_submission = %at(far),
+        hits = %per(&COUNTS.hits),
+        rays_traced = %per(&COUNTS.rays[0]),
+        rays_asked = %per(&COUNTS.rays[1]),
+        rays_met_front = %per(&COUNTS.faces[0]),
+        rays_met_back = %per(&COUNTS.faces[1]),
+        "host rt reflect rays: spliced reflections' ray tracer 6d7fe7745ab9c6d8 dispatches \
+         (VICTORY_HOST_RT_REFLECT=rays-lane; the whole program: loops 1, 2, 5, 3, 4, 6 and the far loop are host ray \
+         queries, the alpha test run per candidate, so the reflections' stand-in steps aside in a picture whose \
+         dispatches were given every view), of them per half, as their pass picks it (s13, the root constants' \
+         first dword: 2 the first half, loops 1, 2 and 5, template A; another the second, loops 3, 4 and 6, \
+         template B): first/second/pass not read; per view t355 main (loops 1, 5; 3, 6), t354 near field (loops \
+         2; 4), t356 far, as on the probes line: binds addressed/given the host top level named there/given the \
+         previous one/never built/not submitted yet/retired/invalid/of the previous ones given older than \
+         usual/none as the previous one's instances are ordered otherwise than the title's now/left to their \
+         list's submission; of those left to the submission, given there the one named there at the record/a \
+         newer one named there since/the previous one/none/with the one named there at the record then still not \
+         submitted/with another named there since the record; per half and view, first half main (t355)/first \
+         half field (t354)/second half main (t355)/second half field (t354)/far (t356, after either half): the \
+         committed hits (diagnostics builds), the rays traced (a walk begun on a top level given) and asked (a \
+         query reached), from the probes line's copies, and those that met a candidate (a triangle not opaque, \
+         which the title's candidate code and alpha test see) facing front and back)"
+    );
+}
+
+/// A dispatch of the spliced distant sun shadow trace: counted, and its
+/// line every 5 s (its views as the probes line has the probe tracer's).
+pub(crate) fn sun_dispatched() {
+    static LAST: Mutex<Option<Instant>> = Mutex::new(None);
+    COUNTS.sun_dispatches.fetch_add(1, Relaxed);
+    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+    let now = Instant::now();
+    let Some(was) = *last else {
+        *last = Some(now);
+        return;
+    };
+    if now.duration_since(was) < REPORT {
+        return;
+    }
+    *last = Some(now);
+    drop(last);
+    let take = |a: &AtomicU64| a.swap(0, Relaxed);
+    let view = |k: usize| {
+        let n = COUNTS.binds[k].each_ref().map(take);
+        format!("{}/{}/{}/{}/{}/{}/{}/{}/{}/{}", n[0], n[1], n[2], n[3], n[4], n[5], n[6], n[7], n[8], n[9])
+    };
+    let at = |k: usize| {
+        let n = COUNTS.at_submission[k].each_ref().map(take);
+        format!("{}/{}/{}/{}/{}/{}", n[0], n[1], n[2], n[3], n[4], n[5])
+    };
+    let [main, field] = SUN_VIEWS;
+    let per = |a: &[AtomicU64; HITS_VIEWS]| format!("{}/{}", take(&a[main]), take(&a[field]));
+    tracing::info!(
+        dispatches = take(&COUNTS.sun_dispatches),
+        main = %view(main),
+        field = %view(field),
+        main_at_submission = %at(main),
+        field_at_submission = %at(field),
+        hits = %per(&COUNTS.hits),
+        rays_traced = %per(&COUNTS.rays[0]),
+        rays_asked = %per(&COUNTS.rays[1]),
+        rays_met_front = %per(&COUNTS.faces[0]),
+        rays_met_back = %per(&COUNTS.faces[1]),
+        "host rt sun: spliced distant sun shadow trace a1b20bc47e3c9597 dispatches (VICTORY_HOST_RT_SUN=trace; \
+         per view t356 main (walks B, D), t355 near field (walks A, C), as on the probes line: binds addressed/given \
+         the host top level named there/given the previous one/never built/not submitted yet/retired/invalid/of the \
+         previous ones given older than usual/none as the previous one's instances are ordered otherwise/left to \
+         their list's submission; of those left to the submission, given there the one named there at the record/a \
+         newer one named there since/the previous one (whatever order the title's newest build gives its \
+         instances)/none/with the one named there at the record then still not submitted/with another named there \
+         since the record; per view main/field the committed hits (rays toward the sun that met an occluder, \
+         diagnostics builds), the rays traced (a walk begun on a top level given) and asked (a query reached), from \
+         the probes line's copies, and those that met a candidate (a triangle not opaque, which the title's \
+         candidate code and alpha test see) facing front and back)"
     );
 }
 
@@ -1054,14 +1684,14 @@ pub(crate) mod hits {
     use std::collections::HashSet;
     use std::sync::Mutex;
     use std::sync::atomic::Ordering::Relaxed;
-    use victory_shader::emit::{HITS_COUNTS, HITS_DWORDS, HOST_TLAS_VIEWS};
+    use victory_shader::emit::{HITS_COUNTS, HITS_DWORDS, HITS_VIEWS};
     use windows::Win32::Graphics::Direct3D12::*;
     use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
 
     /// Copies the read-back buffer holds.
     pub(crate) const SLOTS: u64 = 4;
     const BYTES: u64 = HITS_DWORDS as u64 * 4;
-    const VIEWS: usize = HOST_TLAS_VIEWS as usize;
+    const VIEWS: usize = HITS_VIEWS as usize;
     const COUNTED: usize = HITS_COUNTS as usize;
 
     struct Hits {
@@ -1403,6 +2033,102 @@ mod tests {
         assert_eq!(l.streak, 1);
     }
 
+    /// `VICTORY_HOST_RT_HOLD=<n>`: a settled traced light stays the
+    /// tracer's through at most `n` pictures in a row with a view given
+    /// none (each keeps the stand-in itself, taken back); a longer gap, a
+    /// gap before [`SETTLE_FRAMES`] whole pictures, and a gap with no
+    /// spliced dispatch for [`LEAVE_FRAMES`] go back as before. Without
+    /// the switch, as before.
+    #[test]
+    fn a_short_gap_is_held_once_settled() {
+        assert_eq!(
+            [None, Some(""), Some("0"), Some("off"), Some("2"), Some(" 1 "), Some("9"), Some("two")].map(hold_from),
+            [0, 0, 0, 0, 2, 1, LEAVE_FRAMES - 1, 0]
+        );
+        let miss = [Some(Miss::Shifted), None, None];
+        // Traced from the first picture the rule allows.
+        let settle = |l: &mut Light, tick: &mut u64| {
+            while !picture(l, *tick, [None; 3]).0 {
+                *tick += 1;
+            }
+            *tick += 1;
+        };
+        for hold in [0, 1, 2] {
+            let mut l = Light { hold, ..Light::default() };
+            let mut tick = 1;
+            settle(&mut l, &mut tick);
+            for _ in 0..SETTLE_FRAMES {
+                assert_eq!(picture(&mut l, tick, [None; 3]), (true, true));
+                tick += 1;
+            }
+            let switches = l.switches;
+            // A gap of `hold` pictures: each keeps the stand-in itself.
+            for _ in 0..hold.max(1) {
+                assert_eq!(picture(&mut l, tick, miss), (true, false));
+                tick += 1;
+            }
+            let held = picture(&mut l, tick, [None; 3]);
+            tick += 1;
+            if hold == 0 {
+                assert_eq!((held, l.switches, l.held_gaps), ((false, false), switches + 1, 0));
+                continue;
+            }
+            assert_eq!((held, l.switches), ((true, true), switches), "hold {hold}");
+            assert_eq!((l.held_gaps, l.held_frames, l.taken_back_frames), (1, u64::from(hold), u64::from(hold)));
+            // A second gap right after: not settled again, back to the
+            // stand-in as before.
+            assert_eq!(picture(&mut l, tick, miss), (true, false));
+            tick += 1;
+            assert_eq!(picture(&mut l, tick, [None; 3]), (false, false));
+            assert_eq!((l.switches, l.held_gaps), (switches + 1, 1));
+            // Settled again, a gap one picture longer than held: back.
+            settle(&mut l, &mut tick);
+            for _ in 0..SETTLE_FRAMES {
+                picture(&mut l, tick, [None; 3]);
+                tick += 1;
+            }
+            let switches = l.switches;
+            for _ in 0..=hold {
+                assert!(picture(&mut l, tick, miss).0);
+                tick += 1;
+            }
+            assert_eq!(picture(&mut l, tick, [None; 3]), (false, false));
+            assert_eq!((l.switches, l.held_gaps), (switches + 1, 2));
+        }
+        // A bind given none at its submission: the light held, but the
+        // pictures after keep the stand-in while the view's last word is
+        // none, and a gap longer than held goes back.
+        let mut l = Light { hold: 2, ..Light::default() };
+        let mut tick = 1;
+        for k in 0..3 {
+            l.resolved(k, true);
+        }
+        let deferred = |l: &mut Light, tick: u64| {
+            let traced = l.pick(tick).0;
+            for k in 0..3 {
+                l.deferred(tick, k);
+            }
+            (traced, l.aside(tick).0)
+        };
+        while !deferred(&mut l, tick).0 {
+            tick += 1;
+        }
+        tick += 1;
+        for _ in 0..SETTLE_FRAMES {
+            assert_eq!(deferred(&mut l, tick), (true, true));
+            tick += 1;
+        }
+        l.resolved(0, false);
+        l.late(0, Miss::Invalid);
+        let switches = l.switches;
+        // The late none's picture closes not whole; the next ones doubt
+        // view 0 and keep the stand-in themselves.
+        assert_eq!(deferred(&mut l, tick), (true, false));
+        assert_eq!(deferred(&mut l, tick + 1), (true, false));
+        assert_eq!(deferred(&mut l, tick + 2), (false, false));
+        assert_eq!((l.switches, l.held_gaps, l.held_frames), (switches + 1, 1, 2));
+    }
+
     /// A bind left to its list's submission counts as given for the light
     /// at the record only once the view's last such bind was given a top
     /// level at its submission: before any word, and after a none, its
@@ -1469,6 +2195,7 @@ mod tests {
             ordered: true,
             view,
             pending: None,
+            frame: 0,
         };
         let own = Resolved { given: AtSubmission::Own, source: Some(1), later: false, replaced: false };
         let newer = Resolved { given: AtSubmission::Newer, source: Some(2), later: false, replaced: true };
@@ -1586,6 +2313,7 @@ mod tests {
             ordered: false,
             view: k,
             pending: None,
+            frame: 0,
         };
         let none =
             Resolved { given: AtSubmission::None(Miss::NotSubmitted), source: None, later: false, replaced: false };
@@ -1617,14 +2345,185 @@ mod tests {
         assert_eq!(added, [1, 1, 0, 0, 0, 0, 0, 0, 0, 0]);
     }
 
+    /// The primary gather's views are its own, after the irradiance cache
+    /// gather's; their binds are counted apart, have no say in the light,
+    /// and name the instance they hit.
+    #[test]
+    fn the_primary_gathers_binds_are_counted_apart() {
+        assert_eq!(PRIMARY_GATHER_VIEWS, [8, 9, 10]);
+        assert!(PRIMARY_GATHER_VIEWS.iter().all(|&k| k < VIEWS && !probe_view(k) && reads_instances(k)));
+        assert!(PRIMARY_GATHER_VIEWS.iter().all(|k| !GATHER_VIEWS.contains(k) && !SHADOW_VIEWS.contains(k)));
+        let take = |k: usize, what: usize| COUNTS.binds[k][what].swap(0, Relaxed);
+        let k = PRIMARY_GATHER_VIEWS[1];
+        // (from 0)
+        let _ = (take(k, ADDRESSED), take(k, GIVEN_NOW), take(k, NEVER_BUILT));
+        let was = light().traced;
+        assert_eq!(bind_in(7, k, Some(&view(0x4000)), |_, stretch| {
+            assert!(!stretch, "the primary gather's bind is not stretched");
+            Ok((0x9000, Taken::Now))
+        }), Some(0x9000));
+        assert_eq!(bind_in(7, k, Some(&view(0x4000)), |_, _| Err(Miss::NeverBuilt)), None);
+        assert_eq!((take(k, ADDRESSED), take(k, GIVEN_NOW), take(k, NEVER_BUILT)), (2, 1, 1));
+        assert_eq!(light().traced, was, "the primary gather's bind had a say in the light");
+    }
+
+    /// The alpha gather's views are its own, after the primary gather's:
+    /// counted apart, no say in the light, and they name the instance they
+    /// hit (A1's and A2's hit records; A4 the room id of the instance).
+    #[test]
+    fn the_alpha_gathers_binds_are_counted_apart() {
+        assert_eq!(ALPHA_GATHER_VIEWS, [11, 12]);
+        assert!(ALPHA_GATHER_VIEWS.iter().all(|&k| k < VIEWS && !probe_view(k) && reads_instances(k)));
+        assert!(ALPHA_GATHER_VIEWS.iter().all(|k| {
+            !GATHER_VIEWS.contains(k) && !SHADOW_VIEWS.contains(k) && !PRIMARY_GATHER_VIEWS.contains(k)
+        }));
+        let take = |k: usize, what: usize| COUNTS.binds[k][what].swap(0, Relaxed);
+        let k = ALPHA_GATHER_VIEWS[1];
+        // (from 0)
+        let _ = (take(k, ADDRESSED), take(k, GIVEN_NOW), take(k, NEVER_BUILT));
+        let was = light().traced;
+        assert_eq!(bind_in(7, k, Some(&view(0x4000)), |_, stretch| {
+            assert!(!stretch, "the alpha gather's bind is not stretched");
+            Ok((0x9000, Taken::Now))
+        }), Some(0x9000));
+        assert_eq!(bind_in(7, k, Some(&view(0x4000)), |_, _| Err(Miss::NeverBuilt)), None);
+        assert_eq!((take(k, ADDRESSED), take(k, GIVEN_NOW), take(k, NEVER_BUILT)), (2, 1, 1));
+        assert_eq!(light().traced, was, "the alpha gather's bind had a say in the light");
+    }
+
     /// The committed hits read back: what the sums add since the last
     /// read, nothing for a sum that went down (a copy that never ran).
     #[test]
     fn hits_count_what_the_sums_add() {
-        let mut was = [0u64; VIEWS];
-        assert_eq!(hits::added(&mut was, [5, 0, 7, 0, 2, 0, 0, 4]), [5, 0, 7, 0, 2, 0, 0, 4]);
-        assert_eq!(hits::added(&mut was, [9, 0, 7, 3, 2, 0, 1, 4]), [4, 0, 0, 3, 0, 0, 1, 0]);
-        assert_eq!(hits::added(&mut was, [3, 1, 8, 3, 1, 0, 1, 2]), [0, 1, 1, 0, 0, 0, 0, 0]);
-        assert_eq!(was, [9, 1, 8, 3, 2, 0, 1, 4]);
+        // (the first eight views' sums; the views after them read 0)
+        fn wide(first: [u64; 8]) -> [u64; HITS_VIEWS] {
+            let mut all = [0u64; HITS_VIEWS];
+            all[..8].copy_from_slice(&first);
+            all
+        }
+        let mut was = [0u64; HITS_VIEWS];
+        assert_eq!(hits::added(&mut was, wide([5, 0, 7, 0, 2, 0, 0, 4])), wide([5, 0, 7, 0, 2, 0, 0, 4]));
+        assert_eq!(hits::added(&mut was, wide([9, 0, 7, 3, 2, 0, 1, 4])), wide([4, 0, 0, 3, 0, 0, 1, 0]));
+        assert_eq!(hits::added(&mut was, wide([3, 1, 8, 3, 1, 0, 1, 2])), wide([0, 1, 1, 0, 0, 0, 0, 0]));
+        assert_eq!(was, wide([9, 1, 8, 3, 2, 0, 1, 4]));
+        // A view past the eighth counts as the others do, the counted
+        // views past the host's (the reflection tracer's second half) too.
+        let mut last = [0u64; HITS_VIEWS];
+        last[VIEWS - 1] = 6;
+        last[HITS_VIEWS - 1] = 3;
+        assert_eq!(hits::added(&mut [0u64; HITS_VIEWS], last), last);
+    }
+
+    /// The reflections' sun shadow trace's views (13, 14) are counted on
+    /// their own like the irradiance cache shadow trace's: asked without
+    /// stretching, whatever the instance order (only hit or miss is read),
+    /// a bind given none is no light's word, and none is a view of the
+    /// probe tracer, the gather or the reflections' ray tracer.
+    #[test]
+    fn the_reflections_shadow_traces_binds_are_counted_apart() {
+        assert_eq!(REFLECT_SHADOW_VIEWS, [13, 14]);
+        assert!(REFLECT_SHADOW_VIEWS.iter().all(|&k| k < VIEWS && !probe_view(k) && !reads_instances(k)));
+        assert!(REFLECT_SHADOW_VIEWS.iter().all(|&k| !reflect_ray_view(k) && !SHADOW_VIEWS.contains(&k)));
+        let v = view(0x5200);
+        let k = REFLECT_SHADOW_VIEWS[1];
+        let before = COUNTS.binds[k].each_ref().map(|a| a.load(Relaxed));
+        let mut asked = None;
+        let host = bind_in(1 << 44, k, Some(&v), |title, stretch| {
+            asked = Some((title, stretch));
+            Err(Miss::NotSubmitted)
+        });
+        assert_eq!((host, asked), (None, Some((0x5200, false))));
+        assert_eq!(bind_in(1 << 44, k, Some(&v), |_, _| Ok((0x8_0000, Taken::Now))), Some(0x8_0000));
+        assert_eq!(bind_in(1 << 44, k, Some(&v), |_, _| Ok((0x9_0000, Taken::Deferred(1 << 16)))), Some(0x9_0000));
+        let after = COUNTS.binds[k].each_ref().map(|a| a.load(Relaxed));
+        let added: Vec<u64> = after.iter().zip(before).map(|(a, b)| a - b).collect();
+        assert_eq!(added, [3, 1, 0, 0, 1, 0, 0, 0, 0, 1]);
+        let fill = Fill {
+            address: 0x7100_0000,
+            gpu: 0x9100_0000,
+            len: 1 << 16,
+            stretch: false,
+            ordered: false,
+            view: k,
+            pending: None,
+            frame: 0,
+        };
+        let none =
+            Resolved { given: AtSubmission::None(Miss::NotSubmitted), source: None, later: false, replaced: false };
+        let at_before = COUNTS.at_submission[k][AT_NONE].load(Relaxed);
+        assert_eq!(tally(&[(fill, none)]), None);
+        assert_eq!(COUNTS.at_submission[k][AT_NONE].load(Relaxed), at_before + 1);
+    }
+
+    /// The reflections' stand-in stays while the reflections' ray tracer
+    /// is not spliced in this process (no view is its), whatever the probe
+    /// tracer's light, though `rays-lane` now splices it whole; and the
+    /// rule it follows where it is, with pictures opened by the tick: aside
+    /// after [`SETTLE_FRAMES`] pictures given every view and
+    /// [`SPAN_FRAMES`] since the last switch, kept in a picture given none
+    /// for a view (taken back), and back from the picture after it.
+    #[test]
+    fn the_reflection_stand_in_follows_the_reflections_own_tracer() {
+        assert!((0..VIEWS + 1).all(|k| !reflect_ray_view(k)));
+        // (spliced in part or not, its views are its own and read instances)
+        assert_eq!(REFLECT_RAY_VIEWS, [19, 20, 21]);
+        assert!(REFLECT_RAY_VIEWS.iter().all(|&k| reads_instances(k) && !probe_view(k) && k < VIEWS));
+        assert!(victory_shader::splice::reflect::WHOLE);
+        assert!(!reflect_stand_in_aside());
+        assert!(victory_shader::splice::spliced_named(victory_shader::splice::REFLECT_RAYS).is_none());
+        let mut l = Light::idle();
+        let views = [0usize, 1, 2];
+        let mut tick = 100;
+        let mut frames = 0;
+        // No picker: each tick's binds open its picture; the pass after
+        // them asks.
+        loop {
+            for k in views {
+                l.note(tick, k, None);
+            }
+            let (aside, _) = l.aside(tick);
+            if aside {
+                break;
+            }
+            frames += 1;
+            tick += 1;
+            assert!(frames < 200, "the stand-in never stepped aside");
+        }
+        assert!(l.traced && frames >= SETTLE_FRAMES.max(SPAN_FRAMES));
+        // A picture with a view given none keeps the stand-in (taken back)...
+        tick += 1;
+        l.note(tick, 0, None);
+        l.note(tick, 1, Some(Miss::Retired));
+        assert!(!l.aside(tick).0);
+        assert_eq!(l.taken_back_frames, 1);
+        // ... and the next one is the stand-in's by decision.
+        tick += 1;
+        for k in views {
+            l.note(tick, k, None);
+        }
+        let (aside, _) = l.aside(tick);
+        assert!(!aside && !l.traced);
+    }
+
+    /// The sun trace's views (17, 18) are counted on their own like the
+    /// shadow trace's, asked without stretching nor the instance order kept,
+    /// and have no say in the light.
+    #[test]
+    fn the_sun_traces_binds_are_counted_apart() {
+        assert_eq!(SUN_VIEWS, [17, 18]);
+        assert!(SUN_VIEWS.iter().all(|&k| !probe_view(k) && !reads_instances(k) && k < VIEWS));
+        assert!(SUN_VIEWS.iter().all(|&k| !SHADOW_VIEWS.contains(&k) && !GATHER_VIEWS.contains(&k)));
+        let v = view(0x5200);
+        let k = SUN_VIEWS[0];
+        let before = COUNTS.binds[k].each_ref().map(|a| a.load(Relaxed));
+        let mut asked = None;
+        let host = bind_in(1 << 44, k, Some(&v), |title, stretch| {
+            asked = Some((title, stretch));
+            Ok((0x8_0000, Taken::Previous))
+        });
+        assert_eq!((host, asked), (Some(0x8_0000), Some((0x5200, false))));
+        let after = COUNTS.binds[k].each_ref().map(|a| a.load(Relaxed));
+        let added: Vec<u64> = after.iter().zip(before).map(|(a, b)| a - b).collect();
+        assert_eq!(added, [1, 0, 1, 0, 0, 0, 0, 0, 0, 0]);
     }
 }

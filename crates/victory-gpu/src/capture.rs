@@ -2,6 +2,13 @@
 //! with `VICTORY_CAPTURE=<folder>`, every frame whose number is a power of
 //! two (the frames the log reports) is saved as `frame-<n>.png`, at half
 //! size. Only in builds with diagnostics.
+//!
+//! `frame-<n>.png` is the present's first plane alone. Series S presents
+//! two (`crate::present`): the game and, laid over it, the interface, which
+//! holds the menus, the loading screens, the prompts and the intro's movie.
+//! With `VICTORY_CAPTURE_WINDOW=1` a saved frame whose present composes
+//! planes is saved a second time as `window-<n>.png` ([`window`]): the
+//! window's back buffer, as shown.
 
 use std::path::PathBuf;
 
@@ -9,6 +16,9 @@ use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 
 mod bc;
+
+pub(crate) use crate::shot::read_back;
+use crate::shot::read_back_of;
 
 /// The folder frames go to, if capturing.
 pub(crate) fn folder() -> Option<&'static PathBuf> {
@@ -22,14 +32,7 @@ pub(crate) fn folder() -> Option<&'static PathBuf> {
 /// too, and their draws traced at debug level.
 pub(crate) fn listed(n: u64) -> bool {
     static LIST: std::sync::OnceLock<Vec<u64>> = std::sync::OnceLock::new();
-    let named = LIST
-        .get_or_init(|| {
-            let list = std::env::var("VICTORY_CAPTURE_FRAMES").unwrap_or_default();
-            list.split(',')
-                .filter_map(|f| f.trim().parse().ok())
-                .collect()
-        })
-        .contains(&n);
+    let named = LIST.get_or_init(|| frame_list("VICTORY_CAPTURE_FRAMES")).contains(&n);
     // `VICTORY_CAPTURE_WORLD`: also the 2nd and the 6th frame after the first
     // one that ran 500 draws or more (a title's first 3D frames: their
     // numbers depend on how long the menus were shown), and the 30th and
@@ -41,18 +44,82 @@ pub(crate) fn listed(n: u64) -> bool {
     // about the 118th frame on, when the window's model has arrived and
     // the reflections hold values: none of the four above has them).
     static ALSO: std::sync::OnceLock<Vec<u64>> = std::sync::OnceLock::new();
-    let also = ALSO.get_or_init(|| {
-        let list = std::env::var("VICTORY_CAPTURE_WORLD_ALSO").unwrap_or_default();
-        list.split(',')
-            .filter_map(|f| f.trim().parse().ok())
-            .collect()
-    });
+    let also = ALSO.get_or_init(|| frame_list("VICTORY_CAPTURE_WORLD_ALSO"));
     let first = WORLD.load(std::sync::atomic::Ordering::Relaxed);
     let after = n.wrapping_sub(first);
     let shader = SHADER_FRAME.load(std::sync::atomic::Ordering::Relaxed);
     named
         || first != u64::MAX && ([2, 6, 30, 80].contains(&after) || also.contains(&after))
         || shader != u64::MAX && (n == shader || n == shader + 1 || shader_frame(n))
+}
+
+/// `VICTORY_CAPTURE_WINDOW=1` (off unless `1`; read once): each saved
+/// frame whose present composes planes is also saved as
+/// `window-<n>.png`, the window's back buffer with every plane laid over
+/// the first, before the frame-rate counter and the settings menu are
+/// drawn. What `frame-<n>.png` cannot show: with the movies on, the saved
+/// frames of the intro (1 to about 840 on Series S) were all black while
+/// each frame's listing has the movie's three planes uploaded, converted
+/// and drawn into the 3840x2160 interface plane (run rtph1, frames 256,
+/// 384, 512). A present of one plane copied whole is not saved twice
+/// (`frame-<n>.png` is that window); `VICTORY_FPS_OVERLAY_SHOT` of the
+/// same frame replaces the file with the window and its counter.
+pub(crate) fn window() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = window_from(std::env::var("VICTORY_CAPTURE_WINDOW").ok().as_deref());
+        if on {
+            tracing::info!(
+                "VICTORY_CAPTURE_WINDOW: a saved frame whose present composes planes is also saved as \
+                 window-<frame>.png, the window as shown (frame-<frame>.png is the first plane alone)"
+            );
+        }
+        on
+    })
+}
+
+fn window_from(value: Option<&str>) -> bool {
+    value.is_some_and(|v| v.trim() == "1")
+}
+
+/// Windows saved so far ([`window`]), for the line said with each.
+static WINDOWS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Saves the window of frame `frame`, read back by [`read_back`] from the
+/// swap chain's back buffer.
+pub(crate) fn save_window(
+    frame: u64,
+    planes: usize,
+    buffer: &ID3D12Resource,
+    footprint: &D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
+) {
+    save_read_back_as(&format!("window-{frame}"), buffer, footprint);
+    let saved = WINDOWS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+    tracing::info!(
+        frame,
+        planes,
+        saved,
+        "VICTORY_CAPTURE_WINDOW: the window as shown read back (planes composed; windows saved so far)"
+    );
+}
+
+fn frame_list(name: &str) -> Vec<u64> {
+    std::env::var(name).unwrap_or_default().split(',').filter_map(|f| f.trim().parse().ok()).collect()
+}
+
+/// `VICTORY_LIST_FRAMES` adds operation listings and host submission IDs
+/// for the named frames. These frames do not request a present readback.
+/// So does a sighting (`crate::sighting`, F9) for the frame it lists.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn ops_requested(frame: u64) -> bool {
+    ops_named(frame) || crate::sighting::listing(frame)
+}
+
+/// Whether `VICTORY_LIST_FRAMES` names `frame`.
+#[cfg(feature = "diagnostics")]
+fn ops_named(frame: u64) -> bool {
+    static LIST: std::sync::OnceLock<Vec<u64>> = std::sync::OnceLock::new();
+    LIST.get_or_init(|| frame_list("VICTORY_LIST_FRAMES")).contains(&frame)
 }
 
 /// `VICTORY_CAPTURE_SHADER=<16-digit hash>`: the frame in which a pipeline
@@ -176,7 +243,7 @@ pub(crate) fn shader_drawn(frame: u64, viewport: Option<(u32, u32)>) {
     tracing::info!(frame, taken = i + 1, most, ?viewport, "VICTORY_CAPTURE_SHADER_FRAMES: a draw with the shader; frame {frame} is captured from here on");
 }
 
-/// With a capture folder, for the frames [`listed`]: `what` is added to
+/// With a capture folder, for the frames [`listed`] or [`ops_requested`]: `what` is added to
 /// the frame's `frame-<n>-ops.txt`, one line per draw, dispatch, copy or
 /// drop in the order recorded (the title records on several threads, so
 /// lines of different lists interleave; each names its list). The file
@@ -184,9 +251,23 @@ pub(crate) fn shader_drawn(frame: u64, viewport: Option<(u32, u32)>) {
 /// stays empty.
 #[cfg(feature = "diagnostics")]
 pub(crate) fn op(list: usize, what: impl FnOnce() -> String) {
-    use std::io::Write;
+    op_at(crate::queue::presented() + 1, list, None, what);
+}
+
+#[cfg(feature = "diagnostics")]
+pub(crate) fn host_op(list: &crate::host::HostList, what: impl FnOnce() -> String) {
     let frame = crate::queue::presented() + 1;
-    if !listed(frame) {
+    let recording = ops_requested(frame).then(|| list.recording());
+    op_at(frame, std::ptr::from_ref(list) as usize, recording, what);
+}
+
+#[cfg(feature = "diagnostics")]
+fn op_at(frame: u64, list: usize, recording: Option<u64>, what: impl FnOnce() -> String) {
+    use std::io::Write;
+    // A frame a switch names is listed in the capture folder, as before;
+    // one only a sighting lists (`crate::sighting`, F9), in its own file.
+    let named = listed(frame) || ops_named(frame);
+    if !named && !crate::sighting::listing(frame) {
         // Before the world: the last lines are kept, and written out when
         // it starts (`before-world-ops.txt`): what the title drew just
         // before (the title shows a title card there, whose text
@@ -215,9 +296,10 @@ pub(crate) fn op(list: usize, what: impl FnOnce() -> String) {
         }
         return;
     }
-    let Some(folder) = folder() else {
+    let folder = if named { folder() } else { None };
+    if folder.is_none() && !crate::sighting::listing(frame) {
         return;
-    };
+    }
     // The open file, and each frame's lines so far: an operation of a frame
     // recorded after the next one began reopens that frame's file to
     // append (created anew, the file lost the frame's other lines), and
@@ -228,7 +310,13 @@ pub(crate) fn op(list: usize, what: impl FnOnce() -> String) {
     let mut guard = FILE.lock().unwrap_or_else(|e| e.into_inner());
     let (file, counts) = &mut *guard;
     if file.as_ref().is_none_or(|f| f.0 != frame) {
-        let path = folder.join(format!("frame-{frame}-ops.txt"));
+        let path = match folder {
+            Some(folder) => folder.join(format!("frame-{frame}-ops.txt")),
+            None => match crate::sighting::ops_file(frame) {
+                Some(path) => path,
+                None => return,
+            },
+        };
         let seen = counts.iter().any(|c| c.0 == frame);
         let opened = if seen {
             std::fs::OpenOptions::new().append(true).open(path)
@@ -249,10 +337,33 @@ pub(crate) fn op(list: usize, what: impl FnOnce() -> String) {
     c.1 += 1;
     if let Some((_, f)) = file.as_mut() {
         let _ = writeln!(f, "{} list {list:#x} {what}", c.1);
+        if let Some(recording) = recording {
+            let _ = writeln!(f, "    ~recording {recording}");
+        }
     }
     let number = c.1;
     drop(guard);
     LAST_OP.lock().unwrap_or_else(|e| e.into_inner()).insert(list, (frame, number));
+}
+
+/// Joins a host submission to its recorded command lists. The title's
+/// ExecuteCommandLists markers name guest lists and can precede the send.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn host_submission(number: u64, lists: &[&crate::host::HostList]) {
+    let frame = crate::queue::presented() + 1;
+    if !ops_requested(frame) || lists.is_empty() {
+        return;
+    }
+    op_at(frame, 0, None, || {
+        use std::fmt::Write;
+        let mut line = format!("HOST SUBMIT {number}");
+        for list in lists {
+            // A held list is moved before submission. Its recording ID
+            // stays the same while the Rust wrapper's address changes.
+            let _ = write!(line, " {}", list.recording());
+        }
+        line
+    });
 }
 
 /// The number [`op`] last gave a line of each list, and its frame.
@@ -316,6 +427,12 @@ pub(crate) fn wanted(n: u64) -> bool {
     folder().is_some() && (n.is_power_of_two() || listed(n) || before_world || in_world)
 }
 
+thread_local! {
+    /// Where this thread's pictures go instead of [`folder`]: a sighting's
+    /// folder while its targets are dumped ([`dump_targets`]).
+    static INTO: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
+}
+
 /// Saves 8-bit RGBA or BGRA rows (`pitch` bytes apart) as `<name>.png`,
 /// at half size.
 fn save_as(name: &str, width: u32, height: u32, pitch: usize, bgra: bool, rows: &[u8]) {
@@ -325,7 +442,8 @@ fn save_as(name: &str, width: u32, height: u32, pitch: usize, bgra: bool, rows: 
 /// As [`save_as`], every `step`th pixel of every `step`th row (1: full
 /// size).
 fn save_scaled(name: &str, width: u32, height: u32, pitch: usize, bgra: bool, rows: &[u8], step: u32) {
-    let Some(folder) = folder() else { return };
+    let into = INTO.with_borrow(Clone::clone);
+    let Some(folder) = into.as_ref().or(folder()) else { return };
     let step = step.max(1);
     let (w, h) = ((width / step).max(1), (height / step).max(1));
     let step = step as usize;
@@ -343,126 +461,11 @@ fn save_scaled(name: &str, width: u32, height: u32, pitch: usize, bgra: bool, ro
             }
         }
     }
-    let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
-    let mut header = Vec::new();
-    header.extend(w.to_be_bytes());
-    header.extend(h.to_be_bytes());
-    header.extend([8, 2, 0, 0, 0]); // 8-bit RGB
-    chunk(&mut png, b"IHDR", &header);
-    chunk(
-        &mut png,
-        b"IDAT",
-        &miniz_oxide::deflate::compress_to_vec_zlib(&raw, 3),
-    );
-    chunk(&mut png, b"IEND", &[]);
+    let png = crate::shot::png(w, h, &raw);
     let path = folder.join(format!("{name}.png"));
     match std::fs::create_dir_all(folder).and_then(|()| std::fs::write(&path, png)) {
         Ok(()) => tracing::info!(path = %path.display(), "frame saved"),
         Err(e) => tracing::warn!(error = %e, path = %path.display(), "frame not saved"),
-    }
-}
-
-fn chunk(png: &mut Vec<u8>, kind: &[u8; 4], data: &[u8]) {
-    png.extend((data.len() as u32).to_be_bytes());
-    let start = png.len();
-    png.extend(kind);
-    png.extend(data);
-    let crc = crc32(&png[start..]);
-    png.extend(crc.to_be_bytes());
-}
-
-fn crc32(bytes: &[u8]) -> u32 {
-    let mut crc = !0u32;
-    for &b in bytes {
-        crc ^= u32::from(b);
-        for _ in 0..8 {
-            crc = (crc >> 1) ^ (0xedb8_8320 & (crc & 1).wrapping_neg());
-        }
-    }
-    !crc
-}
-
-/// Records a copy of `texture` (in the copy-source state) into a
-/// readback buffer.
-pub(crate) fn read_back(
-    device: &ID3D12Device,
-    list: &ID3D12GraphicsCommandList,
-    texture: &ID3D12Resource,
-) -> Option<(ID3D12Resource, D3D12_PLACED_SUBRESOURCE_FOOTPRINT)> {
-    read_back_of(device, list, texture, 0)
-}
-
-/// As [`read_back`], of subresource `sub` (the stencil plane of a
-/// one-level, one-slice depth-stencil texture is subresource 1).
-fn read_back_of(
-    device: &ID3D12Device,
-    list: &ID3D12GraphicsCommandList,
-    texture: &ID3D12Resource,
-    sub: u32,
-) -> Option<(ID3D12Resource, D3D12_PLACED_SUBRESOURCE_FOOTPRINT)> {
-    let mut footprint = D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default();
-    let mut total = 0;
-    // SAFETY: a live texture; outputs for one subresource.
-    unsafe {
-        let desc = texture.GetDesc();
-        device.GetCopyableFootprints(
-            &desc,
-            sub,
-            1,
-            0,
-            Some(&mut footprint),
-            None,
-            None,
-            Some(&mut total),
-        );
-    }
-    let heap = D3D12_HEAP_PROPERTIES {
-        Type: D3D12_HEAP_TYPE_READBACK,
-        ..Default::default()
-    };
-    let desc = D3D12_RESOURCE_DESC {
-        Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
-        Width: total,
-        Height: 1,
-        DepthOrArraySize: 1,
-        MipLevels: 1,
-        SampleDesc: DXGI_SAMPLE_DESC {
-            Count: 1,
-            Quality: 0,
-        },
-        Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
-        ..Default::default()
-    };
-    let mut buffer: Option<ID3D12Resource> = None;
-    // SAFETY: plain creation; an open list; locations naming live resources.
-    unsafe {
-        device
-            .CreateCommittedResource(
-                &heap,
-                D3D12_HEAP_FLAG_NONE,
-                &desc,
-                D3D12_RESOURCE_STATE_COPY_DEST,
-                None,
-                &mut buffer,
-            )
-            .ok()?;
-        let buffer = buffer?;
-        let to = D3D12_TEXTURE_COPY_LOCATION {
-            pResource: std::mem::transmute_copy(&buffer),
-            Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
-            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
-                PlacedFootprint: footprint,
-            },
-        };
-        let from = D3D12_TEXTURE_COPY_LOCATION {
-            pResource: std::mem::transmute_copy(texture),
-            Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
-            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
-                SubresourceIndex: sub,
-            },
-        };
-        list.CopyTextureRegion(&to, 0, 0, 0, &from, None);
-        Some((buffer, footprint))
     }
 }
 
@@ -653,7 +656,10 @@ fn note(resource: crate::object::This, role: Role, why: &str) -> Option<usize> {
 
 /// Notes a title texture the frame being built renders to or writes.
 pub(crate) fn note_target(resource: crate::object::This) {
-    if resource.is_null() || !dump_on() || !listed(crate::queue::presented() + 1) {
+    // The frames a switch names, with `VICTORY_DUMP_TARGETS`; the frame a
+    // sighting dumps (`crate::sighting`, F10).
+    let frame = crate::queue::presented() + 1;
+    if resource.is_null() || !(dump_on() && listed(frame) || crate::sighting::dumping(frame)) {
         return;
     }
     let _ = note(resource, Role::Target, "");
@@ -1090,8 +1096,8 @@ pub(crate) fn dump_after(frame: u64) {
 /// before the one that writes a buffer shows the frame before's output.
 /// These lines are the card's own bytes at the op, in the order the card
 /// runs it: what a pass wrote (after a dispatch), and what a draw read
-/// of a buffer it does not write. Needs `VICTORY_CAPTURE` and captured
-/// frames, as the other dumps.
+/// of a buffer it does not write. Needs `VICTORY_CAPTURE` and frames named
+/// for capture or for operation listings (`VICTORY_LIST_FRAMES`).
 ///
 /// Two more kinds of binding are taken: views a program picks from the
 /// view heap by an index in a root constant (`rc<slot>.<word>`,
@@ -1110,15 +1116,48 @@ fn after_buffers_list() -> &'static [String] {
     })
 }
 
-/// Whether the frame being built is captured and
+/// Whether the frame being built is captured or listed and
 /// `VICTORY_DUMP_AFTER_BUFFERS` names any shader.
 pub(crate) fn after_buffers_now() -> bool {
-    !after_buffers_list().is_empty() && listed(crate::queue::presented() + 1)
+    if after_buffers_list().is_empty() {
+        return false;
+    }
+    let frame = crate::queue::presented() + 1;
+    listed(frame) || ops_requested(frame)
 }
 
 /// Whether `VICTORY_DUMP_AFTER_BUFFERS` names shader `hash`.
 pub(crate) fn after_buffers_shader(hash: &str) -> bool {
     after_buffers_list().iter().any(|w| hash.starts_with(w.as_str()))
+}
+
+/// `VICTORY_DUMP_POOL=<address>+<bytes>`: one fixed buffer window from
+/// each host copy a selected command list may write, at the list's close.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn pool_window() -> Option<(u64, u64)> {
+    static WINDOW: std::sync::OnceLock<Option<(u64, u64)>> = std::sync::OnceLock::new();
+    let window = *WINDOW.get_or_init(|| {
+        let value = std::env::var_os("VICTORY_DUMP_POOL")?;
+        let window = value.to_str().and_then(parse_pool_window);
+        if let Some((address, len)) = window {
+            tracing::info!(address = format_args!("{address:#x}"), len, "VICTORY_DUMP_POOL: sampling writer lists at close");
+        } else {
+            tracing::warn!(?value, "VICTORY_DUMP_POOL expects an address and size in bytes, joined by + and aligned to four bytes");
+        }
+        window
+    });
+    let (address, len) = window?;
+    let frame = crate::queue::presented() + 1;
+    (listed(frame) || ops_requested(frame)).then_some((address, len))
+}
+
+#[cfg(any(feature = "diagnostics", test))]
+fn parse_pool_window(value: &str) -> Option<(u64, u64)> {
+    let (address, len) = value.split_once('+')?;
+    let (address, len) = (parse_number(address)?, parse_number(len)?);
+    address.checked_add(len)?;
+    (address != 0 && address.is_multiple_of(4) && (4..=AFTER_WINDOW_MOST).contains(&len) && len.is_multiple_of(4))
+        .then_some((address, len))
 }
 
 /// The bytes of each binding [`snapshot_buffers`] copies at most: 32
@@ -1449,6 +1488,8 @@ pub(crate) enum Snap {
     Feeder,
     /// `VICTORY_DUMP_AFTER_ORDER`: the op's place on the card only.
     Order,
+    /// `VICTORY_DUMP_POOL`: the fixed window after a list that may write it.
+    Pool,
 }
 
 /// Whether a snapshot of `bytes` fits a frame whose snapshots took
@@ -1834,11 +1875,15 @@ pub(crate) fn snapshot_buffers(
         .collect();
     let card_only = |label: &str| bindings.iter().any(|b| b.label == label && b.card_only);
     // A window found through a word: the word as title memory holds it now.
-    let windows = resolve_windows(after_windows(), &mut |label, offset| {
-        let b = bindings.iter().find(|b| b.label == label)?;
-        let mut word = [0u8; 4];
-        crate::host::read_into((b.address + offset) as *const u8, &mut word).then(|| u32::from_le_bytes(word))
-    });
+    let windows = if kind == Snap::Pool {
+        bindings.iter().map(|b| Window { label: b.label.clone(), from: 0, len: b.len, via: None, note: String::new() }).collect()
+    } else {
+        resolve_windows(after_windows(), &mut |label, offset| {
+            let b = bindings.iter().find(|b| b.label == label)?;
+            let mut word = [0u8; 4];
+            crate::host::read_into((b.address + offset) as *const u8, &mut word).then(|| u32::from_le_bytes(word))
+        })
+    };
     let (mut copied, planned, bytes) = plan_copies(&wants, &windows);
     if after_title() {
         for c in copied.iter_mut().filter(|c| c.at.is_ok() && !card_only(&c.label)) {
@@ -2379,6 +2424,9 @@ pub(crate) fn dump_targets(frame: u64) {
     let targets = std::mem::take(&mut *TARGETS.lock().unwrap_or_else(|e| e.into_inner()));
     let blocks = std::mem::take(&mut *BLOCKS.lock().unwrap_or_else(|e| e.into_inner()));
     let Some(host) = crate::host::host() else { return };
+    // A sighting's targets (`crate::sighting`, F10) go to its own folder.
+    INTO.set(crate::sighting::targets_folder(frame));
+    let _restore = Restore;
     for (i, n) in targets.iter().enumerate() {
         let texture = &n.copy.texture;
         // SAFETY: a live resource.
@@ -2407,6 +2455,15 @@ pub(crate) fn dump_targets(frame: u64) {
             let state = n.copy.state.load(Relaxed);
             dump_one(host, texture, state, &at, mip);
         }
+    }
+}
+
+/// Ends a sighting's turn of [`INTO`].
+struct Restore;
+
+impl Drop for Restore {
+    fn drop(&mut self) {
+        INTO.set(None);
     }
 }
 
@@ -3054,6 +3111,17 @@ pub(crate) fn recent_levels() -> Vec<u8> {
 
 #[cfg(test)]
 mod tests {
+    /// `VICTORY_CAPTURE_WINDOW` is on for `1` alone.
+    #[test]
+    fn the_window_is_saved_only_when_asked() {
+        assert!(!super::window_from(None));
+        assert!(!super::window_from(Some("")));
+        assert!(!super::window_from(Some("0")));
+        assert!(!super::window_from(Some("yes")));
+        assert!(super::window_from(Some("1")));
+        assert!(super::window_from(Some(" 1\n")));
+    }
+
     /// `VICTORY_DUMP_PED_ALBEDO`'s list: hashes or prefixes, any case,
     /// spaces and empty entries left out.
     #[test]
@@ -3113,6 +3181,16 @@ mod tests {
 
     /// `VICTORY_DUMP_AFTER_BUFFERS_RANGE`: label, first byte (down to a
     /// word) and bytes, decimal or hex; other entries are refused.
+    #[test]
+    fn a_pool_snapshot_requires_an_aligned_window_in_bounds() {
+        use super::parse_pool_window;
+        assert_eq!(parse_pool_window("0xcc8450000+0x14000"), Some((0xcc8450000, 0x14000)));
+        assert_eq!(parse_pool_window("0xcc8450001+16"), None);
+        assert_eq!(parse_pool_window("0xcc8450000+15"), None);
+        assert_eq!(parse_pool_window("0xcc8450000+0x400004"), None);
+        assert_eq!(parse_pool_window("0xfffffffffffffffc+4"), None);
+    }
+
     #[test]
     fn buffer_windows_are_parsed() {
         let (windows, refused) = super::parse_windows("S0+24:0x10000:0x2000, s0+296:6:1835008,x:1,s1+8::4,s0+0:0:2,:0:8");
@@ -3461,11 +3539,6 @@ mod tests {
     fn alpha_dumps_are_grey() {
         assert_eq!(super::alpha_grey(&[1, 2, 3, 24, 9, 9, 9, 64]), vec![24, 24, 24, 255, 64, 64, 64, 255]);
         assert!(super::alpha_grey(&[]).is_empty());
-    }
-
-    #[test]
-    fn crc_matches_the_png_check_value() {
-        assert_eq!(super::crc32(b"IEND"), 0xae42_6082);
     }
 
     /// R16G16B16A16_UNORM is integers, not half floats; 89 is 10:10:10:2,

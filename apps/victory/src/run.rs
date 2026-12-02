@@ -4,6 +4,24 @@ use anyhow::{Context, Result};
 
 use crate::{Console, Unimplemented};
 
+/// The key the pipeline cache's recipe files name a title build by: the
+/// BLAKE3 of its executable's bytes as they are on file (hex), on every
+/// route (`victory_loader::prepare`'s `original_hash` on Windows).
+pub(crate) fn title_hash(original: &[u8]) -> String {
+    blake3::hash(original).to_hex().to_string()
+}
+
+/// The console model the title sees: `console` from the command line, else
+/// `VICTORY_CONSOLE`, else the default (Series X).
+pub(crate) fn console_model(console: Option<Console>) -> victory_hle::console::Console {
+    let console = match console {
+        Some(Console::SeriesX) => Some(victory_hle::console::Console::SeriesX),
+        Some(Console::SeriesS) => Some(victory_hle::console::Console::SeriesS),
+        None => victory_hle::console::Console::from_env(),
+    };
+    console.unwrap_or_default()
+}
+
 #[cfg(any(windows, target_os = "linux"))]
 pub fn run(
     exe: &Path,
@@ -25,7 +43,7 @@ pub fn run(
     #[cfg(windows)]
     let hash = prepared.original_hash.to_hex();
     #[cfg(target_os = "linux")]
-    let hash = blake3::hash(&original).to_hex();
+    let hash = title_hash(&original);
     match victory_game::identify(&hash) {
         Some(build) => println!("build          {} ({hash})", build.label),
         None => println!("build          unknown ({hash})"),
@@ -36,6 +54,9 @@ pub fn run(
     // Beside the pipeline cache, per build: what each host pipeline the
     // title asks for is made from (`VICTORY_PREBUILD_RECORD=0`: nothing).
     victory_gpu::pipeline::record_recipes(&hash);
+    // The capture key's pictures (F9): under the data directory, in a
+    // folder made at the first press (`VICTORY_SIGHTING=0`: no key).
+    victory_gpu::sighting::use_data_folder(&cfg.data_dir);
     // On Linux we map the original image ourselves; nothing is written.
     #[cfg(windows)]
     let image = victory_loader::load(&prepared, &images)?;
@@ -93,13 +114,9 @@ pub fn run(
     }
     set_output_size(&image, &hash, title_resolution.is_some());
     pin_render_scale(&image, &hash);
+    glass_marches(&image, &hash);
     victory_hle::runtime::set_title(victory_hle::runtime::Title { storage, ..title });
-    let console = match console {
-        Some(Console::SeriesX) => Some(victory_hle::console::Console::SeriesX),
-        Some(Console::SeriesS) => Some(victory_hle::console::Console::SeriesS),
-        None => victory_hle::console::Console::from_env(),
-    };
-    victory_hle::console::set(console.unwrap_or_default());
+    victory_hle::console::set(console_model(console));
     println!("console        {}", victory_hle::console::current().name());
     let dlls = victory_loader::load_title_dlls(image.info(), title_dir, &images, &wanted)?;
     for (name, dll) in &dlls {
@@ -123,8 +140,9 @@ pub fn run(
         inner: &resolver,
         dlls: &dlls,
     };
-    // With `VICTORY_SKIP_BINK=1` some exports of the title's Bink DLL get
-    // thunks that stop movies early; without it this changes nothing.
+    // With `VICTORY_SKIP_BINK` (`intro` or `1`) some exports of the title's
+    // Bink DLL get thunks that stop movies early; without it this changes
+    // nothing.
     let with_dlls = victory_hle::modules::bink::BinkSkipper(&with_dlls);
     let show = |name: &str, report: BindReport| {
         println!(
@@ -450,27 +468,42 @@ fn image_byte(image: &victory_loader::LoadedImage, rva: usize) -> u8 {
 ///   scene targets' sizes, so leave it unset for replays and comparisons
 ///   with captures.
 /// - `VICTORY_OWN_UPSCALER=1`: the title's own upscaler on every profile.
-/// - `VICTORY_NO_WATCHDOG=1` (diagnostics build): the title's main-thread
-///   watchdog disarmed, so a 30 s stall hangs instead of ending the title.
+/// - `VICTORY_NO_WATCHDOG=1`: the title's main-thread watchdog disarmed, so
+///   a main loop that has not reported for 30 s is no longer ended by the
+///   title's own write to address 0 (exe+0x23cf683). A real hang then
+///   stays a hang: [`say_quieted_stalls`] writes a line every 5 s for as
+///   long as it lasts, and nothing but the user or the launcher ends it.
+/// - `VICTORY_STREAM_LIMITS=1`: the title's streaming batch ring made 32
+///   batches (its own: 16) and a texture job list's caps doubled
+///   ([`victory_game::streamer`]); `=ring` or `=caps` raises one of the two
+///   alone (any other value but empty and 0: both). [`say_streamer`] then
+///   writes the title's own counts every 5 s. `VICTORY_STREAM_WATCH=1`
+///   writes that line alone,
+///   with nothing patched (the same counts with the title's own limits).
 ///
 /// Only the Series X 1.0.2.1 executable is patched, and each set only when
 /// the image holds the bytes it replaces; otherwise it is logged and the
 /// image left as it is.
 #[cfg(any(windows, target_os = "linux"))]
 fn pin_render_scale(image: &victory_loader::LoadedImage, hash: &str) {
-    use victory_game::scale;
+    use victory_game::{scale, streamer};
     let on = |name: &str| std::env::var_os(name).is_some_and(|v| !v.is_empty() && v != "0");
     let scale_text = std::env::var("VICTORY_RENDER_SCALE")
         .ok()
         .filter(|t| !t.trim().is_empty());
     let own = on("VICTORY_OWN_UPSCALER");
-    let no_watchdog = cfg!(feature = "diagnostics") && on("VICTORY_NO_WATCHDOG");
-    if scale_text.is_none() && !own && !no_watchdog {
+    let no_watchdog = on("VICTORY_NO_WATCHDOG");
+    // `ring` or `caps` for one of the two limits; any other value both.
+    let stream_limits = std::env::var_os("VICTORY_STREAM_LIMITS")
+        .and_then(|v| streamer::Raised::of(&v.to_string_lossy()));
+    let mut stream_watch = on("VICTORY_STREAM_WATCH");
+    if scale_text.is_none() && !own && !no_watchdog && stream_limits.is_none() && !stream_watch {
         return;
     }
     if !scale::is_1_0_2_1(hash) {
         eprintln!(
-            "VICTORY_RENDER_SCALE / VICTORY_OWN_UPSCALER / VICTORY_NO_WATCHDOG ignored: \
+            "VICTORY_RENDER_SCALE / VICTORY_OWN_UPSCALER / VICTORY_NO_WATCHDOG / \
+             VICTORY_STREAM_LIMITS / VICTORY_STREAM_WATCH ignored: \
              the executable ({}) is not the Series X 1.0.2.1 build ({})",
             &hash[..hash.len().min(16)],
             scale::BUILD_1_0_2_1
@@ -504,9 +537,16 @@ fn pin_render_scale(image: &victory_loader::LoadedImage, hash: &str) {
     }
     if no_watchdog {
         sets.push((
-            "watchdog       disarmed: a stalled main thread hangs the title".to_owned(),
+            "watchdog       disarmed (VICTORY_NO_WATCHDOG): a main loop silent for 30 s is \
+             not ended by the title; it is said here every 5 s. A lost device or a deadlock \
+             now stands, holding its video memory, until something outside ends the run: \
+             only for runs under a time limit"
+                .to_owned(),
             scale::watchdog().to_vec(),
         ));
+    }
+    if let Some(raised) = stream_limits {
+        sets.push((raised.line(), raised.patches()));
     }
     let size = image.info().size_of_image as usize;
     let read = |rva: usize, len: usize| {
@@ -537,9 +577,199 @@ fn pin_render_scale(image: &victory_loader::LoadedImage, hash: &str) {
                         p.rva, p.what, p.expect, p.new
                     );
                 }
+                if patches == scale::watchdog() {
+                    say_quieted_stalls(image.base(), size);
+                }
+                stream_watch |= stream_limits.is_some_and(|raised| patches == raised.patches());
             }
             Err(e) => eprintln!("title patch    {done}: failed, maybe partly written: {e:#}"),
         }
+    }
+    if stream_watch {
+        if stream_limits.is_none() {
+            println!(
+                "streamer       watched (VICTORY_STREAM_WATCH): the title's own counts are said \
+                 here every 5 s; nothing of it is patched"
+            );
+        }
+        say_streamer(image.base(), size);
+    }
+}
+
+/// The streamer's line (`VICTORY_STREAM_LIMITS=1` with its patches written,
+/// or `VICTORY_STREAM_WATCH=1`): a thread that looks at the title's own
+/// counts every 10 ms (the batches its ring was made with and those in
+/// flight, a job list's caps) and says every 5 s what it found
+/// ([`victory_game::streamer::Watch`]): with the limits raised, a ring of 32
+/// with looks that found over 16 in flight, and the doubled caps. It only
+/// reads.
+#[cfg(any(windows, target_os = "linux"))]
+fn say_streamer(base: usize, size: usize) {
+    use victory_game::streamer;
+    /// The title's field at `at`.
+    ///
+    /// # Safety
+    /// A mapped `T` (a plain integer), aligned, for the whole run.
+    unsafe fn peek<T: Copy>(at: usize) -> T {
+        // SAFETY: the caller's contract.
+        unsafe { (at as *const T).read_volatile() }
+    }
+    // The last of the fields read below.
+    if streamer::CAP_PAGES + 4 > size {
+        return;
+    }
+    let spawned = std::thread::Builder::new()
+        .name("victory-streamer-watch".into())
+        .spawn(move || {
+            let started = std::time::Instant::now();
+            let mut watch = streamer::Watch::default();
+            loop {
+                std::thread::sleep(std::time::Duration::from_millis(streamer::WATCH_LOOK_MS));
+                // SAFETY: inside the mapped image's data (checked above),
+                // at the title's own fields of these sizes; only read.
+                let state = unsafe {
+                    streamer::StreamerState {
+                        batches: peek::<u8>(base + streamer::RING_BATCHES),
+                        in_flight: peek::<u8>(base + streamer::RING_IN_FLIGHT),
+                        caps: [
+                            peek::<u32>(base + streamer::CAP_PAGES),
+                            peek::<u32>(base + streamer::CAP_CHANGES),
+                            peek::<u32>(base + streamer::CAP_NEW),
+                        ],
+                    }
+                };
+                if let Some(told) = watch.look(started.elapsed().as_millis() as u64, state) {
+                    println!("{told}");
+                }
+            }
+        });
+    if let Err(e) = spawned {
+        eprintln!("streamer       no thread to say its counts: {e}");
+    }
+}
+
+/// With the title's watchdog disarmed (`VICTORY_NO_WATCHDOG=1`, its
+/// patches written): a thread that keeps the watchdog's count in its place
+/// ([`victory_game::scale::Quieted`], from the watchdog's own state in the
+/// title's data, read once a second) and says a stall the watchdog would
+/// have ended, every 5 s while it lasts and once when it is over. Without
+/// it a title that hangs for good would only stand still.
+#[cfg(any(windows, target_os = "linux"))]
+fn say_quieted_stalls(base: usize, size: usize) {
+    use victory_game::scale::{self, Stall};
+    /// The title's field at `at`.
+    ///
+    /// # Safety
+    /// A mapped `T` (a plain integer), aligned, for the whole run.
+    unsafe fn peek<T: Copy>(at: usize) -> T {
+        // SAFETY: the caller's contract.
+        unsafe { (at as *const T).read_volatile() }
+    }
+    // The last of the fields read below.
+    if scale::WATCHDOG_ENDED >= size {
+        return;
+    }
+    let spawned = std::thread::Builder::new()
+        .name("victory-title-watch".into())
+        .spawn(move || {
+            let started = std::time::Instant::now();
+            let mut quiet = scale::Quieted::default();
+            loop {
+                std::thread::sleep(std::time::Duration::from_secs(1));
+                // SAFETY: inside the mapped image's data (checked above),
+                // at the title's own fields of these sizes; only read.
+                let state = unsafe {
+                    scale::WatchdogState {
+                        runs: peek::<u64>(base + scale::WATCHDOG_RUNS) != 0
+                            && peek::<u8>(base + scale::WATCHDOG_ENDED) & 1 == 0,
+                        held: peek::<u8>(base + scale::WATCHDOG_HELD) & 1 != 0
+                            || peek::<u32>(base + scale::WATCHDOG_SCOPES) != 0,
+                        beat: peek::<u64>(base + scale::WATCHDOG_BEAT),
+                    }
+                };
+                match quiet.tick(started.elapsed().as_millis() as u64, state) {
+                    Some(Stall::Standing { seconds, stalls }) => eprintln!(
+                        "watchdog       disarmed: the title's main loop has not reported for \
+                         {seconds} s (its own limit is 30 s; stalls past it this run: {stalls})"
+                    ),
+                    Some(Stall::Over {
+                        seconds,
+                        stalls,
+                        why,
+                    }) => eprintln!(
+                        "watchdog       disarmed: after {seconds} s without a report, {why} \
+                         (stalls past the title's 30 s limit this run: {stalls})"
+                    ),
+                    None => {}
+                }
+            }
+        });
+    if let Err(e) = spawned {
+        eprintln!("watchdog       disarmed, and no thread to say its stalls: {e}");
+    }
+}
+
+/// `VICTORY_GLASS_SSR=1` (off unless set): the title's reflection pre-pass
+/// for see-through surfaces becomes the one that marches on screen
+/// ([`victory_game::glass`]: one byte of the pass block, 0x05 -> 0x07).
+/// Only the Series X 1.0.2.1 executable is patched, and only when the
+/// image holds the block's sixteen bytes; otherwise a line says why and the
+/// image is left as it is. The 5 s "glass reflections" line of the log
+/// counts the pre-pass's dispatches of either kind.
+#[cfg(any(windows, target_os = "linux"))]
+fn glass_marches(image: &victory_loader::LoadedImage, hash: &str) {
+    use victory_game::{glass, scale};
+    let value = std::env::var("VICTORY_GLASS_SSR").ok();
+    match glass::asked(value.as_deref()) {
+        Ok(true) => {}
+        Ok(false) => return,
+        Err(bad) => {
+            eprintln!("VICTORY_GLASS_SSR ignored: {bad:?} is not 1, on, 0 or off");
+            return;
+        }
+    }
+    if !scale::is_1_0_2_1(hash) {
+        eprintln!(
+            "VICTORY_GLASS_SSR ignored: the executable ({}) is not the Series X 1.0.2.1 build ({})",
+            &hash[..hash.len().min(16)],
+            scale::BUILD_1_0_2_1
+        );
+        return;
+    }
+    let patch = [glass::march()];
+    let size = image.info().size_of_image as usize;
+    let read = |rva: usize, len: usize| {
+        let end = rva.checked_add(len)?;
+        // SAFETY: inside the mapped image (its code section in this build).
+        (end <= size).then(|| unsafe {
+            std::slice::from_raw_parts((image.base() + rva) as *const u8, len).to_vec()
+        })
+    };
+    let [p] = &patch;
+    if scale::mismatch(&patch, read).is_some() {
+        eprintln!(
+            "glass reflections NOT changed (VICTORY_GLASS_SSR): the bytes at {:#x} are {:02x?}, the \
+             build's {:02x?}; nothing written",
+            p.rva,
+            read(p.rva, p.expect.len()).unwrap_or_default(),
+            p.expect
+        );
+        return;
+    }
+    // The one byte that differs (the test's immediate).
+    let at = (0..p.new.len())
+        .find(|&at| p.new[at] != p.expect[at])
+        .unwrap_or(0);
+    match image.write_bytes(p.rva + at, &p.new[at..=at]) {
+        Ok(()) => println!(
+            "glass reflections  the see-through pre-pass marches on screen (VICTORY_GLASS_SSR=1)\n  \
+             patched      {:#x}: {} ({:#04x} -> {:#04x})",
+            p.rva + at,
+            p.what,
+            p.expect[at],
+            p.new[at]
+        ),
+        Err(e) => eprintln!("glass reflections NOT changed (VICTORY_GLASS_SSR): {e:#}"),
     }
 }
 
@@ -719,6 +949,64 @@ mod tests {
         });
         other.join().unwrap();
         assert_eq!(*order.lock().unwrap(), [1, 2]);
+    }
+
+    /// With `VICTORY_GAME_DIR` (the dump): its executable, when it is the
+    /// 1.0.2.1 build, holds on file the sixteen bytes `VICTORY_GLASS_SSR`'s
+    /// patch expects (`victory_game::glass`), in its code section. Skipped
+    /// without the dump or with another build.
+    #[test]
+    fn the_dumps_executable_holds_the_glass_block() {
+        use victory_game::{glass, scale};
+        let Some(dir) = std::env::var_os("VICTORY_GAME_DIR").filter(|d| !d.is_empty()) else {
+            eprintln!("VICTORY_GAME_DIR names no dump; skipped");
+            return;
+        };
+        let exe = std::fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.path())
+            .find(|p| {
+                p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.eq_ignore_ascii_case("game_scarlett_master.exe"))
+            });
+        let Some(exe) = exe else {
+            eprintln!("no game_scarlett_master.exe in VICTORY_GAME_DIR; skipped");
+            return;
+        };
+        let data = std::fs::read(&exe).unwrap();
+        let hash = blake3::hash(&data).to_hex();
+        if !scale::is_1_0_2_1(&hash) {
+            eprintln!("the dump's executable ({hash}) is not the 1.0.2.1 build; skipped");
+            return;
+        }
+        let info = victory_pe::ImageInfo::parse(&data).unwrap();
+        let p = glass::march();
+        let section = info
+            .sections
+            .iter()
+            .find(|s| (s.rva as usize..(s.rva + s.virtual_size) as usize).contains(&p.rva))
+            .expect("the block is in a section");
+        // Code: executable and readable, not writable.
+        assert_eq!(
+            section.characteristics & 0xe000_0000,
+            0x6000_0000,
+            "{}",
+            section.name
+        );
+        let at = info
+            .rva_to_file_offset(p.rva as u32)
+            .expect("the block is on file") as usize;
+        let on_file = &data[at..at + p.expect.len()];
+        assert_eq!(on_file, p.expect, "at {:#x} (file offset {at:#x})", p.rva);
+        eprintln!(
+            "build {} holds {:02x?} at {:#x} (file offset {at:#x}, {})",
+            &hash[..16],
+            on_file,
+            p.rva,
+            section.name.trim_end_matches('\0')
+        );
     }
 }
 

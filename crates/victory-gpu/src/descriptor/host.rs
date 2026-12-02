@@ -131,6 +131,25 @@ pub(crate) struct HostHeap {
     swaps: Mutex<std::collections::HashMap<u32, Swap>>,
     /// How many `swaps` there are (looked at without the lock).
     swapping: std::sync::atomic::AtomicUsize,
+    /// `VICTORY_TEXTURE_AWAY_MS` (`crate::same`): title slots that keep
+    /// what they show although their texture's memory was found not
+    /// mapped, by slot: the record the slot is made from and when it was
+    /// first found away (ms). Taken after `made`.
+    away: Mutex<std::collections::HashMap<u32, (u64, u64)>>,
+    /// Title slots that stopped showing a host copy lately, for the count
+    /// of those that show it again within a few frames (`crate::same`, with
+    /// `VICTORY_TEXTURE_COUNTS=1`). Taken after `kept`.
+    blips: Mutex<crate::same::Blips>,
+    /// `VICTORY_SHOW_AFTER` (`crate::show_after`): title slots whose view
+    /// is made once the first upload into its host copy has run, by slot.
+    /// Such a slot's `made` is what it was when it was held (0, or the
+    /// record of the earlier view it still shows). Taken after `made`,
+    /// never before it, and with neither `standins` nor `swaps` held.
+    /// The bookkeeping is `crate::show_after::Holds` (tested there without
+    /// a device); the heap writes the slots and counts.
+    holds: Mutex<crate::show_after::Holds<std::sync::Arc<crate::resource::HostTexture>>>,
+    /// How many `holds` there are (looked at without the lock).
+    holding: std::sync::atomic::AtomicUsize,
 }
 
 /// A title slot that keeps showing its old copy ([`HostHeap::swaps`]).
@@ -166,6 +185,10 @@ struct Shown {
     /// The submission whose list uploads it (0 until that list is
     /// submitted): the slot changes over once that submission has run.
     switch: Option<std::sync::Arc<std::sync::atomic::AtomicU64>>,
+    /// `VICTORY_SHOW_AFTER` (`crate::show_after`): `whole` was made beside
+    /// by a draw, with no upload into it run and no list named: the slot
+    /// changes over once the copy's first upload has run.
+    after: bool,
 }
 
 /// What [`HostHeap::standin_at_write`] decided.
@@ -1595,6 +1618,10 @@ impl HostHeap {
             standins: Mutex::default(),
             swaps: Mutex::default(),
             swapping: std::sync::atomic::AtomicUsize::new(0),
+            away: Mutex::default(),
+            blips: Mutex::default(),
+            holds: Mutex::default(),
+            holding: std::sync::atomic::AtomicUsize::new(0),
         };
         // A slot never written is undefined: shaders reading one (a slot
         // the title wrote in a way we do not know, or a table entry no
@@ -1832,7 +1859,14 @@ impl HostHeap {
         if max == 0 || slots.is_empty() {
             return 0;
         }
-        let null: Vec<u32> = self.null_among(slots);
+        let mut null: Vec<u32> = self.null_among(slots);
+        // One held back until its copy's upload has run
+        // (`crate::show_after`) was served: not put in the queue again for
+        // reading null meanwhile (the censuses still count it null).
+        if self.holding.load(std::sync::atomic::Ordering::Relaxed) > 0 {
+            let holds = self.holds.lock().unwrap_or_else(|e| e.into_inner());
+            null.retain(|i| !holds.contains(*i));
+        }
         // With whether each is in the queue already: let go for room as
         // unread, due later (`crate::room::unread_on`).
         let mut out: Vec<(u32, bool)> = {
@@ -2100,6 +2134,9 @@ impl HostHeap {
     pub(crate) fn texture_slot_gone(&self, index: u32) -> bool {
         let mut made = self.made.lock().unwrap_or_else(|e| e.into_inner());
         if made.get(index as usize).is_none_or(|&key| key == 0) {
+            // A view held back for its upload (`crate::show_after`) is not
+            // shown after all.
+            self.show_after_end(index);
             // A stand-in shown there goes with its memory.
             return self.standin_drop(index);
         }
@@ -2116,6 +2153,58 @@ impl HostHeap {
             crate::feedback::SEEN[crate::feedback::SEEN_GONE].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
         true
+    }
+
+    /// [`HostHeap::texture_slot_gone`] for a slot the pass found with its
+    /// texture's memory not mapped. `VICTORY_TEXTURE_AWAY_MS`
+    /// (`crate::same`; foxhound's `AWAY_MS` rule, descriptor/host.rs): not
+    /// at the first look. A title that moves a texture in its streaming
+    /// memory unmaps it before it maps it again; a slot made from a view
+    /// keeps the copy it shows until the memory is still away the wait
+    /// after it was first found away. The switch unset: at once, as before.
+    pub(crate) fn texture_slot_away(&self, index: u32) -> bool {
+        let wait = crate::same::away_ms();
+        if wait != 0 {
+            use crate::same::{AWAY_GONE, AWAY_KEPT, Away};
+            let made = self.made.lock().unwrap_or_else(|e| e.into_inner());
+            // (A stand-in, and a swap under way, go as before.)
+            if let Some(&key) = made.get(index as usize).filter(|&&key| key != 0)
+                && !self.swap_pending(index)
+            {
+                let now = crate::host::now_ms();
+                let mut away = self.away.lock().unwrap_or_else(|e| e.into_inner());
+                match crate::same::away(away.get(&index).copied(), key, now, wait) {
+                    Away::First => {
+                        away.insert(index, (key, now));
+                        crate::same::count(AWAY_KEPT, 1);
+                        return false;
+                    }
+                    Away::Wait => return false,
+                    Away::Gone => {
+                        away.remove(&index);
+                        crate::same::count(AWAY_GONE, 1);
+                    }
+                }
+            }
+        }
+        self.texture_slot_gone(index)
+    }
+
+    /// `VICTORY_TEXTURE_AWAY_MS` (`crate::same`): the memory of the texture
+    /// title slot `index` views is mapped: a slot kept while it was away
+    /// ([`HostHeap::texture_slot_away`]) no longer waits to be made null.
+    /// Counted as back if the slot is still made from the record noted.
+    pub(crate) fn texture_slot_back(&self, index: u32) {
+        if !self.away.lock().unwrap_or_else(|e| e.into_inner()).contains_key(&index) {
+            return;
+        }
+        let made = self.made.lock().unwrap_or_else(|e| e.into_inner());
+        let Some((key, _)) = self.away.lock().unwrap_or_else(|e| e.into_inner()).remove(&index) else {
+            return;
+        };
+        if made.get(index as usize).is_some_and(|&now| now == key) {
+            crate::same::count(crate::same::AWAY_BACK, 1);
+        }
     }
 
     /// Makes room on the card for textures picked by index (`crate::room`):
@@ -2515,6 +2604,10 @@ impl HostHeap {
                     }
                 });
             }
+        } else if crate::show_after::counting() {
+            // The number alone, where it is read (`crate::show_after`).
+            let wholes: Vec<_> = started.iter().map(|u| u.whole.clone()).collect();
+            list.defer_host(move || wholes.iter().for_each(|whole| whole.note_upload()));
         }
         let n = started.len();
         UPGRADES.lock().unwrap_or_else(|e| e.into_inner()).extend(started);
@@ -2623,6 +2716,9 @@ impl HostHeap {
             null_for(&view, self.cpu(index));
             return false;
         };
+        if kept.is_some() && !self.sampler && index < self.count {
+            show_after_made(&view);
+        }
         if let Some(slot) = made.get_mut(index as usize) {
             *slot = key;
         }
@@ -2634,6 +2730,9 @@ impl HostHeap {
     /// made: a null view of the kind it held.
     /// `cause`: why, for the pop-out census (`crate::popout`).
     fn unmake(&self, made: &mut [u64], index: u32, cause: crate::popout::Cause) {
+        // A view held back for its upload (`crate::show_after`) is not
+        // shown after all.
+        self.show_after_end(index);
         // A stand-in shown there (its `made` is 0) goes too.
         if self.standin_drop(index) {
             return;
@@ -2956,11 +3055,29 @@ impl HostHeap {
     fn keep_as(&self, index: u32, resource: Option<ID3D12Resource>, standin: bool) -> bool {
         let shows = resource.is_some();
         let had = {
+            use windows::core::Interface;
             let mut kept = self.kept.lock().unwrap_or_else(|e| e.into_inner());
             match kept.get_mut(index as usize) {
                 // A running submission may still read the old resource
                 // through this slot.
-                Some(slot) => std::mem::replace(slot, resource).map(crate::host::retire).is_some(),
+                Some(slot) => {
+                    // A title slot that shows the host copy it left a few
+                    // frames ago is counted (`crate::same`, a count only;
+                    // with `VICTORY_TEXTURE_COUNTS=1`: unset, nothing here).
+                    if crate::same::counting() && index < self.count && !self.sampler {
+                        let address = |r: &Option<ID3D12Resource>| r.as_ref().map(|r| r.as_raw() as usize);
+                        let (old, new) = (address(slot), address(&resource));
+                        // SAFETY: a live resource (the slot holds it).
+                        let old_is_texture = || {
+                            slot.as_ref().is_some_and(|r| unsafe { r.GetDesc() }.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER)
+                        };
+                        let mut blips = self.blips.lock().unwrap_or_else(|e| e.into_inner());
+                        if let Some(blip) = blips.change(index, old, new, standin, crate::frame::current(), old_is_texture) {
+                            crate::same::count_blip(blip);
+                        }
+                    }
+                    std::mem::replace(slot, resource).map(crate::host::retire).is_some()
+                }
                 None => false,
             }
         };
@@ -3211,6 +3328,8 @@ impl HostHeap {
             if self.swap_end(index) {
                 crate::swap::count(crate::swap::ENDED, 1);
             }
+            // Nor a view held back for its upload (`crate::show_after`).
+            self.show_after_end(index);
             if made[index as usize] != 0 {
                 let before = std::mem::take(&mut made[index as usize]);
                 let had = self.showing(index);
@@ -3242,6 +3361,13 @@ impl HostHeap {
             }
         }
         if made[index as usize] != key {
+            // `VICTORY_SHOW_AFTER` (`crate::show_after`): the title wrote
+            // back the record a held slot is to show (nothing changes, as
+            // for a slot that shows its record); any other record ends the
+            // hold, and the slot goes on from what it shows.
+            if self.holding.load(std::sync::atomic::Ordering::Relaxed) > 0 && self.show_after_written(index, key, for_draw) {
+                return Some(view);
+            }
             // Views of other textures in the memory this one describes
             // are stale: their host slots read nothing from here on, and
             // let go of the host copies they held.
@@ -3309,16 +3435,28 @@ impl HostHeap {
                     AtWrite::Go => {}
                 }
             }
+            // `VICTORY_SHOW_AFTER` (`crate::show_after`): a view of a
+            // texture the title fills whose host copy has had no upload run
+            // is not written yet; the lists on the card read the slot by
+            // index, and would read the copy empty.
+            if !later
+                && !self.sampler
+                && crate::show_after::on()
+                && self.show_after_at_make(&mut made, index, key, handle, &view, _left.is_some())
+            {
+                return Some(view);
+            }
             // `VICTORY_SLOT_NOW` (`crate::slot_now`): a buffer view a shader
             // may pick by index is made now when the host copy it is made on
-            // is made already; the next list using the heap brings its range
-            // up to date ([`HostHeap::at_once`]). Only picked writes are
-            // timed (the title writes some 14,000 constant views a frame).
+            // is made already, or `first-use` makes the copy at the write.
+            // The next list using the heap brings its range up to date
+            // ([`HostHeap::at_once`]). Only picked writes are timed.
             let mut at_once = None;
             if later && crate::slot_now::on() && crate::slot_now::picked_buffer(&view) {
                 let timed = crate::slot_now::write_timed();
                 let (at, kept) = crate::slot_now::decide(true, later, !self.sampler, waiting.is_some(), true, || {
-                    make_at_once(&view, self.cpu(index))
+                    let at = self.cpu(index);
+                    make_at_once(&view, at).at_first_use(&self.at_once, || make(&view, at).filter(Option::is_some))
                 });
                 crate::slot_now::decided(at, matches!(view, View::Unordered(..) | View::Placed(true, ..)));
                 if let Some(kept) = kept {
@@ -3342,7 +3480,12 @@ impl HostHeap {
             } else if let Some(kept) = at_once {
                 Some(kept)
             } else {
-                make(&view, self.cpu(index))
+                let kept = make(&view, self.cpu(index));
+                // Counted by what its copy holds (`crate::show_after`).
+                if !self.sampler && matches!(kept, Some(Some(_))) {
+                    show_after_made(&view);
+                }
+                kept
             };
             if kept.is_none() && !self.sampler {
                 null_for(&view, self.cpu(index));
@@ -3430,9 +3573,27 @@ impl HostHeap {
                 // would name a copy whose upload runs after the lists
                 // submitted before.
                 let beside_draw = crate::swap::on() && for_draw && !crate::standin::deferring_now();
-                let what = crate::standin::on_shown(same, later, for_draw, crate::standin::deferring_now() || beside_draw);
+                // `VICTORY_SHOW_AFTER`: so too while the copy's first
+                // upload has not run (`crate::show_after`), unless the
+                // draw reads this very slot in place.
+                let beside_after = !beside_draw
+                    && same
+                    && for_draw
+                    && !crate::standin::deferring_now()
+                    && crate::show_after::on()
+                    && !crate::show_after::in_place_now()
+                    && title_copy(view, true).is_some_and(|(texture, copy)| !fill_of(texture, &copy).ready());
+                let what = crate::standin::on_shown(
+                    same,
+                    later,
+                    for_draw,
+                    crate::standin::deferring_now() || beside_draw || beside_after,
+                );
                 if beside_draw && what == OnShown::Beside {
                     crate::swap::count(crate::swap::BESIDE_DRAW, 1);
+                }
+                if beside_after && what == OnShown::Beside {
+                    crate::show_after::count(crate::show_after::STANDIN_KEPT, 1);
                 }
                 if what == OnShown::Keep {
                     shown.key = key;
@@ -3454,6 +3615,7 @@ impl HostHeap {
                         if shown.whole.is_some() {
                             count(DEFERRED, 1);
                         }
+                        shown.after = beside_after && shown.whole.is_some();
                     }
                     #[cfg(feature = "diagnostics")]
                     crate::capture::op(0, || {
@@ -3496,6 +3658,9 @@ impl HostHeap {
                 let kept = make(view, self.cpu(index));
                 if kept.is_none() {
                     null_for(view, self.cpu(index));
+                }
+                if matches!(kept, Some(Some(_))) {
+                    show_after_made(view);
                 }
                 self.keep(index, kept.flatten());
                 count(AT_WRITE_FILLED, 1);
@@ -3545,6 +3710,15 @@ impl HostHeap {
             if self.standins.lock().unwrap_or_else(|e| e.into_inner()).contains_key(&index) {
                 return false;
             }
+            // Held back until its copy's upload has run
+            // (`crate::show_after`): its copy is made and its upload on
+            // its way, so none is asked for (one queued before is shown
+            // there meanwhile: `standin_show`).
+            if self.holding.load(std::sync::atomic::Ordering::Relaxed) > 0
+                && self.holds.lock().unwrap_or_else(|e| e.into_inner()).contains(index)
+            {
+                return false;
+            }
         }
         // Its stand-in is made already, its show queued.
         if crate::standin::waiting(handle, crate::frame::current()) {
@@ -3582,6 +3756,13 @@ impl HostHeap {
         if made[index as usize] != 0 {
             return Err("made since");
         }
+        // Made since, its view held back until its copy's upload has run
+        // (`crate::show_after`): the slot reads nothing meanwhile, and the
+        // stand-in for the record it is held for is shown in place of that
+        // (below, once nothing else refuses it). One held for another
+        // record is not this stand-in's.
+        let held = self.holding.load(std::sync::atomic::Ordering::Relaxed) > 0
+            && self.holds.lock().unwrap_or_else(|e| e.into_inner()).contains(index);
         // SAFETY: the handle is a descriptor slot in title memory.
         let [tag, i, generation] = unsafe { (handle as *const [u32; 3]).read_unaligned() };
         if tag != VIEW_TAG || u64::from(generation) << 32 | u64::from(i) != key {
@@ -3606,14 +3787,37 @@ impl HostHeap {
         }
         // The stand-in's levels are the title's from its first on.
         srv_without_top_mips(&mut d, tail.shape.first, u32::from(tail.shape.levels));
+        // `VICTORY_SHOW_AFTER`: the hold goes over to the stand-in, the
+        // copy it kept made beside (as a draw's making leaves a slot that
+        // showed its stand-in already, `after`): `standin_finish` changes
+        // the slot over once that copy's first upload has run, or after 30
+        // frames from the hold puts the slot in the queue again. (The
+        // holds' lock is let go before the stand-ins' is taken.)
+        let whole = if held {
+            let mut holds = self.holds.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(hold) = holds.to_standin(index, key) else {
+                return Err("made since, held for its upload");
+            };
+            self.holding.store(holds.len(), std::sync::atomic::Ordering::Relaxed);
+            crate::show_after::holding(holds.len());
+            crate::show_after::count(crate::show_after::TO_STANDIN, 1);
+            Some((hold.copy, hold.since))
+        } else {
+            None
+        };
+        let after = whole.is_some();
         // SAFETY: a live texture and a slot of our heap.
         unsafe { host.device.CreateShaderResourceView(&tail.resource, Some(&d), self.cpu(index)) };
         self.keep_as(index, Some(tail.resource.clone()), true);
         let mut standins = self.standins.lock().unwrap_or_else(|e| e.into_inner());
         let old = standins.insert(
             index,
-            Shown { key, handle, tail: tail.clone(), since: crate::frame::current(), whole: None, switch: None },
+            Shown { key, handle, tail: tail.clone(), since: crate::frame::current(), whole, switch: None, after },
         );
+        #[cfg(feature = "diagnostics")]
+        if after {
+            crate::capture::op(0, || format!("show after: slot {index} held back shows its stand-in until its upload has run"));
+        }
         if old.is_some() {
             crate::standin::left();
         }
@@ -3701,6 +3905,14 @@ impl HostHeap {
                     } else if number == 0 && shown.whole.as_ref().is_some_and(|w| frame > w.1 + 30) {
                         todo.push((index, Do::Again));
                     }
+                } else if shown.after
+                    && shown.whole.as_ref().is_some_and(|(whole, _)| {
+                        crate::standin::switch_ready(whole.first_upload.load(std::sync::atomic::Ordering::Relaxed), finished)
+                    })
+                {
+                    // `VICTORY_SHOW_AFTER`: a copy a draw made beside the
+                    // stand-in names no list; its first upload has run.
+                    todo.push((index, Do::Switch));
                 } else if shown.whole.as_ref().is_some_and(|w| frame > w.1 + 30) {
                     todo.push((index, Do::Again));
                 } else if tight
@@ -3717,6 +3929,7 @@ impl HostHeap {
                         if let Some(shown) = standins.get_mut(&index) {
                             shown.whole = None;
                             shown.switch = None;
+                            shown.after = false;
                         }
                         count(REQUEUED, 1);
                         requeue.push(index);
@@ -3735,6 +3948,7 @@ impl HostHeap {
                                 count(WHOLE_LOST, 1);
                                 shown.whole = None;
                                 shown.switch = None;
+                                shown.after = false;
                                 requeue.push(index);
                                 continue;
                             }
@@ -4087,6 +4301,209 @@ impl HostHeap {
         }
     }
 
+    /// `VICTORY_SHOW_AFTER` (`crate::show_after`): title slot `index` is no
+    /// longer held back for its copy's upload, if it was (the slot is left
+    /// as it is). Under the slots' lock.
+    fn show_after_end(&self, index: u32) {
+        use std::sync::atomic::Ordering::Relaxed;
+        if self.holding.load(Relaxed) == 0 {
+            return;
+        }
+        let mut holds = self.holds.lock().unwrap_or_else(|e| e.into_inner());
+        if holds.end(index) {
+            self.holding.store(holds.len(), Relaxed);
+            crate::show_after::holding(holds.len());
+            crate::show_after::count(crate::show_after::ENDED, 1);
+        }
+    }
+
+    /// `VICTORY_SHOW_AFTER`: title slot `index` (the slots' lock held) is
+    /// made from record `key`. True if `mirror` has nothing to do: the
+    /// title wrote back the record the slot is held for, or a draw or the
+    /// pass makes it again while no upload into its copy has run (a table
+    /// made afresh for every draw asks at every draw). A making of that
+    /// record by a draw that reads the slot in place, or once the upload
+    /// has run, goes on (to [`HostHeap::show_after_at_make`]); any other
+    /// record ends the hold.
+    fn show_after_written(&self, index: u32, key: u64, for_draw: bool) -> bool {
+        use crate::show_after::Written;
+        use std::sync::atomic::Ordering::Relaxed;
+        let mut holds = self.holds.lock().unwrap_or_else(|e| e.into_inner());
+        let ready = |copy: &std::sync::Arc<crate::resource::HostTexture>| {
+            crate::show_after::fill(false, copy.first_upload.load(Relaxed), crate::host::finished()).ready()
+        };
+        match holds.written(index, key, for_draw, crate::show_after::in_place_now(), ready) {
+            Written::Stays => true,
+            Written::NotHeld | Written::GoesOn => false,
+            Written::Ended => {
+                self.holding.store(holds.len(), Relaxed);
+                crate::show_after::holding(holds.len());
+                crate::show_after::count(crate::show_after::ENDED, 1);
+                false
+            }
+        }
+    }
+
+    /// `VICTORY_SHOW_AFTER` (`crate::show_after::at_make`): title slot
+    /// `index` (the slots' lock held, `made`) is about to be made from
+    /// record `key` of `view`, at `handle`; `left`, a stand-in it showed
+    /// was just ended (its descriptor is still there). True if the slot is
+    /// held back: its view is of a texture the title fills whose host copy
+    /// (made here if there is none, as the making would) has had no upload
+    /// run. The slot stays as it is, or is made null; the caller brings
+    /// the copy up to date as if the slot had been made, and
+    /// [`HostHeap::show_after_finish`] makes it once that has run.
+    fn show_after_at_make(&self, made: &mut [u64], index: u32, key: u64, handle: u64, view: &View, left: bool) -> bool {
+        use crate::show_after::{AtMake, HELD, Released, Shows, count};
+        use std::sync::atomic::Ordering::Relaxed;
+        use windows::core::Interface;
+        let frame = crate::frame::current();
+        let in_place = crate::show_after::in_place_now();
+        // What ends a hold on the way out: shown now (its upload has run),
+        // or made as before for another reason.
+        let release = |ready: bool| {
+            if self.holding.load(Relaxed) == 0 {
+                return;
+            }
+            let mut holds = self.holds.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(how) = holds.release(index, ready, frame) {
+                self.holding.store(holds.len(), Relaxed);
+                crate::show_after::holding(holds.len());
+                match how {
+                    Released::Shown(frames) => crate::show_after::shown(frames),
+                    Released::Ended => count(crate::show_after::ENDED, 1),
+                }
+            }
+        };
+        let Some((texture, copy)) = title_copy(view, true) else {
+            release(false);
+            return false;
+        };
+        let fill = fill_of(texture, &copy);
+        let shown = made[index as usize];
+        let shows = if shown != 0 {
+            let this = self
+                .kept
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(index as usize)
+                .and_then(Option::as_ref)
+                .is_some_and(|kept| kept.as_raw() == copy.texture.as_raw());
+            if this {
+                Shows::ThisCopy
+            } else if view_at(shown as u32, (shown >> 32) as u32).is_some_and(|old| same_placed_texture(&old, view)) {
+                Shows::SameTexture
+            } else {
+                Shows::Other
+            }
+        } else if left {
+            Shows::StandinLeft
+        } else {
+            Shows::Nothing
+        };
+        let null = match crate::show_after::at_make(in_place, fill, shows) {
+            AtMake::AsBefore => {
+                release(fill.ready());
+                return false;
+            }
+            AtMake::Hold { null } => null,
+        };
+        if null && shown != 0 {
+            // (Ends a hold of the slot's too: put back below.)
+            self.unmake(made, index, crate::popout::Cause::WriteOther);
+        } else if null {
+            null_for(view, self.cpu(index));
+            self.keep(index, None);
+        }
+        let shown = made[index as usize];
+        let mut holds = self.holds.lock().unwrap_or_else(|e| e.into_inner());
+        if holds.hold(index, key, handle, frame, shown, copy) {
+            count(HELD, 1);
+            #[cfg(feature = "diagnostics")]
+            crate::capture::op(0, || {
+                format!("show after: slot {index} held back, its texture's host copy at {fill:?} (made once its upload has run)")
+            });
+        }
+        self.holding.store(holds.len(), Relaxed);
+        crate::show_after::holding(holds.len());
+        true
+    }
+
+    /// `VICTORY_SHOW_AFTER`, at the start of the pass over textures picked
+    /// by index in `frame` (`crate::show_after::decide`): each held slot
+    /// whose copy's first upload has run is made from its view; one held
+    /// `crate::show_after::MOST_FRAMES` frames with none run is made as
+    /// before; one the title wrote, or that was made or made null since,
+    /// or whose view or copy is gone, is left as it is (one with no copy
+    /// waits in the queue again).
+    pub(crate) fn show_after_finish(&self, frame: u64) {
+        use crate::show_after::{Done, GAVE_UP, Look, Step, count};
+        use std::sync::atomic::Ordering::Relaxed;
+        if self.sampler || self.holding.load(Relaxed) == 0 {
+            return;
+        }
+        let mut requeue = Vec::new();
+        {
+            let mut made = self.made.lock().unwrap_or_else(|e| e.into_inner());
+            let mut holds = self.holds.lock().unwrap_or_else(|e| e.into_inner());
+            let done = holds.finish(frame, |index, hold| {
+                // SAFETY: the handle is a descriptor slot in title memory.
+                let [tag, i, generation] = unsafe { (hold.handle as *const [u32; 3]).read_unaligned() };
+                let as_held = tag == VIEW_TAG
+                    && u64::from(generation) << 32 | u64::from(i) == hold.key
+                    && made.get(index as usize).is_some_and(|&shown| shown == hold.shown);
+                // The copy the view names now (nothing is made by the
+                // asking, nor counted as a use: [`title_copy`]).
+                let view = as_held.then(|| view_at(hold.key as u32, (hold.key >> 32) as u32)).flatten();
+                let copy = view.as_ref().and_then(|view| title_copy(view, false));
+                Look { as_held, view: view.is_some(), copy: copy.map(|(texture, copy)| (fill_of(texture, &copy), copy)) }
+            });
+            for Done { index, hold, step, no_copy } in done {
+                match step {
+                    Step::Wait => {}
+                    Step::End => {
+                        count(crate::show_after::ENDED, 1);
+                        if no_copy {
+                            requeue.push(index);
+                        }
+                    }
+                    Step::Show | Step::GiveUp => {
+                        let before = made[index as usize];
+                        if self.remake(&mut made, index, hold.key) {
+                            if step == Step::Show {
+                                crate::show_after::shown(frame.saturating_sub(hold.since));
+                            } else {
+                                count(GAVE_UP, 1);
+                            }
+                            #[cfg(feature = "diagnostics")]
+                            crate::capture::op(0, || {
+                                let why = if step == Step::Show { "its upload has run" } else { "no upload run, as before" };
+                                format!("show after: slot {index} made from its view ({why})")
+                            });
+                        } else {
+                            // The host makes nothing of the view (its
+                            // `remake` made the slot null): made from the
+                            // record and null, as a making of it leaves it.
+                            count(crate::show_after::ENDED, 1);
+                            made[index as usize] = hold.key;
+                            if self.keep(index, None) && before != 0 {
+                                self.popped(index, before, crate::popout::Cause::MakeFailed);
+                            }
+                        }
+                    }
+                }
+            }
+            self.holding.store(holds.len(), Relaxed);
+            crate::show_after::holding(holds.len());
+        }
+        if !requeue.is_empty() {
+            let mut textures = self.textures.lock().unwrap_or_else(|e| e.into_inner());
+            for index in requeue {
+                textures.written(index, frame, 0, true);
+            }
+        }
+    }
+
     /// Whether host slot `index` shows `buffer`; `None` if it shows no
     /// resource (a buffer view's slot must show the host copy that is
     /// brought up to date for it: `crate::draw::bound_copy`).
@@ -4225,7 +4642,7 @@ macro_rules! once {
 }
 
 /// A view description from its words, with the format as the host has it.
-fn srv_desc(words: &[u32; 10]) -> D3D12_SHADER_RESOURCE_VIEW_DESC {
+pub(crate) fn srv_desc(words: &[u32; 10]) -> D3D12_SHADER_RESOURCE_VIEW_DESC {
     let mut words = *words;
     words[0] = crate::resource::pc_format(words[0]);
     // SAFETY: 40 bytes in the host's layout.
@@ -4236,7 +4653,7 @@ fn srv_desc(words: &[u32; 10]) -> D3D12_SHADER_RESOURCE_VIEW_DESC {
     }
 }
 
-fn uav_desc(words: &[u32; 10]) -> D3D12_UNORDERED_ACCESS_VIEW_DESC {
+pub(crate) fn uav_desc(words: &[u32; 10]) -> D3D12_UNORDERED_ACCESS_VIEW_DESC {
     let mut words = *words;
     words[0] = crate::resource::pc_format(words[0]);
     // SAFETY: 40 bytes in the host's layout.
@@ -5504,6 +5921,92 @@ fn swap_remove(swaps: &mut std::collections::HashMap<u32, Swap>, index: u32) -> 
     Some(swap)
 }
 
+/// `crate::show_after`: the texture `view` is a shader view of (a placed
+/// texture's as the texture's) and its host copy; `make`: made now if it
+/// has none, as [`make`] would. `None` for any other view, and for a
+/// texture with no host copy.
+///
+/// Without `make` the asking changes nothing: the resource of a placed
+/// texture is looked up, never made (`crate::resource::placed_known`, not
+/// [`placed_texture`], which makes it on first use and asks for the
+/// view's level again: `crate::resource::view_from_level`), and the copy
+/// is read without counting as a use of the texture
+/// (`crate::resource::host_copy_seen`). A placed texture no making has
+/// made a resource for has no copy.
+fn title_copy(view: &View, make: bool) -> Option<(usize, std::sync::Arc<crate::resource::HostTexture>)> {
+    let texture = if make {
+        let placed = placed_texture(view);
+        let &View::Shader(texture, _) = placed.as_ref().unwrap_or(view) else {
+            return None;
+        };
+        texture
+    } else {
+        title_texture_seen(view)?
+    };
+    let this = texture as crate::object::This;
+    if crate::resource::buffer_bytes(this).is_some() {
+        return None;
+    }
+    let copy = if make { crate::resource::host_copy(this) } else { crate::resource::host_copy_seen(this) }?;
+    Some((texture, copy))
+}
+
+/// [`title_copy`]'s texture without `make`: the one a shader view names,
+/// or the one already made for the memory of a placed texture's shader
+/// view. Makes nothing and asks for nothing.
+fn title_texture_seen(view: &View) -> Option<usize> {
+    const BUFFER: u32 = 1;
+    match view {
+        View::Shader(texture, _) => Some(*texture),
+        View::Placed(false, resource, desc) if resource[0] != BUFFER => {
+            let address = u64::from(desc[10]) | u64::from(desc[11]) << 32;
+            crate::resource::placed_known(address, resource).map(|t| t as usize)
+        }
+        _ => None,
+    }
+}
+
+/// `crate::show_after`: what `copy`, title texture `texture`'s host copy,
+/// holds now. The host's own contents: a copy the host renders to or
+/// writes, one a copy on the card filled, and one filled on the card from
+/// the texture whose memory it is placed in (`crate::texture::alias`).
+fn fill_of(texture: usize, copy: &crate::resource::HostTexture) -> crate::show_after::Fill {
+    let first = copy.first_upload.load(std::sync::atomic::Ordering::Relaxed);
+    let finished = crate::host::finished();
+    // Most copies: uploaded long ago.
+    if first != 0 && first <= finished {
+        return crate::show_after::Fill::Run;
+    }
+    let host_own = !crate::texture::title_written(&copy.texture)
+        || crate::texture::host_wrote(texture)
+        || crate::resource::aliased(texture as crate::object::This);
+    crate::show_after::fill(host_own, first, finished)
+}
+
+/// `crate::show_after`: a title slot was made from `view`; counted by what
+/// its texture's host copy holds. Only where makings are counted
+/// (`crate::show_after::counting`: the rule on, or a diagnostics build),
+/// and a count alone: nothing is made, asked for or marked used.
+fn show_after_made(view: &View) {
+    if !crate::show_after::counting() {
+        return;
+    }
+    if let Some((texture, copy)) = title_copy(view, false) {
+        let fill = fill_of(texture, &copy);
+        // The host's own because a copy on the card filled it: so from the
+        // submission that commits the fill, run or not, and neither held
+        // nor counted below (`crate::show_after::CARD_FILLED`).
+        if fill == crate::show_after::Fill::Own
+            && crate::filled::on()
+            && crate::texture::title_written(&copy.texture)
+            && crate::filled::contains(texture)
+        {
+            crate::show_after::count(crate::show_after::CARD_FILLED, 1);
+        }
+        crate::show_after::made(fill, crate::show_after::in_place_now());
+    }
+}
+
 /// Whether `view` is a placed texture view whose texture has a host copy
 /// a title write may show at once (`crate::resource::copy_shows`).
 fn placed_copy_shows(view: &View) -> bool {
@@ -5761,6 +6264,38 @@ mod tests {
         assert!(!shows_record(made, [VIEW_TAG, 42, 7]));
         assert!(!shows_record(made, [VIEW_TAG ^ 1, 41, 7]));
         assert!(!shows_record(0, [VIEW_TAG, 0, 0]));
+    }
+
+    /// `crate::show_after`'s count of a making looks, and makes nothing: a
+    /// view of a texture placed in memory no making has made a resource
+    /// for has no copy to count, and none is made for the asking (the
+    /// making itself makes it, through `placed_texture`); views that are
+    /// no shader view of a texture are not looked at. Fails with
+    /// `placed_texture` asked for the count, which makes the resource on
+    /// first use.
+    #[test]
+    fn counting_a_making_makes_no_texture() {
+        let mut texture = [0u32; 14];
+        texture[0] = 3;
+        let mut desc = [0u32; 16];
+        // An address nothing in a test places a texture at.
+        let address = 0x5A5A_0000_F1F0_0000u64;
+        (desc[10], desc[11]) = (address as u32, (address >> 32) as u32);
+        let view = View::Placed(false, texture, desc);
+        assert_eq!(title_texture_seen(&view), None);
+        assert!(title_copy(&view, false).is_none());
+        show_after_made(&view);
+        assert!(crate::resource::placed_known(address, &texture).is_none());
+        // Unordered access, buffers, constants, samplers: none.
+        let mut buffer = texture;
+        buffer[0] = 1;
+        assert_eq!(title_texture_seen(&View::Placed(true, texture, desc)), None);
+        assert_eq!(title_texture_seen(&View::Placed(false, buffer, desc)), None);
+        assert_eq!(title_texture_seen(&View::Constant(0x1000, 256)), None);
+        assert_eq!(title_texture_seen(&View::Sampler([0; 13])), None);
+        assert_eq!(title_texture_seen(&View::Unordered(0x40, 0, None)), None);
+        // A shader view names its texture.
+        assert_eq!(title_texture_seen(&View::Shader(0x40, None)), Some(0x40));
     }
 
     /// `VICTORY_GEO_CHECK`: buffer views of memory waiting for a pass are

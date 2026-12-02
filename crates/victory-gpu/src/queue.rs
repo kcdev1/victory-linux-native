@@ -1448,6 +1448,10 @@ pub(crate) extern "win64" fn present(
     // shortcut: what a queue still holds at a present runs now, whatever
     // its fence: a wait is not kept across frames.
     release_held(forces());
+    // A sighting asked for by key (`crate::sighting`, F9) is armed before
+    // the count moves, so the frame after this one is listed from its
+    // first operation; one atomic load when no key was pressed.
+    crate::sighting::presenting(FRAMES.load(Ordering::Relaxed) + 1);
     let frame = FRAMES.fetch_add(1, Ordering::Relaxed) + 1;
     if frame.is_power_of_two() {
         let (draws, dispatches) = crate::list::take_counts();
@@ -1484,7 +1488,7 @@ pub(crate) extern "win64" fn present(
     {
         crate::stale_probe::presented(frame);
         crate::capture::frame_drew(frame, crate::draw::drawn());
-        if crate::capture::listed(frame) {
+        if crate::capture::listed(frame) || crate::sighting::dumping(frame) {
             crate::capture::dump_targets(frame);
         }
         crate::capture::dump_after(frame);

@@ -20,8 +20,18 @@
 #[cfg(not(windows))]
 extern crate victory_windows as windows;
 
+// Switches changed while the title runs, a phase after the other (`VICTORY_AB`).
+mod ab;
+mod air_cap;
 mod ambient;
 mod cache_rooms;
+mod cube_arrays;
+// NaN tests by the bits (`VICTORY_NAN_EXACT=1`): the startup line, the
+// present pass's guard, the counters.
+mod nan_exact;
+// Glass that marches for its reflections on screen (`VICTORY_GLASS_SSR=1`,
+// a patch of the title's code): the startup line and the counters.
+mod glass_ssr;
 mod bound_slots;
 // Card time stamps at our sends (`VICTORY_CARD_STAMPS=1`, diagnostics).
 mod card_stamp;
@@ -30,6 +40,12 @@ mod capture;
 pub mod console;
 #[cfg(feature = "diagnostics")]
 mod copystat;
+// Refreshes that cross a flight's writes through another copy, mended
+// on the card (`VICTORY_CROSS_COPY=1`), and the finder of the count below.
+mod cross_copy;
+// Refreshes that cross a flight's writes through another copy, counted.
+#[cfg(feature = "diagnostics")]
+mod crossing;
 pub mod descriptor;
 pub mod device;
 mod draw;
@@ -43,6 +59,8 @@ mod fps_overlay;
 #[cfg(feature = "diagnostics")]
 mod geo_lag;
 pub mod frame;
+mod gpu_write;
+mod guards;
 mod host;
 pub mod host_rt;
 #[cfg(feature = "diagnostics")]
@@ -72,6 +90,7 @@ mod relook;
 pub mod replay;
 pub mod resource;
 mod room;
+mod same;
 pub mod root;
 mod sampler;
 pub mod shader_cache;
@@ -82,6 +101,15 @@ mod ped_watch;
 mod pick_fresh;
 mod popout;
 mod shadow;
+// The copies' byte loops, 32 bytes at a time on AVX2 (`VICTORY_SCALAR=1`: the scalar loops).
+mod simd;
+mod show_after;
+// Pictures in every build: the readback copy and the PNG container.
+mod shot;
+// The capture key (F9; `VICTORY_SIGHTING=0` leaves it out): its keys come
+// from victory-hle's `gameinput`.
+pub mod sighting;
+mod preskin;
 pub mod signature;
 mod slot_now;
 #[cfg(feature = "diagnostics")]

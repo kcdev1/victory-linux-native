@@ -123,6 +123,30 @@
 //! held as above (the title's own screen-space pass reads the same image).
 //! With `VICTORY_AMBIENT_SKY` too, the sky dome's light is set only while
 //! there is no estimate.
+//!
+//! `VICTORY_AMBIENT_GI_FOLLOW=on|<gain>,<most>` (off by default, [`follow`];
+//! needs `VICTORY_AMBIENT_GI`) lets the estimate's level follow the picture
+//! too: the estimate above keeps every region within 0.5 to 1.5 times one
+//! constant, which was chosen in a room, so the shade of a sunlit street is
+//! 20 to 60 times darker than the sun where the real game's is a third to a
+//! fifth of it (the diner's view of the shop front, 2026-12-01: the
+//! `GET CASH NOW` banner and the signs under the canopy are drawn, their
+//! colour is in the G-buffer, the sun's shadow on them is as in the real
+//! game, and the only light they get is this one: 0.88 beside a wall the
+//! sun lights to 16). With it each region's light is raised to `gain`
+//! times the mean colour of the previous frame in the region and the eight
+//! around it (what those surfaces bounce onto it), held to `most` times
+//! the constant (0.5 and 8 with `on`), and is never less than the estimate
+//! without it: `victory_shader::emit::ours::gi_regions_follow`, the gather
+//! pass's second form. Every sunlit street's shade and every room beside a
+//! bright window is its class; a dim room keeps the light it had. Counted
+//! on a line every 5 s ([`follow_line`]). That the level too can be taken
+//! from what the visible surfaces send out, bright regions lighting only
+//! what is near them and nothing made darker, is ReVIctory's `ambient.rs`
+//! (925ac0a); written afresh here. The history is taken to be in
+//! the light's own units, as at the shop front; were the title to scale
+//! its lit colour differently from scene to scene, the gain would move
+//! with that.
 //! shortcut: the same light everywhere, from every direction, with no
 //! occlusion of its own (with `VICTORY_AMBIENT_GI`, per screen region, from
 //! every direction); gone once rays run.
@@ -487,6 +511,20 @@ fn pick(resolve: bool, hash: &str, main: Option<f32>, also: &[Also]) -> Vec<(u32
         }
     }
     targets
+}
+
+/// The level (Rec. 709) of the constant light, by which `crate::air_cap`
+/// measures its caps: `VICTORY_AMBIENT`'s level times the tint, or the
+/// default's where that is `off` or 0 (a cap of no light would black the
+/// volumes out).
+pub(crate) fn constant_level() -> f32 {
+    level_of(level())
+}
+
+/// [`constant_level`] for `level` as [`level`] gives it.
+fn level_of(level: Option<f32>) -> f32 {
+    let level = level.filter(|l| *l > 0.0).unwrap_or(DEFAULT);
+    TINT.iter().zip(victory_shader::emit::ours::AMBIENT_LUMA).map(|(t, w)| t * level * w).sum()
 }
 
 /// The largest value R9G9B9E5 holds: 511/512 * 2^16.
@@ -974,6 +1012,81 @@ pub(crate) fn gi() -> bool {
     })
 }
 
+/// The gain and the most (times the constant light) when
+/// `VICTORY_AMBIENT_GI_FOLLOW` is `on`: half of what the surfaces near a
+/// region sent out, up to 8 times the constant (4.8 at the default level:
+/// under a third of a wall the sun lights to 16).
+const FOLLOW_DEFAULT: (f32, f32) = (0.5, 8.0);
+
+/// `VICTORY_AMBIENT_GI_FOLLOW`'s value: `None` for off (unset, empty, `0`
+/// or `off`), the defaults for `1` or `on`, else `<gain>,<most>`: both
+/// finite and above 0, the most at least the estimate's own cap; `Err` for
+/// anything else (to be logged; off then).
+fn parse_follow(value: Option<&str>) -> Result<Option<(f32, f32)>, String> {
+    let Some(value) = value.map(str::trim).filter(|v| !v.is_empty()) else {
+        return Ok(None);
+    };
+    if value == "0" || value.eq_ignore_ascii_case("off") {
+        return Ok(None);
+    }
+    if value == "1" || value.eq_ignore_ascii_case("on") {
+        return Ok(Some(FOLLOW_DEFAULT));
+    }
+    let number = |part: &str| part.trim().parse::<f32>().ok().filter(|v| v.is_finite() && *v > 0.0);
+    match value.split_once(',').map(|(gain, most)| (number(gain), number(most))) {
+        Some((Some(gain), Some(most))) if most >= victory_shader::emit::ours::GI_CAP => Ok(Some((gain, most))),
+        _ => Err(value.to_owned()),
+    }
+}
+
+/// With the bounce estimate on: the gain and the most of the light that
+/// follows the picture (`VICTORY_AMBIENT_GI_FOLLOW`, off by default), read
+/// once; `None` if off, and without `VICTORY_AMBIENT_GI` (said once).
+pub(crate) fn follow() -> Option<(f32, f32)> {
+    static FOLLOW: OnceLock<Option<(f32, f32)>> = OnceLock::new();
+    *FOLLOW.get_or_init(|| {
+        let set = std::env::var("VICTORY_AMBIENT_GI_FOLLOW").ok();
+        let asked = parse_follow(set.as_deref()).unwrap_or_else(|bad| {
+            tracing::warn!(value = %bad, "VICTORY_AMBIENT_GI_FOLLOW is not on, off or <gain>,<most> (the most 1.5 or more): off");
+            None
+        });
+        let (gain, most) = asked?;
+        if !gi() {
+            tracing::warn!("VICTORY_AMBIENT_GI_FOLLOW needs the bounce estimate (VICTORY_AMBIENT_GI=1): off");
+            return None;
+        }
+        tracing::info!(
+            gain,
+            most,
+            "ambient bounce: each region's light is raised to the gain times the previous frame's colour near it, held \
+             to the most times the constant light (VICTORY_AMBIENT_GI_FOLLOW)"
+        );
+        Some((gain, most))
+    })
+}
+
+/// Estimates recorded with the follow form of the gather: since the last
+/// line, and since the start; and those the rule was asked for but the
+/// plain gather ran (the follow pass was not made).
+static FOLLOWED: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+/// The follow rule's line, every 5 s while the switch is set (`None`
+/// else): that its pass ran, and how often.
+pub(crate) fn follow_line() -> Option<String> {
+    let (gain, most) = follow()?;
+    let window = FOLLOWED[0].swap(0, Ordering::Relaxed);
+    Some(follow_text(gain, most, [window, FOLLOWED[1].load(Ordering::Relaxed), FOLLOWED[2].load(Ordering::Relaxed)]))
+}
+
+/// [`follow_line`]'s text from the counters.
+fn follow_text(gain: f32, most: f32, counts: [u64; 3]) -> String {
+    format!(
+        "ambient bounce follows the picture (VICTORY_AMBIENT_GI_FOLLOW={gain},{most}): estimates raised to the light \
+         near each region in 5 s {}, since the start {}; estimates without it, its pass not made, {}",
+        counts[0], counts[1], counts[2]
+    )
+}
+
 /// Whether shader container `bytes` is the program [`BOUNCE`] names, while
 /// the bounce estimate is on (else never: no name is looked for).
 pub(crate) fn keeps_bounce(bytes: &[u8]) -> bool {
@@ -1103,6 +1216,8 @@ const GI_SLOTS: u32 = 64;
 struct Gi {
     root: ID3D12RootSignature,
     gather: OnceLock<Option<ID3D12PipelineState>>,
+    /// The gather with `VICTORY_AMBIENT_GI_FOLLOW`.
+    gather_follow: OnceLock<Option<ID3D12PipelineState>>,
     apply: OnceLock<Option<ID3D12PipelineState>>,
     views: ID3D12DescriptorHeap,
     regions: ID3D12Resource,
@@ -1169,6 +1284,7 @@ fn make_gi(host: &crate::host::Host) -> windows::core::Result<Gi> {
         Ok(Gi {
             root,
             gather: OnceLock::new(),
+            gather_follow: OnceLock::new(),
             apply: OnceLock::new(),
             views: device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
                 Type: kind,
@@ -1188,12 +1304,31 @@ impl Gi {
     /// host refuses it (logged).
     fn pipeline(&self, device: &ID3D12Device, apply: bool) -> Option<&ID3D12PipelineState> {
         let cell = if apply { &self.apply } else { &self.gather };
+        let code = if apply {
+            victory_shader::emit::ours::ambient_gi_apply_cs
+        } else {
+            victory_shader::emit::ours::ambient_gi_gather_cs
+        };
+        self.made(device, cell, code, Some(apply))
+    }
+
+    /// The gather pass of `VICTORY_AMBIENT_GI_FOLLOW`; `None` if the host
+    /// refuses it (logged): the plain gather runs then.
+    fn follow_pipeline(&self, device: &ID3D12Device) -> Option<&ID3D12PipelineState> {
+        self.made(device, &self.gather_follow, victory_shader::emit::ours::ambient_gi_gather_follow_cs, None)
+    }
+
+    /// The pipeline of `cell`, made from `code` when first asked for;
+    /// `apply` as [`Gi::pipeline`]'s, `None` for the follow gather.
+    fn made<'a>(
+        &self,
+        device: &ID3D12Device,
+        cell: &'a OnceLock<Option<ID3D12PipelineState>>,
+        code: fn() -> Vec<u8>,
+        apply: Option<bool>,
+    ) -> Option<&'a ID3D12PipelineState> {
         cell.get_or_init(|| {
-            let code = if apply {
-                victory_shader::emit::ours::ambient_gi_apply_cs()
-            } else {
-                victory_shader::emit::ours::ambient_gi_gather_cs()
-            };
+            let code = code();
             // SAFETY: the description points at live data and never
             // releases its pointer.
             unsafe {
@@ -1206,7 +1341,13 @@ impl Gi {
                     ..Default::default()
                 })
             }
-            .inspect_err(|e| tracing::warn!(apply, error = %e, "an ambient bounce pass is not made"))
+            .inspect_err(|e| match apply {
+                Some(apply) => tracing::warn!(apply, error = %e, "an ambient bounce pass is not made"),
+                None => tracing::warn!(
+                    error = %e,
+                    "the ambient bounce's follow gather is not made (VICTORY_AMBIENT_GI_FOLLOW): the plain gather runs"
+                ),
+            })
             .ok()
         })
         .as_ref()
@@ -1241,6 +1382,9 @@ fn run_gi(list: &HostList, light: This, level: f32, history: &std::sync::Arc<cra
         grey(3);
         return false;
     };
+    // With `VICTORY_AMBIENT_GI_FOLLOW`: the gather's follow form and its
+    // two constants; the plain gather if the host refused that form.
+    let followed = follow().and_then(|rule| Some((rule, gi.follow_pipeline(&host.device)?)));
     // SAFETY: live resources.
     let (d, h) = unsafe { (texture.GetDesc(), history.texture.GetDesc()) };
     if d.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D
@@ -1267,10 +1411,25 @@ fn run_gi(list: &HostList, light: This, level: f32, history: &std::sync::Arc<cra
         );
     }
     bounce_line();
+    if follow().is_some() {
+        match followed {
+            Some(_) => {
+                FOLLOWED[0].fetch_add(1, Ordering::Relaxed);
+                FOLLOWED[1].fetch_add(1, Ordering::Relaxed);
+            }
+            None => {
+                FOLLOWED[2].fetch_add(1, Ordering::Relaxed);
+            }
+        }
+    }
     #[cfg(feature = "diagnostics")]
     list.note_op(|| {
+        let follows = match followed {
+            Some(((gain, most), _)) => format!(", raised to {gain} of the colour near, at most {most} of the level"),
+            None => String::new(),
+        };
         format!(
-            "ambient bounce level {level} from {from_w}x{from_h} f{} into {:#x} {width}x{height}",
+            "ambient bounce level {level} from {from_w}x{from_h} f{} into {:#x} {width}x{height}{follows}",
             h.Format.0, light as usize
         )
     });
@@ -1282,8 +1441,12 @@ fn run_gi(list: &HostList, light: This, level: f32, history: &std::sync::Arc<cra
     list.settle(history, NON_PIXEL_SHADER_RESOURCE);
     let slot = gi.next.fetch_add(1, Ordering::Relaxed) % GI_SLOTS;
     let [r, g, b] = TINT.map(|t| (t * level).to_bits());
+    let (gather, [gain, most]) = match followed {
+        Some(((gain, most), pass)) => (pass, [gain.to_bits(), most.to_bits()]),
+        None => (gather, [0, 0]),
+    };
     let gather_constants: [u32; victory_shader::emit::ours::GI_DWORDS as usize] =
-        [slot * 2, from_w, from_h, 0, r, g, b, 0];
+        [slot * 2, from_w, from_h, gain, r, g, b, most];
     let apply_constants: [u32; victory_shader::emit::ours::GI_DWORDS as usize] =
         [slot * 2 + 1, width, height, 0, 0, 0, 0, 0];
     let l = &list.list;
@@ -1443,6 +1606,15 @@ mod tests {
                 assert!(back.iter().copied().fold(0.0, f32::max) >= 255.0 * step, "{c:?}");
             }
         }
+    }
+
+    #[test]
+    fn the_constant_light_s_level() {
+        // The default: 0.6 times the tint's level (0.9814).
+        assert!((level_of(Some(DEFAULT)) - 0.5888).abs() < 1e-4);
+        assert_eq!(level_of(None), level_of(Some(DEFAULT)));
+        assert_eq!(level_of(Some(0.0)), level_of(Some(DEFAULT)));
+        assert!((level_of(Some(1.2)) - 2.0 * level_of(Some(0.6))).abs() < 1e-6);
     }
 
     #[test]
@@ -1678,6 +1850,43 @@ mod tests {
         let gi = make_gi(host).expect("the bounce passes' root signature, heap and buffer");
         assert!(gi.pipeline(&host.device, false).is_some());
         assert!(gi.pipeline(&host.device, true).is_some());
+    }
+
+    #[test]
+    fn follow_from_the_variable() {
+        for off in [None, Some(""), Some(" "), Some("0"), Some("off"), Some("OFF")] {
+            assert_eq!(parse_follow(off), Ok(None), "{off:?}");
+        }
+        assert_eq!(parse_follow(Some("1")), Ok(Some(FOLLOW_DEFAULT)));
+        assert_eq!(parse_follow(Some(" On ")), Ok(Some((0.5, 8.0))));
+        assert_eq!(parse_follow(Some("1,6")), Ok(Some((1.0, 6.0))));
+        assert_eq!(parse_follow(Some(" 0.25 , 1.5 ")), Ok(Some((0.25, 1.5))));
+        // One number alone, a most under the estimate's own cap, no gain,
+        // or no number: refused.
+        for bad in ["0.5", "2", "0.5,1.4", "0,8", "-1,8", "0.5,inf", "nan,8", "0.5,8,2", "yes"] {
+            assert_eq!(parse_follow(Some(bad)), Err(bad.to_owned()), "{bad}");
+        }
+    }
+
+    #[test]
+    fn the_follow_line_says_what_ran() {
+        assert_eq!(
+            follow_text(0.5, 8.0, [31, 912, 0]),
+            "ambient bounce follows the picture (VICTORY_AMBIENT_GI_FOLLOW=0.5,8): estimates raised to the light near \
+             each region in 5 s 31, since the start 912; estimates without it, its pass not made, 0"
+        );
+    }
+
+    /// The follow gather too is taken by the host (Linux, with a host GPU;
+    /// else skipped).
+    #[cfg(not(windows))]
+    #[test]
+    fn the_follow_gather_builds() {
+        let Some(host) = host() else {
+            return;
+        };
+        let gi = make_gi(host).expect("the bounce passes' root signature, heap and buffer");
+        assert!(gi.follow_pipeline(&host.device).is_some());
     }
 
     #[test]

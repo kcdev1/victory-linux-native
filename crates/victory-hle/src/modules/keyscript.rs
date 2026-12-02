@@ -14,7 +14,9 @@
 //!
 //! A key is a letter, a digit, or `Enter`, `Esc`, `Tab`, `Back`, `Up`,
 //! `Down`, `Left`, `Right` (the stand-in pad's table maps them to buttons),
-//! or `F1` (the settings menu, `victory_gpu::menu`).
+//! or `F1` (the settings menu, `victory_gpu::menu`), or `F9` and `F10` (the
+//! capture keys, `victory_gpu::sighting`: `frame=200:F9` saves the picture
+//! of frame 200 or the one after and lists the frame after that).
 //! Each press is logged with its frame, so a run's log shows when the title
 //! got it. Example, A from frame 120 every second until the title opens the
 //! pack it loads once the account picker is answered:
@@ -115,6 +117,10 @@ fn key(name: &str) -> Option<u8> {
         "Right" => 0x27,
         // The settings menu (`victory_gpu::menu`).
         "F1" => 0x70,
+        // The capture keys (`victory_gpu::sighting`): a picture; a picture
+        // and the next frame's targets.
+        "F9" => 0x78,
+        "F10" => 0x79,
         k if k.len() == 1 && k.as_bytes()[0].is_ascii_alphanumeric() => {
             k.as_bytes()[0].to_ascii_uppercase()
         }
@@ -410,5 +416,13 @@ mod tests {
         assert!(rejected.is_empty());
         assert_eq!(entries.iter().map(|e| e.key).collect::<Vec<_>>(), [0x70, 0x28, 0x27, 0x1B]);
         assert_eq!(key("F2"), None);
+    }
+
+    #[test]
+    fn f9_and_f10_ask_for_sightings() {
+        let (entries, rejected) = parse("frame=200:F9,frame=400:F10");
+        assert!(rejected.is_empty());
+        assert_eq!(entries.iter().map(|e| e.key).collect::<Vec<_>>(), [0x78, 0x79]);
+        assert_eq!(key("F11"), None);
     }
 }

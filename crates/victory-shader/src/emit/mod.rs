@@ -100,7 +100,17 @@ mod rect;
 mod sampler;
 mod shader;
 #[cfg(test)]
+mod hosted_normal_tests;
+#[cfg(test)]
+mod reflect_alpha_tests;
+#[cfg(test)]
+mod splice_rays_tests;
+#[cfg(test)]
 mod splice_tests;
+#[cfg(test)]
+mod splice_sun_tests;
+#[cfg(test)]
+mod splice_walks_tests;
 mod threading;
 pub mod validator;
 #[cfg(test)]
@@ -124,7 +134,8 @@ pub use lower::{d16_view_kind_on, host_max_wave, set_host_max_wave};
 pub use rect::rect_list_gs;
 pub use shader::{
     HOST_TLAS_VIEWS, MEMORY_FAULTS, MEMORY_PAGES, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEMORY,
-    SLOT_STRIDES, SLOT_TLAS, USER_HOST_TLAS, SLOT_HITS, HITS_DWORDS, HITS_COUNTS,
+    SLOT_STRIDES, SLOT_TLAS, SLOT_GEORECORD, GEORECORD_VIEWS, USER_HOST_TLAS, SLOT_HITS, HITS_DWORDS, HITS_COUNTS,
+    HITS_VIEWS, REFLECT_SECOND_MAIN,
     SLOT_STRIDES_COUNT, SLOT_VIEW_KINDS, USER_DATA_SPACE, USER_DEPTH_FAIL, USER_DEPTH_FAIL_WAVE, USER_DEPTH_VIEW,
     USER_MEMORY_BASE,
     USER_VIEW_ADDRESS, USER_VIEW_BIAS, set_view_heap_limit, view_heap_limit, DYNAMIC_VIEWS, DYNAMIC_VIEW_BASE, ViewLayout, set_view_remap,
@@ -375,7 +386,12 @@ fn translate_named(container: &[u8], patches: &[crate::native::CodePatch]) -> Re
     let res = resource::track(&p, &native.layout, native.stage, st.as_ref().ok())?;
     let io = io::raise(&p, &native)?;
     let st = st?;
-    emit(&c, &native, &p, &st, &io, &res)
+    let done = emit(&c, &native, &p, &st, &io, &res);
+    // `VICTORY_NAN_EXACT`: what the rule covered, for the host's counters.
+    if done.is_ok() && crate::nan_exact::on() {
+        crate::nan_exact::translated(&p);
+    }
+    done
 }
 
 /// Emits a program whose earlier stages already ran.
@@ -942,7 +958,7 @@ fn emit_program(
         }
         _ => 0,
     };
-    let l = lower::lower(&lower::Parts {
+    let parts = lower::Parts {
         native,
         p,
         st,
@@ -952,7 +968,18 @@ fn emit_program(
         outputs,
         prims,
         mesh_stride,
-    })?;
+    };
+    // `VICTORY_CUBE_ARRAYS`: with what the console compiler noted of the
+    // program's descriptor loads (`crate::cube_arrays`).
+    let l = if crate::cube_arrays::on() {
+        let notes = c
+            .part(FourCC::DXIL)
+            .map(|d| crate::cube_arrays::notes_of(d.data, native.stage))
+            .unwrap_or_default();
+        crate::cube_arrays::with_notes(notes, || lower::lower(&parts))
+    } else {
+        lower::lower(&parts)
+    }?;
     let wave_size = l.wave_size;
     let shader = HostShader {
         stage: native.stage,
@@ -2567,6 +2594,28 @@ mod depth_guard_tests {
         assert_eq!(atomic.len(), 1, "{:?}", l.ops);
         assert!(![entry, read, start].contains(&atomic[0]), "{atomic:?}");
         validate(&translated(0x1450));
+    }
+
+    /// `VICTORY_NAN_EXACT=1`: the depth test's "both are numbers" is told
+    /// by the two depths' bits, not by an ordered compare; without the
+    /// switch as before.
+    #[test]
+    fn the_depth_test_tells_a_nan_by_its_bits_with_the_switch() {
+        use super::bitcode::pred;
+        let cmps = |on: bool| {
+            crate::nan_exact::TEST_ON.set(Some(on));
+            let l = lowered(0x1450);
+            crate::nan_exact::TEST_ON.set(None);
+            let ordered = l.cmps.iter().filter(|&&p| p == pred::ORD).count();
+            let above = l.cmps.iter().filter(|&&p| p == pred::IUGT).count();
+            (ordered, above, l.dxil)
+        };
+        let ((off_ordered, off_above, off), (on_ordered, on_above, on)) = (cmps(false), cmps(true));
+        assert_eq!((off_ordered, on_ordered), (1, 0));
+        assert_eq!(on_above, off_above + 2);
+        assert_ne!(on, off);
+        // Unset is off.
+        assert_eq!(lowered(0x1450).dxil, off);
     }
 
     /// A program whose written value counts lanes across the wave reads

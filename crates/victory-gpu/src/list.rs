@@ -172,6 +172,18 @@ pub(crate) fn host_list<'a>(this: This) -> Option<&'a crate::host::HostList> {
     unsafe { (*this.cast::<List>()).host.as_ref() }
 }
 
+/// A pass of ours set its compute root signature and pipeline on the host
+/// list of `this` (`crate::host_rt`'s card indices pass, between the
+/// title's commands): the title's are set again by its next dispatch.
+pub(crate) fn ours_compute_set(this: This) {
+    if this.is_null() {
+        return;
+    }
+    // SAFETY: the title passes one of our lists.
+    let state = unsafe { &(*this.cast::<List>()).state };
+    state.lock().unwrap_or_else(|e| e.into_inner()).ours_compute_set();
+}
+
 /// The host side of a submitted list, taken from it: a queue that waits
 /// for a fence runs it later, and the title may reset the list meanwhile.
 /// With it go the upload memory and the dynamic descriptor slots its
@@ -681,6 +693,14 @@ fn host_barrier(list: &crate::host::HostList, b: &Barrier) -> Option<Barrier> {
                 // A depth texture's unordered access is its colour twin's
                 // (the host gives the depth texture none): the barrier is
                 // on the texture shaders write.
+                // shortcut: one barrier, on the twin; none on the depth
+                // texture's own planes, which a shader may read while the
+                // twin is written. No difference under vkd3d-proton, where
+                // an unordered access barrier is one memory barrier for
+                // every resource whichever it names (libs/vkd3d/command.c,
+                // the UAV case of ResourceBarrier). A D3D12 runtime that
+                // acts on the resource named (native Windows) would need a
+                // second barrier here: to do for that release.
                 match crate::resource::twin_resource(b.first) {
                     Some(twin) => twin.as_raw().cast_const().cast(),
                     None => host(b.first)?,

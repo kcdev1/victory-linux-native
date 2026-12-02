@@ -371,6 +371,19 @@ pub(crate) struct Twin {
     pub(crate) plane: Option<std::sync::Arc<HostTexture>>,
 }
 
+/// For `VICTORY_RETIRE_LAG`'s bound (`crate::host::retire`).
+impl crate::host::CardBytes for std::sync::Arc<HostTexture> {
+    fn card_bytes(&self) -> u64 {
+        self.bytes
+    }
+}
+
+impl crate::host::CardBytes for std::sync::Arc<Twin> {
+    fn card_bytes(&self) -> u64 {
+        self.colour.bytes + self.plane.as_ref().map_or(0, |plane| plane.bytes)
+    }
+}
+
 impl Drop for Twin {
     fn drop(&mut self) {
         TWINS[0].fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
@@ -1194,6 +1207,13 @@ pub(crate) struct HostTexture {
     /// first submission with an upload into it (0: none yet). A slot the
     /// title writes with a view of it shows it at once from then on.
     pub(crate) first_fill: std::sync::atomic::AtomicU64,
+    /// The same number, noted whichever of those rules is on, where
+    /// `crate::show_after` reads it (`crate::show_after::counting`: its
+    /// rule on, or a diagnostics build; else it stays 0): a slot made from
+    /// the copy before that submission has run shows what nothing was
+    /// uploaded into. Apart from `first_fill`, which the stand-in and swap
+    /// rules decide by.
+    pub(crate) first_upload: std::sync::atomic::AtomicU64,
     /// `VICTORY_TEXTURE_STANDIN`: the print of the start of its title
     /// memory (`crate::standin::head_print`) when the last upload into it
     /// went to a submission (0: none noted).
@@ -1204,6 +1224,16 @@ pub(crate) struct HostTexture {
     /// none, or a subresource holds what a copy on the card wrote). Apart
     /// from `print`, which shows a copy at the title's write by itself.
     pub(crate) source: std::sync::atomic::AtomicU64,
+    /// The title memory its last upload of every subresource was made from
+    /// (`crate::same`): what an upload of the same bytes would change
+    /// nothing of. Noted only with `VICTORY_TEXTURE_SAME` or
+    /// `VICTORY_TEXTURE_COUNTS` (`crate::same::noting`); else nothing, for
+    /// good.
+    holds: std::sync::Mutex<crate::same::Held>,
+    /// The uploads into it recorded on lists not reset yet (counted with
+    /// `VICTORY_TEXTURE_SAME` only): none is left out against what it
+    /// holds while there is one.
+    pub(crate) pending: crate::same::Pending,
 }
 
 /// What a title texture has on the host: its host copy and, for a depth
@@ -1381,7 +1411,8 @@ fn alias_found(
 /// reference to it: one taken and given back while the caller holds a
 /// texture's `made` lock could be the target's last, whose `Drop` takes the
 /// textures' table lock, which the sweep holds while it takes `made` locks.
-fn aliased(this: This) -> bool {
+/// (So too under a heap's slots' lock: `crate::show_after`.)
+pub(crate) fn aliased(this: This) -> bool {
     alias_found(this).is_some()
 }
 
@@ -2153,14 +2184,39 @@ fn replay_drop(this: This) -> Option<u32> {
 /// measured by. (It was a yes or no, `room`.)
 pub(crate) fn room_balance() -> Balance {
     use std::sync::atomic::Ordering::Relaxed;
-    const FLOOR: u64 = 2 << 30;
-    const WITHOUT_BUDGET: u64 = 4 << 30;
     static LIMIT: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
     let limit = *LIMIT.get_or_init(|| {
         let mb = std::env::var("VICTORY_TEXTURE_BUDGET_MB").ok()?;
         mb.trim().parse::<u64>().ok().map(|mb| mb << 20)
     });
     let filled = KINDS[1].load(Relaxed);
+    // The card is asked only where the line is by its use.
+    let memory = || crate::host::host().and_then(|h| h.video_memory()).map(|[budget, used, ..]| (budget, used));
+    // `crate::guards` (`VICTORY_TARGET_RESERVE_MB`, `VICTORY_ROOM_MARGIN_MB`;
+    // unset, the line, the use and the floor as they are given).
+    balance_of(limit, filled, memory, room_percent, crate::guards::queue_line, crate::guards::floor_within)
+}
+
+/// [`room_balance`]'s arithmetic: `limit` the bytes `VICTORY_TEXTURE_BUDGET_MB`
+/// sets, `filled` those of the host copies of textures the title fills,
+/// `memory` the card's budget and use (asked without a limit only),
+/// `percent` the line's share of the budget. `line_of` (budget, line, used)
+/// and `floor_of` (floor, budget, used) are the memory guards'
+/// (`crate::guards::queue_line`, `floor_within`): room kept for textures the
+/// host writes that are not made yet counts as used, the line stops a
+/// margin under the budget, and so does the floor; with no guard on they
+/// give back the line and the use, and the floor. The use the driver tells
+/// is passed on as it is. Pure, for testing.
+fn balance_of(
+    limit: Option<u64>,
+    filled: u64,
+    memory: impl FnOnce() -> Option<(u64, u64)>,
+    percent: impl FnOnce() -> u64,
+    line_of: impl FnOnce(u64, u64, u64) -> (u64, u64),
+    floor_of: impl FnOnce(u64, u64, u64) -> u64,
+) -> Balance {
+    const FLOOR: u64 = 2 << 30;
+    const WITHOUT_BUDGET: u64 = 4 << 30;
     let balance = |line: u64, at: u64, used: Option<u64>| Balance {
         left: line.saturating_sub(at),
         over: at.saturating_sub(line),
@@ -2170,19 +2226,29 @@ pub(crate) fn room_balance() -> Balance {
     if let Some(limit) = limit {
         return balance(limit, filled, None);
     }
-    let video = match crate::host::host().and_then(|h| h.video_memory()) {
-        Some([budget, used, ..]) => balance(budget / 100 * room_percent(), used, Some(used)),
+    let memory = memory();
+    let video = match memory {
+        Some((budget, used)) => {
+            let (line, at) = line_of(budget, budget / 100 * percent(), used);
+            balance(line, at, Some(used))
+        }
         None => balance(WITHOUT_BUDGET, filled, None),
     };
     if filled < FLOOR {
-        // Always up to the floor, whatever the card holds.
-        return Balance { left: video.left.max(FLOOR - filled), over: 0, ..video };
+        // Always up to the floor, whatever the card holds (with
+        // `VICTORY_ROOM_MARGIN_MB`: while that margin stays under the
+        // budget).
+        let floor = match memory {
+            Some((budget, used)) => floor_of(FLOOR - filled, budget, used),
+            None => FLOOR - filled,
+        };
+        return Balance { left: video.left.max(floor), over: 0, ..video };
     }
     video
 }
 
 /// What [`room_balance`] found.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Balance {
     /// Bytes under the line: more than 0, room.
     pub(crate) left: u64,
@@ -3136,9 +3202,29 @@ impl HostTexture {
             #[cfg(feature = "diagnostics")]
             uploaded: std::sync::atomic::AtomicBool::new(false),
             first_fill: std::sync::atomic::AtomicU64::new(0),
+            first_upload: std::sync::atomic::AtomicU64::new(0),
             print: std::sync::atomic::AtomicU64::new(0),
             source: std::sync::atomic::AtomicU64::new(0),
+            holds: std::sync::Mutex::default(),
+            pending: crate::same::Pending::default(),
         }
+    }
+
+    /// What it holds (`crate::same`).
+    pub(crate) fn holds(&self) -> crate::same::Held {
+        *self.holds.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// It holds `held` from now on; what it held.
+    pub(crate) fn hold(&self, held: crate::same::Held) -> crate::same::Held {
+        std::mem::replace(&mut *self.holds.lock().unwrap_or_else(|e| e.into_inner()), held)
+    }
+
+    /// The staging buffer its last upload reads was detiled again
+    /// (`crate::same::Held::redetiled`).
+    pub(crate) fn redetiled(&self) {
+        let mut held = self.holds.lock().unwrap_or_else(|e| e.into_inner());
+        *held = held.redetiled();
     }
 
     /// `VICTORY_TEXTURE_SWAP`: an upload into it went to the submission
@@ -3160,6 +3246,20 @@ impl HostTexture {
         }
         if self.first_fill.load(Relaxed) == 0 {
             let _ = self.first_fill.compare_exchange(0, crate::host::started(), Relaxed, Relaxed);
+        }
+        // The number `crate::show_after` reads, only where it reads it.
+        if crate::show_after::counting() {
+            self.note_upload();
+        }
+    }
+
+    /// An upload into it went to the submission running now, or to one
+    /// that has run (`crate::show_after`): its first, if none was noted.
+    /// Nothing else of the copy changes.
+    pub(crate) fn note_upload(&self) {
+        use std::sync::atomic::Ordering::Relaxed;
+        if self.first_upload.load(Relaxed) == 0 {
+            let _ = self.first_upload.compare_exchange(0, crate::host::started(), Relaxed, Relaxed);
         }
     }
 }
@@ -3246,6 +3346,42 @@ pub(crate) fn host_copy_made(this: This) -> Option<std::sync::Arc<HostTexture>> 
     hosted(this, false).map(|made| made.0)
 }
 
+/// A copy on the card writes title texture `this` (live: the caller's to
+/// see to): its host copy, if it has one, holds no upload's bytes from now
+/// on (`crate::same`). No use of the copy: nothing is made or noted used.
+/// Nothing at all unless what copies hold is noted
+/// (`crate::same::noting`).
+pub(crate) fn nothing_held(this: This) {
+    if !crate::same::noting() || this.is_null() {
+        return;
+    }
+    let r = resource(this);
+    if r.desc.dimension == BUFFER {
+        return;
+    }
+    if let Some((copy, _)) = r.host.made.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+        copy.hold(crate::same::Held::Nothing);
+    }
+}
+
+/// Title texture `this`'s host copy if it is `texture` (`crate::same`). No
+/// use of the copy: nothing is made or noted used.
+pub(crate) fn made_copy_of(
+    this: This,
+    texture: &windows::Win32::Graphics::Direct3D12::ID3D12Resource,
+) -> Option<std::sync::Arc<HostTexture>> {
+    use windows::core::Interface;
+    if this.is_null() {
+        return None;
+    }
+    let r = resource(this);
+    if r.desc.dimension == BUFFER {
+        return None;
+    }
+    let made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
+    made.as_ref().map(|made| made.0.clone()).filter(|copy| copy.texture.as_raw() == texture.as_raw())
+}
+
 /// `VICTORY_TEXTURE_STANDIN`: title texture `this`'s host copy if it has
 /// one now (none is made by this asking).
 pub(crate) fn host_copy_now(this: This) -> Option<std::sync::Arc<HostTexture>> {
@@ -3253,6 +3389,22 @@ pub(crate) fn host_copy_now(this: This) -> Option<std::sync::Arc<HostTexture>> {
         return None;
     }
     hosted(this, false).map(|made| made.0)
+}
+
+/// `crate::show_after`'s counting: title texture `this`'s host copy if it
+/// has one now, and nothing else: none is made, and the asking is no use
+/// of the texture (the moment of its last use stays what it was, which
+/// [`host_copy_now`] sets: a count must leave the copy to be let go as
+/// idle exactly when it would have been).
+pub(crate) fn host_copy_seen(this: This) -> Option<std::sync::Arc<HostTexture>> {
+    if this.is_null() {
+        return None;
+    }
+    let r = resource(this);
+    if r.desc.dimension == BUFFER {
+        return None;
+    }
+    r.host.made.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map(|(host, _)| host.clone())
 }
 
 /// `VICTORY_TEXTURE_STANDIN`: whether a slot the title writes with a view
@@ -4184,6 +4336,135 @@ mod swap_picture_tests {
 mod tests {
     use super::*;
     use crate::object::slot;
+
+    /// [`room_balance`] as it was before the memory guards (169e7985),
+    /// written out: what [`balance_of`] must give with no guard on.
+    fn balance_before(limit: Option<u64>, filled: u64, memory: Option<(u64, u64)>, percent: u64) -> Balance {
+        const FLOOR: u64 = 2 << 30;
+        const WITHOUT_BUDGET: u64 = 4 << 30;
+        let balance = |line: u64, used: Option<u64>| {
+            let at = used.unwrap_or(filled);
+            Balance { left: line.saturating_sub(at), over: at.saturating_sub(line), used, filled }
+        };
+        if let Some(limit) = limit {
+            return balance(limit, None);
+        }
+        let video = match memory {
+            Some((budget, used)) => balance(budget / 100 * percent, Some(used)),
+            None => balance(WITHOUT_BUDGET, None),
+        };
+        if filled < FLOOR {
+            return Balance { left: video.left.max(FLOOR - filled), over: 0, ..video };
+        }
+        video
+    }
+
+    const MB: u64 = 1 << 20;
+
+    /// The cases the queue's balance is asked in: a limit set or not, the
+    /// card's use known or not, the copies under and over the 2 GiB floor,
+    /// the card under, at and over its line.
+    fn balance_cases() -> Vec<(Option<u64>, u64, Option<(u64, u64)>)> {
+        let mut cases = Vec::new();
+        for limit in [None, Some(3000 * MB)] {
+            for filled in [0, 700, 2047, 2048, 3500, 5000].map(|mb| mb * MB) {
+                cases.push((limit, filled, None));
+                for budget in [1024, 6000, 10_200].map(|mb| mb * MB) {
+                    for used in [0, 900, 5000, 5400, 5401, 6000, 9500, 12_000].map(|mb| mb * MB) {
+                        cases.push((limit, filled, Some((budget, used))));
+                    }
+                }
+            }
+        }
+        cases
+    }
+
+    /// With no memory guard on (`crate::guards::queue_line` and
+    /// `floor_within` give back what they are given), the queue's balance
+    /// is what it was before them. And the real ones do give it back when
+    /// their switches are unset, as they are in a test run.
+    #[test]
+    fn the_queues_balance_is_as_it_was_with_no_guard_on() {
+        let unset = ["VICTORY_TARGET_RESERVE_MB", "VICTORY_ROOM_MARGIN_MB"].iter().all(|name| std::env::var_os(name).is_none());
+        for (limit, filled, memory) in balance_cases() {
+            for percent in [50, 90, 97] {
+                let before = balance_before(limit, filled, memory, percent);
+                let off = balance_of(limit, filled, || memory, || percent, |_, line, used| (line, used), |floor, _, _| floor);
+                assert_eq!(off, before, "{limit:?} {filled} {memory:?} {percent}");
+                if unset {
+                    let real =
+                        balance_of(limit, filled, || memory, || percent, crate::guards::queue_line, crate::guards::floor_within);
+                    assert_eq!(real, before, "{limit:?} {filled} {memory:?} {percent}");
+                }
+            }
+        }
+        // A limit set: the card is not asked at all.
+        let asked = std::cell::Cell::new(false);
+        let memory = || {
+            asked.set(true);
+            Some((6000 * MB, 0))
+        };
+        balance_of(Some(MB), 0, memory, || panic!("no line by the card"), |_, _, _| panic!("no guard"), |_, _, _| panic!());
+        assert!(!asked.get());
+    }
+
+    /// [`balance_of`] with a `margin` and a `reserve` asked for (bytes; 0:
+    /// off), all of the reserve in effect kept: the guards' arithmetic
+    /// (`crate::guards::guarded`, `floor_guarded`) where `room_balance`
+    /// has their switches.
+    fn balance_guarded(limit: Option<u64>, filled: u64, memory: Option<(u64, u64)>, margin: u64, reserve: u64) -> Balance {
+        balance_of(
+            limit,
+            filled,
+            || memory,
+            || 90,
+            |budget, line, used| {
+                let (line, at, _) = crate::guards::guarded(reserve, margin, budget, line, used, |kept| kept);
+                (line, at)
+            },
+            |floor, budget, used| crate::guards::floor_guarded(margin, floor, budget, used),
+        )
+    }
+
+    /// With guards on (a margin under the budget, room kept for targets)
+    /// the queue never has more room than without, the card's use told on
+    /// is the driver's, and a limit set by hand is not theirs to change.
+    #[test]
+    fn the_queues_balance_only_loses_room_to_the_guards() {
+        for (limit, filled, memory) in balance_cases() {
+            let off = balance_before(limit, filled, memory, 90);
+            for margin in [0, 256, 1000, 9000].map(|mb| mb * MB) {
+                for reserve in [0, 300, 1316].map(|mb| mb * MB) {
+                    let on = balance_guarded(limit, filled, memory, margin, reserve);
+                    let case = format!("{limit:?} {filled} {memory:?} margin {margin} reserve {reserve}: {on:?} {off:?}");
+                    assert!(on.left <= off.left, "{case}");
+                    assert_eq!((on.used, on.filled), (off.used, off.filled), "{case}");
+                    // Over the line by no less, but under the floor nothing
+                    // is ever over (the floor's room is what the margin cuts).
+                    assert!(on.over >= off.over, "{case}");
+                    if limit.is_some() || memory.is_none() || (margin == 0 && reserve == 0) {
+                        assert_eq!(on, off, "{case}");
+                    }
+                }
+            }
+        }
+        // 6,000 MiB of budget, 3,000 in use, 3,000 of copies: 2,400 MiB of
+        // room at nine tenths; 1,316 MiB kept for targets leave 1,084, and
+        // a margin of 1,000 MiB (the line at 5,000) 684.
+        let on = |used: u64, margin: u64, reserve: u64| {
+            balance_guarded(None, 3000 * MB, Some((6000 * MB, used * MB)), margin * MB, reserve * MB)
+        };
+        assert_eq!(on(3000, 0, 0).left, 2400 * MB);
+        assert_eq!(on(3000, 0, 1316).left, 1084 * MB);
+        assert_eq!(on(3000, 1000, 1316).left, 684 * MB);
+        assert_eq!((on(4000, 1000, 1316).left, on(4000, 1000, 1316).over), (0, 316 * MB));
+        // Under the floor (500 MiB of copies): 1,548 MiB whatever the card
+        // holds; with a margin of 256 MiB only what is left under it.
+        let under = |used: u64, margin: u64| balance_guarded(None, 500 * MB, Some((6000 * MB, used * MB)), margin * MB, 0);
+        assert_eq!((under(5900, 0).left, under(5900, 0).over), (1548 * MB, 0));
+        assert_eq!((under(5000, 256).left, under(5000, 256).over), (744 * MB, 0));
+        assert_eq!((under(5900, 256).left, under(5900, 256).over), (0, 0));
+    }
 
     #[test]
     fn a8_unorm_is_not_in_the_r8_typeless_family() {

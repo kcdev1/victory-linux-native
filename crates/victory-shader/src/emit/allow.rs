@@ -28,7 +28,15 @@ use std::sync::OnceLock;
 /// exact and puts no group barrier inside a branch.
 /// - `2cc4c197ee29e291` (`sr_tracing:CS_Tiling_Generate_Opaque`): its lane-branch region only
 ///   raises an LDS flag; the waves meet at its edges, in blocks every lane runs.
-pub const WAVE32_ALLOW_DEFAULT: &[&str] = &["2cc4c197ee29e291"];
+/// - `8dd8d739047fe557` (`shader_binning_utils:CS_GenerateShaderBinOffsets`, six dispatches a
+///   frame in front of every resolve family): one wave-wide branch, no loop. Its unlisted form
+///   sums the bins' counts per half-wave, so bins 0..31 of each group of 64 start from 0 and
+///   the lists of different bins overlap: seen on the card in 29 of 29 deciding dumps
+///   (tools/others-study-2026-12-01/rt-run-a/report-dump-bin-offsets.md). Listed, on the card
+///   (handoff2.md 2026-12-01 18:25 run rb, 18:35 run x1): 0 overlapped slots, the counter the
+///   sum of all counts, ray hits with no light 57 % -> 13 % and 12 %, no fault.
+///   `VICTORY_WAVE32_ALLOW=2cc4c197ee29e291` is the list as it was.
+pub const WAVE32_ALLOW_DEFAULT: &[&str] = &["2cc4c197ee29e291", "8dd8d739047fe557"];
 
 /// What `VICTORY_WAVE32_ALLOW` lists.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -145,18 +153,24 @@ mod tests {
 
     #[test]
     fn the_switch_names_hashes_the_default_list_all_or_none() {
-        let tiling = 0x2cc4_c197_ee29_e291;
-        assert_eq!(Allow::parse(None), Allow { hashes: vec![tiling], ..Allow::default() });
+        let (tiling, bin_offsets) = (0x2cc4_c197_ee29_e291, 0x8dd8_d739_047f_e557);
+        assert_eq!(Allow::parse(None), Allow { hashes: vec![tiling, bin_offsets], ..Allow::default() });
         assert_eq!(Allow::parse(Some("")), Allow::default());
         assert_eq!(Allow::parse(Some("none")), Allow::default());
         assert_eq!(
             Allow::parse(Some("default, 369cbe906ea72764,5dc3b25986622949:loops")),
             Allow {
                 all: false,
-                hashes: vec![tiling, 0x369c_be90_6ea7_2764, 0x5dc3_b259_8662_2949],
+                hashes: vec![tiling, bin_offsets, 0x369c_be90_6ea7_2764, 0x5dc3_b259_8662_2949],
                 loops: vec![0x5dc3_b259_8662_2949],
             }
         );
+        // (the list as it was before the bin offsets joined it, by name)
+        assert_eq!(Allow::parse(Some("2cc4c197ee29e291")), Allow { hashes: vec![tiling], ..Allow::default() });
+        // (every default is a hash the list takes, and none is `<hash>:loops`)
+        assert_eq!(Allow::parse(Some("default")).hashes.len(), WAVE32_ALLOW_DEFAULT.len());
+        assert!(Allow::parse(None).loops.is_empty());
+        assert!(Allow::parse(None).contains(bin_offsets) && !Allow::parse(Some("none")).contains(bin_offsets));
         // (a prefix or a typo names nothing)
         assert_eq!(Allow::parse(Some("369cbe90,369cbe906ea7276x")), Allow::default());
         assert!(Allow::parse(Some("all")).contains(1));

@@ -601,6 +601,79 @@ pub(crate) fn bounded_root_srvs() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_ROOT_SRV_DIRECT").is_none())
 }
 
+/// The kind of a translation's root view (`b<n>`, `t<n>`, `u<n>` in
+/// `ROOT_CBV_SPACE`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ViewKind {
+    Cbv,
+    Srv,
+    Uav,
+}
+
+/// A root view of ours, not the title's: always a root descriptor in the
+/// root signature [`bindings`] makes, and set as one by the binder
+/// (`crate::draw`). Both ask [`ours`], so they agree on every slot.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Ours {
+    /// `t<SLOT_TLAS + k>`: the host top level of view `k`
+    /// (`crate::host_rt_probes`).
+    Tlas(u8),
+    /// `t<SLOT_GEORECORD + j>`: the geometry record of the top level of
+    /// view `k` = `GEORECORD_VIEWS.start + j` (`crate::host_rt::georecord_for`,
+    /// `VICTORY_HOST_RT_GEORECORD=1`); holds `k`.
+    Georecord(u8),
+    /// `t<SLOT_MEMORY>`: the directory of title memory by address.
+    Memory,
+    /// `t<SLOT_STRIDES>`: the table of strides.
+    Strides,
+    /// `t<SLOT_VIEW_KINDS>`: the same table, read for view kinds.
+    ViewKinds,
+    /// `u<SLOT_SEEN>` with texture feedback on (`crate::feedback`).
+    Seen,
+    /// `u<SLOT_HITS>`: the spliced probe tracer's hits.
+    Hits,
+    /// `u<SLOT_FAULTS>`: the fault notes of title memory.
+    Faults,
+}
+
+/// Which of [`Ours`] the root view `slot` of `kind` is (none: the title's),
+/// with texture feedback on or off (`feedback`, `crate::feedback::on`).
+pub(crate) fn ours(slot: u8, kind: ViewKind, feedback: bool) -> Option<Ours> {
+    use victory_shader::emit::{
+        GEORECORD_VIEWS, HOST_TLAS_VIEWS, SLOT_FAULTS, SLOT_GEORECORD, SLOT_HITS, SLOT_MEMORY, SLOT_SEEN,
+        SLOT_STRIDES, SLOT_TLAS, SLOT_VIEW_KINDS,
+    };
+    match kind {
+        ViewKind::Cbv => None,
+        ViewKind::Uav => match slot {
+            SLOT_SEEN if feedback => Some(Ours::Seen),
+            SLOT_HITS => Some(Ours::Hits),
+            SLOT_FAULTS => Some(Ours::Faults),
+            _ => None,
+        },
+        ViewKind::Srv => match slot {
+            SLOT_STRIDES => Some(Ours::Strides),
+            SLOT_VIEW_KINDS => Some(Ours::ViewKinds),
+            SLOT_MEMORY => Some(Ours::Memory),
+            _ if (SLOT_TLAS..SLOT_TLAS + HOST_TLAS_VIEWS).contains(&slot) => Some(Ours::Tlas(slot - SLOT_TLAS)),
+            _ if (SLOT_GEORECORD..SLOT_GEORECORD + (GEORECORD_VIEWS.end - GEORECORD_VIEWS.start)).contains(&slot) => {
+                Some(Ours::Georecord(GEORECORD_VIEWS.start + (slot - SLOT_GEORECORD)))
+            }
+            _ => None,
+        },
+    }
+}
+
+/// Whether the root view `slot` of `kind` is a one-view descriptor table
+/// (else a root descriptor): the title's SRVs and UAVs with
+/// [`bounded_root_srvs`] (`bounded`), never ours ([`ours`]) or a CBV. The
+/// root signature ([`bindings`]) and the binder (`crate::draw`) both
+/// follow it: the binder sets a root descriptor exactly where this is
+/// false.
+pub(crate) fn tabled(slot: u8, kind: ViewKind, bounded: bool, feedback: bool) -> bool {
+    kind != ViewKind::Cbv && bounded && ours(slot, kind, feedback).is_none()
+}
+
 /// One stage of a host pipeline and where its bindings go.
 pub(crate) struct Stage {
     pub(crate) shader: Arc<Shader>,
@@ -769,6 +842,16 @@ struct Bindings {
 /// The [`Bindings`] of `stages` ([`stages_of`]), each translated; `None`
 /// if one is not.
 fn bindings(stages: &[(&Arc<Shader>, D3D12_SHADER_VISIBILITY)]) -> Option<Bindings> {
+    bindings_with(stages, bounded_root_srvs(), crate::feedback::on())
+}
+
+/// [`bindings`] with [`bounded_root_srvs`] (`bounded`) and texture
+/// feedback (`feedback`) as given.
+fn bindings_with(
+    stages: &[(&Arc<Shader>, D3D12_SHADER_VISIBILITY)],
+    bounded: bool,
+    feedback: bool,
+) -> Option<Bindings> {
     let mut params: Vec<D3D12_ROOT_PARAMETER1> = Vec::new();
     let mut ranges: Vec<Box<D3D12_DESCRIPTOR_RANGE1>> = Vec::new();
     let mut samplers = Vec::new();
@@ -803,26 +886,29 @@ fn bindings(stages: &[(&Arc<Shader>, D3D12_SHADER_VISIBILITY)]) -> Option<Bindin
                 ShaderVisibility: visibility,
             });
         }
-        for (slots, kind, out) in [
+        for (slots, view, kind, out) in [
             (
                 &t.root_cbvs,
+                ViewKind::Cbv,
                 D3D12_ROOT_PARAMETER_TYPE_CBV,
                 &mut stage.root_cbvs,
             ),
             (
                 &t.root_srvs,
+                ViewKind::Srv,
                 D3D12_ROOT_PARAMETER_TYPE_SRV,
                 &mut stage.root_srvs,
             ),
             (
                 &t.root_uavs,
+                ViewKind::Uav,
                 D3D12_ROOT_PARAMETER_TYPE_UAV,
                 &mut stage.root_uavs,
             ),
         ] {
             for &slot in slots {
-                let uav = kind == D3D12_ROOT_PARAMETER_TYPE_UAV;
-                if uav && slot == victory_shader::emit::SLOT_SEEN && crate::feedback::on() {
+                let uav = view == ViewKind::Uav;
+                if ours(slot, view, feedback) == Some(Ours::Seen) {
                     let param = match seen {
                         Some(param) => param,
                         None => {
@@ -845,24 +931,12 @@ fn bindings(stages: &[(&Arc<Shader>, D3D12_SHADER_VISIBILITY)]) -> Option<Bindin
                     out.push((slot, param));
                     continue;
                 }
-                // Ours, not the title's, stay root descriptors: the
-                // table of strides (also read for view kinds), the
-                // directory of title memory by address and its fault
-                // notes.
-                let ours = if uav {
-                    slot == victory_shader::emit::SLOT_FAULTS
-                        // the spliced probe tracer's hits (`crate::host_rt_probes::hits`)
-                        || slot == victory_shader::emit::SLOT_HITS
-                } else {
-                    slot == victory_shader::emit::SLOT_STRIDES
-                        || slot == victory_shader::emit::SLOT_VIEW_KINDS
-                        || slot == victory_shader::emit::SLOT_MEMORY
-                        // host top levels (`crate::host_rt_probes`)
-                        || (victory_shader::emit::SLOT_TLAS
-                            ..victory_shader::emit::SLOT_TLAS + victory_shader::emit::HOST_TLAS_VIEWS)
-                            .contains(&slot)
-                };
-                if (uav || kind == D3D12_ROOT_PARAMETER_TYPE_SRV) && !ours && bounded_root_srvs() {
+                // Ours, not the title's ([`ours`]: the table of strides,
+                // also read for view kinds, the directory of title memory
+                // by address and its fault notes, host top levels and
+                // their geometry records, the probe tracer's hits), stay
+                // root descriptors, which the binder sets as such.
+                if tabled(slot, view, bounded, feedback) {
                     // A one-view table: the view's size bounds the
                     // reads (and a root UAV's writes), which a root
                     // descriptor leaves unbounded.
@@ -1586,8 +1660,108 @@ mod tests {
         assert_eq!(psv_threads(&victory_shader::emit::ours::card_compare_cs()), Some([64, 1, 1]));
         let group = victory_shader::emit::ours::AMBIENT_GROUP;
         assert_eq!(psv_threads(&victory_shader::emit::ours::ambient_cs(false, false)), Some([group, group, 1]));
-        assert_eq!(psv_threads(&victory_shader::emit::ours::present_ps()), Some([0, 0, 0]));
+        assert_eq!(psv_threads(&victory_shader::emit::ours::present_ps(false)), Some([0, 0, 0]));
         assert_eq!(psv_threads(b"not a container"), None);
+    }
+
+    /// Every spliced program's root views with all `VICTORY_HOST_RT_*`
+    /// switches on, the geometry records on and the reflection tracer
+    /// spliced (`VICTORY_HOST_RT_REFLECT=shadows,rays-lane`), beside ours and
+    /// the title's, alone and as the pixel stage of a mesh pipeline: each
+    /// root descriptor the binder sets (`crate::draw`, where [`tabled`] is
+    /// false) is a root CBV, SRV or UAV parameter of that root signature,
+    /// of its kind and register, and each one-view table it fills is a
+    /// table; programs without the top levels or records get no such bind.
+    /// With bounded root SRVs and texture feedback on or off. The records
+    /// t244-t246 were one-view tables the binder set as root SRVs: vkd3d's
+    /// `root_signature_get_root_descriptor` assertion at the first scene.
+    #[test]
+    fn the_binder_sets_root_descriptors_only_on_root_descriptor_parameters() {
+        use crate::pipeline::tests::with_roots;
+        use victory_shader::emit::{
+            GEORECORD_VIEWS, SLOT_FAULTS, SLOT_GEORECORD, SLOT_HITS, SLOT_MEMORY, SLOT_SEEN, SLOT_STRIDES, SLOT_TLAS,
+            SLOT_VIEW_KINDS,
+        };
+        use victory_shader::splice;
+        let rays = &splice::reflect::RAYS_PROGRAM;
+        // The records are the reflection tracer's views, all of them.
+        assert_eq!(rays.first_view, GEORECORD_VIEWS.start);
+        assert_eq!(usize::from(GEORECORD_VIEWS.end - GEORECORD_VIEWS.start), rays.tlas.len());
+        let (title_cbvs, title_srvs, title_uavs) = (vec![0u8, 1, 5], vec![2u8, 3, 7], vec![4u8, 6]);
+        let ours_srvs = [SLOT_MEMORY, SLOT_STRIDES, SLOT_VIEW_KINDS];
+        let ours_uavs = [SLOT_FAULTS, SLOT_HITS, SLOT_SEEN];
+        // (name, its host views k, whether it has the records)
+        let mut programs: Vec<(&str, Vec<u8>, bool)> = splice::PROGRAMS
+            .iter()
+            .map(|p| {
+                let views = (p.first_view..p.first_view + p.tlas.len() as u8).collect();
+                (p.hash, views, std::ptr::eq(*p, rays))
+            })
+            .collect();
+        programs.push(("the title's", Vec::new(), false));
+        let (all, ms, ps) = (D3D12_SHADER_VISIBILITY_ALL, D3D12_SHADER_VISIBILITY_MESH, D3D12_SHADER_VISIBILITY_PIXEL);
+        let mut records_bound = 0;
+        for (bounded, feedback) in [(true, false), (true, true), (false, false), (false, true)] {
+            for (name, views, records) in &programs {
+                let mut srvs = title_srvs.clone();
+                srvs.extend(ours_srvs);
+                srvs.extend(views.iter().map(|k| SLOT_TLAS + k));
+                if *records {
+                    srvs.extend(GEORECORD_VIEWS.map(|k| SLOT_GEORECORD + (k - GEORECORD_VIEWS.start)));
+                }
+                let mut uavs = title_uavs.clone();
+                uavs.extend(ours_uavs);
+                let spliced = with_roots(title_cbvs.clone(), srvs, uavs);
+                let plain = with_roots(title_cbvs.clone(), title_srvs.clone(), title_uavs.clone());
+                for (stages, at) in [(vec![(&spliced, all)], 0), (vec![(&plain, ms), (&spliced, ps)], 1)] {
+                    let b = bindings_with(&stages, bounded, feedback).expect("translated");
+                    for (n, stage) in b.bound.iter().enumerate() {
+                        let mut host = Vec::new();
+                        for (list, kind, want) in [
+                            (&stage.root_cbvs, ViewKind::Cbv, D3D12_ROOT_PARAMETER_TYPE_CBV),
+                            (&stage.root_srvs, ViewKind::Srv, D3D12_ROOT_PARAMETER_TYPE_SRV),
+                            (&stage.root_uavs, ViewKind::Uav, D3D12_ROOT_PARAMETER_TYPE_UAV),
+                        ] {
+                            for &(slot, param) in list {
+                                let what = format!("{name} stage {n} {kind:?} {slot} bounded {bounded} feedback {feedback}");
+                                let p = &b.params[param as usize];
+                                if tabled(slot, kind, bounded, feedback) {
+                                    assert_eq!(p.ParameterType, D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE, "{what}");
+                                    // SAFETY: a table's parameter, its one range alive in `b`.
+                                    let range = unsafe { &*p.Anonymous.DescriptorTable.pDescriptorRanges };
+                                    assert_eq!(range.BaseShaderRegister, u32::from(slot), "{what}");
+                                } else {
+                                    // A root descriptor the binder sets: a root
+                                    // descriptor parameter of its kind.
+                                    assert_eq!(p.ParameterType, want, "{what}");
+                                    // SAFETY: a root descriptor's parameter.
+                                    let register = unsafe { p.Anonymous.Descriptor.ShaderRegister };
+                                    assert_eq!(register, u32::from(slot), "{what}");
+                                }
+                                match ours(slot, kind, feedback) {
+                                    Some(Ours::Tlas(k)) => host.push((false, k)),
+                                    Some(Ours::Georecord(k)) => host.push((true, k)),
+                                    _ => {}
+                                }
+                            }
+                        }
+                        host.sort_unstable();
+                        let mut want: Vec<(bool, u8)> = Vec::new();
+                        if n == at {
+                            want.extend(views.iter().map(|&k| (false, k)));
+                            if *records {
+                                want.extend(GEORECORD_VIEWS.map(|k| (true, k)));
+                            }
+                        }
+                        want.sort_unstable();
+                        assert_eq!(host, want, "{name} stage {n}: the host top levels and records bound");
+                        records_bound += host.iter().filter(|h| h.0).count();
+                    }
+                }
+            }
+        }
+        // The reflection tracer's three records, per switch pair and pipeline.
+        assert_eq!(records_bound, 3 * 4 * 2);
     }
 
     /// A thread group with a zero dimension, or more threads than D3D12

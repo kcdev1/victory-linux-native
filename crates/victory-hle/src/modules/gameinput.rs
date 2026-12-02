@@ -433,11 +433,21 @@ impl Hub {
         // buttons (Windows, diagnostics) ask the menu about this poll's
         // keys, so one pressed with the opening F1 stays off the pad too.
         let mut keys = lock(&self.source).keys();
+        // The capture key (F9, `victory_gpu::sighting`) before the menu:
+        // it works with the menu open or closed, and reaches neither the
+        // menu nor the title.
+        if victory_gpu::sighting::take_keys(keys.iter().map(|k| k.virtual_key)) {
+            keys.retain(|k| !victory_gpu::sighting::is_key(k.virtual_key));
+        }
         let verdict = victory_gpu::menu::take_keys(keys.iter().map(|k| k.virtual_key));
         let pads: [_; PADS] = {
             let mut source = lock(&self.source);
             std::array::from_fn(|slot| source.pad(slot))
         };
+        // Both sticks of a pad pressed: the same as F9 (the title gets
+        // the buttons as ever).
+        const STICKS: u32 = LEFT_STICK | RIGHT_STICK;
+        victory_gpu::sighting::take_pad(pads.iter().flatten().any(|p| p.buttons & STICKS == STICKS));
         keys.retain(|k| verdict.passes(k.virtual_key));
         let (events, readings) = {
             let mut state = self.state();
@@ -1692,6 +1702,32 @@ mod tests {
         release(r);
         // A keyboard reading is no gamepad reading.
         assert_eq!(current(hub, GAMEPAD_KIND, KEYBOARD), Err(READING_NOT_FOUND));
+    }
+
+    /// F9 (`victory_gpu::sighting`) is taken before the settings menu and
+    /// the title see the keys: the title's keyboard gets the other keys
+    /// only, and nothing is written until a frame is presented.
+    #[test]
+    fn the_capture_key_does_not_reach_the_title() {
+        let data = tempfile::tempdir().unwrap();
+        victory_gpu::sighting::use_data_folder(data.path());
+        let (hub, host) = fake();
+        host.lock().unwrap().keys = vec![key(b'W'), key(0x78)];
+        hub.poll();
+        let r = current(hub, KEYBOARD_KIND, KEYBOARD).unwrap();
+        let count = slot::<extern "win64" fn(*const Reading) -> u32, _>(r, 0x70);
+        let state =
+            slot::<extern "win64" fn(*const Reading, u32, *mut KeyState) -> u32, _>(r, 0x78);
+        assert_eq!(count(r), 1);
+        let mut got = [KeyState::default(); 8];
+        assert_eq!(state(r, 8, got.as_mut_ptr()), 1);
+        assert_eq!(got[0], key(b'W'));
+        release(r);
+        // The stand-in pad is made from the same keys.
+        let r = current(hub, GAMEPAD_KIND, FALLBACK).unwrap();
+        assert_eq!(pad(r), PadState { left_y: 1.0, ..Default::default() });
+        release(r);
+        assert!(std::fs::read_dir(data.path()).unwrap().next().is_none());
     }
 
     #[test]

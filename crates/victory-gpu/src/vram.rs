@@ -116,18 +116,30 @@ impl Ledger {
     /// Whether a copy of `bytes` may be made under `cap` (bytes; `None`
     /// is no cap). A refusal is counted.
     pub(crate) fn admit(&self, bytes: u64, usage: Use, cap: Option<u64>) -> bool {
+        if self.fits(bytes, usage, cap) {
+            return true;
+        }
+        self.refused.fetch_add(1, Relaxed);
+        self.refused_bytes.fetch_add(bytes, Relaxed);
+        false
+    }
+
+    /// [`Ledger::admit`]'s answer, nothing counted.
+    fn fits(&self, bytes: u64, usage: Use, cap: Option<u64>) -> bool {
         let Some(cap) = cap else { return true };
         let limit = if usage == Use::ReadOnly {
             cap
         } else {
             cap.saturating_add(WRITTEN_MARGIN)
         };
-        if self.live.load(Relaxed).saturating_add(bytes) <= limit {
-            return true;
-        }
-        self.refused.fetch_add(1, Relaxed);
-        self.refused_bytes.fetch_add(bytes, Relaxed);
-        false
+        self.live.load(Relaxed).saturating_add(bytes) <= limit
+    }
+
+    /// The bytes of the live copies the host writes (targets, depth,
+    /// unordered access; every origin).
+    fn written(&self) -> u64 {
+        let written = [Use::Target, Use::Depth, Use::Unordered];
+        self.bytes.iter().flat_map(|origin| written.map(|usage| origin[usage as usize].load(Relaxed))).sum()
     }
 
     /// Counts a copy made; whether the live total crossed a `step`.
@@ -530,8 +542,15 @@ fn texture_cap_of(cap: u64, copies: u64, rest: u64) -> u64 {
 /// Whether a host copy of `bytes` may be made (see [`Ledger::admit`]);
 /// refusals are logged, ever more rarely.
 pub(crate) fn admit(bytes: u64, usage: Use, desc: &dyn std::fmt::Debug) -> bool {
-    if LEDGER.admit(bytes, usage, texture_cap()) {
+    let textures = texture_cap();
+    // `VICTORY_ROOM_MARGIN_MB` (`crate::guards`; unset, no margin and the
+    // cap as it is): a read-only copy stops that much under its cap.
+    let margin = if usage == Use::ReadOnly { cap().map_or(0, crate::guards::margin_of) } else { 0 };
+    if LEDGER.admit(bytes, usage, lowered_cap(textures, margin)) {
         return true;
+    }
+    if margin != 0 && LEDGER.fits(bytes, usage, textures) {
+        crate::guards::margin_refused(bytes);
     }
     let n = LEDGER.refused.load(Relaxed);
     if n.is_power_of_two() {
@@ -545,6 +564,19 @@ pub(crate) fn admit(bytes: u64, usage: Use, desc: &dyn std::fmt::Debug) -> bool 
         );
     }
     false
+}
+
+/// The cap read-only copies have with `margin` bytes kept free under it.
+/// Pure, for testing: the cap itself without a margin, never more.
+fn lowered_cap(cap: Option<u64>, margin: u64) -> Option<u64> {
+    cap.map(|cap| cap.saturating_sub(margin))
+}
+
+/// The bytes of the live host textures the host writes: what
+/// `VICTORY_TARGET_RESERVE_MB` (`crate::guards`) keeps room for ahead of
+/// their making.
+pub(crate) fn written() -> u64 {
+    LEDGER.written()
 }
 
 /// The title memory (start, end, host-written) of each live copy of a
@@ -656,6 +688,8 @@ impl Drop for Counted {
                 spans.swap_remove(at);
             }
         }
+        // Counted if this drop waited `VICTORY_RETIRE_LAG`.
+        crate::guards::late(self.bytes);
         if LEDGER.sub(self.bytes, self.origin, self.usage, STEP) {
             log_summary();
         }
@@ -806,6 +840,44 @@ mod tests {
         assert!(textures + reserve <= cap);
         // At 3 GB textures keep 2 GB, not the 1.46 GB a whole reserve left.
         assert_eq!(texture_cap_of(3000 * MB, copies_share(reserve_within(3000 * MB, wanted), 0), 0), 2000 * MB);
+    }
+
+    #[test]
+    fn written_copies_are_summed_over_every_origin() {
+        let ledger = Ledger::new();
+        assert_eq!(ledger.written(), 0);
+        ledger.add(900 * MB, Origin::Address, Use::ReadOnly, STEP);
+        ledger.add(80 * MB, Origin::Committed, Use::Target, STEP);
+        ledger.add(400 * MB, Origin::Address, Use::Target, STEP);
+        ledger.add(150 * MB, Origin::Address, Use::Depth, STEP);
+        ledger.add(240 * MB, Origin::Placed, Use::Unordered, STEP);
+        ledger.add(30 * MB, Origin::Twin, Use::Unordered, STEP);
+        assert_eq!(ledger.written(), 900 * MB);
+        ledger.sub(400 * MB, Origin::Address, Use::Target, STEP);
+        assert_eq!(ledger.written(), 500 * MB);
+    }
+
+    #[test]
+    fn a_margin_stops_read_only_copies_short_of_the_cap() {
+        let ledger = Ledger::new();
+        let cap = Some(1000 * MB);
+        ledger.add(700 * MB, Origin::Address, Use::ReadOnly, STEP);
+        // No margin: the cap as it is, and no cap stays none.
+        assert_eq!(lowered_cap(cap, 0), cap);
+        assert_eq!(lowered_cap(None, 256 * MB), None);
+        let lowered = lowered_cap(cap, 256 * MB);
+        assert_eq!(lowered, Some(744 * MB));
+        assert!(ledger.fits(44 * MB, Use::ReadOnly, lowered));
+        assert!(!ledger.fits(45 * MB, Use::ReadOnly, lowered));
+        // What the margin alone refuses fits the cap; asking counts nothing.
+        assert!(ledger.fits(300 * MB, Use::ReadOnly, cap));
+        assert!(ledger.summary().contains("0 refused (0 MiB)"));
+        assert!(!ledger.admit(45 * MB, Use::ReadOnly, lowered));
+        assert!(ledger.summary().contains("1 refused (45 MiB)"));
+        // Never a higher cap, whatever the margin.
+        for margin in [0, MB, 5000 * MB] {
+            assert!(lowered_cap(cap, margin) <= cap);
+        }
     }
 
     #[test]

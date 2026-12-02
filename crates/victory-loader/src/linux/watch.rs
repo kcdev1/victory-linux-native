@@ -1074,6 +1074,27 @@ pub fn absent_word(word: usize) -> u64 {
     loaded(&ABSENT).map_or(0, |b| if word < WORDS { b[word].load(Ordering::Acquire) } else { 0 })
 }
 
+/// Whether `[first, last)` contains an open, present block or a block
+/// owed a written answer by an asking through an alias. Lets a caller
+/// discard a cached answer without taking or re-arming any guards here.
+pub fn needs_asking(first: usize, last: usize) -> bool {
+    let mut block = first;
+    let owed = loaded(&OWED);
+    while block < last {
+        let (word, lo) = (block / 64, block % 64);
+        let hi = (last - word * 64).min(64);
+        let mask = (u64::MAX << lo) & (u64::MAX >> (64 - hi));
+        // An alias's owed bits are set before it re-arms the guard.
+        let open = !guard_word(word) & !absent_word(word);
+        let owed = owed.and_then(|bits| bits.get(word)).map_or(0, |b| b.load(Ordering::Acquire));
+        if mask & (open | owed) != 0 {
+            return true;
+        }
+        block = word * 64 + hi;
+    }
+    false
+}
+
 /// For the GPU side's stale copy probe: whether `address`'s block is noted
 /// absent now ([`absent`]).
 pub fn is_absent(address: usize) -> bool {

@@ -23,7 +23,9 @@
 //!   (6.75 and 1.5 MiB). No other program binds those ranges in any of the
 //!   three frames; the structure builder's dispatches (dropped while it is
 //!   off) take views into them as roots. The raster passes skin their own
-//!   (`ped_skinning_cs`).
+//!   (`ped_skinning_cs`). With `VICTORY_HOST_RT_SKINNED=1` host structures
+//!   are built from these pools too ([`read_by_host_structures`]): the
+//!   group runs whatever the switch names.
 //! - resolves (`CS_RaytracingResolve_*`, a thousand programs, one per
 //!   material, and `CS_DummyResolve_*`; 0-741 indirect dispatches a frame,
 //!   each with an argument clamp in its list): what they write is read by
@@ -271,6 +273,17 @@ pub(super) fn left_out(group: Group, builder_may_run: bool, host_hits: bool) -> 
     if builder_may_run || !without[group.index()] {
         return false;
     }
+    if read_by_host_structures(group, crate::host_rt::skinned()) {
+        static SAID: OnceLock<()> = OnceLock::new();
+        SAID.get_or_init(|| {
+            tracing::info!(
+                "VICTORY_HOST_RT_SKINNED=1: host structures are built from what the skinning passes write (the \
+                 skinned vertices, the hair's vertices and indices), so the skinning group VICTORY_RT_LEAVE_OUT \
+                 names runs all the same"
+            );
+        });
+        return false;
+    }
     if host_hits && !with[group.index()] {
         static SAID: OnceLock<()> = OnceLock::new();
         SAID.get_or_init(|| {
@@ -285,6 +298,15 @@ pub(super) fn left_out(group: Group, builder_may_run: bool, host_hits: bool) -> 
         return false;
     }
     true
+}
+
+/// Whether host structures read what `group` writes: the skinning group's
+/// pools with `VICTORY_HOST_RT_SKINNED=1` (`skinned`, `crate::host_rt`:
+/// the skinned peds' vertices, read in place, and the hair's vertices and
+/// indices, which `CSGenerateHairVB` and `CSGenerateHairIB` write each
+/// frame). The builder is then not their only reader: the group runs.
+fn read_by_host_structures(group: Group, skinned: bool) -> bool {
+    group == Group::Skinning && skinned
 }
 
 /// The tracers: the programs with node tests the title creates, by the
@@ -430,6 +452,19 @@ mod tests {
         assert_eq!(exact(set(&[Tracers, Binning]), false), set(&[]));
         assert_eq!(exact(set(&[Binning, Resolves]), false), set(&[Resolves]));
         assert_eq!(exact(set(&[]), false), set(&[]));
+    }
+
+    /// t1 (2026-12-01, `VICTORY_RT_LEAVE_OUT=0`: the skinning ran): with
+    /// host structures built from the skinning group's pools
+    /// (`VICTORY_HOST_RT_SKINNED=1`) that group is read by more than the
+    /// builder and is not left out; no other group, and nothing without the
+    /// switch.
+    #[test]
+    fn host_structures_of_skinned_geometry_keep_the_skinning() {
+        for g in GROUPS {
+            assert_eq!(read_by_host_structures(g, true), g == Group::Skinning, "{g:?}");
+            assert!(!read_by_host_structures(g, false), "{g:?}");
+        }
     }
 
     /// hp2 (`VICTORY_HOST_RT=probes`, the launcher's

@@ -14,7 +14,7 @@ use victory_shader::structure::{self, Atom, LaneExit};
 use victory_shader::{
     Container, FourCC, HwStage, NativeProgram, RootType, ShaderError, ir, native_programs,
 };
-use victory_shader::{io, resource};
+use victory_shader::{io, picked, resource};
 
 use crate::shader::{MAX_FILE, Source, sources};
 
@@ -308,6 +308,7 @@ pub fn run(
             println!("pair {v} + {p}: {made}");
         }
     }
+    picked_write()?;
     let mut lines = t.lines;
     lines.sort();
     for l in lines {
@@ -380,6 +381,10 @@ fn translate(
             let _ = std::fs::write(std::path::Path::new(dir).join(format!("{name}.{hash}.cdxil")), &bytes[..]);
         }
     }
+    if let Some(list) = picked_list() {
+        let name = source.label().split_once(' ').map_or_else(|| "?".to_owned(), |(_, n)| n.to_owned());
+        lock(list).containers.push((code, hash.clone(), name));
+    }
     if !lock(seen).insert(code) {
         t.duplicates += 1;
         if t.list {
@@ -405,7 +410,7 @@ fn translate(
     let dump = std::env::var_os("VICTORY_FAIL_DUMP");
     let before: Option<BTreeMap<String, usize>> = dump.as_ref().map(|_| t.failed.iter().map(|(k, v)| (k.clone(), v.0)).collect());
     // (by its hash for `VICTORY_WAVE32_ALLOW`, as at runtime)
-    emit::with_program_hash(&hash, || translate_programs(&container, programs, &example, t, checks));
+    emit::with_program_hash(&hash, || translate_programs(&container, programs, &code, &example, t, checks));
     if let (Some(dir), Some(before)) = (dump, before) {
         for (reason, (n, _)) in &t.failed {
             let was = before.get(reason).copied().unwrap_or(0);
@@ -418,7 +423,14 @@ fn translate(
     }
 }
 
-fn translate_programs(container: &Container, programs: Vec<NativeProgram>, example: &dyn Fn() -> String, t: &mut Tally, checks: &mut Checks) {
+fn translate_programs(
+    container: &Container,
+    programs: Vec<NativeProgram>,
+    code: &blake3::Hash,
+    example: &dyn Fn() -> String,
+    t: &mut Tally,
+    checks: &mut Checks,
+) {
     for p in programs {
         t.programs += 1;
         match victory_shader::spill::build(&p) {
@@ -445,6 +457,10 @@ fn translate_programs(container: &Container, programs: Vec<NativeProgram>, examp
                         None
                     }
                 };
+                // Where its stores' descriptors come from (`picked`): looked
+                // for only when an output that says it is asked for.
+                let stores = res.as_ref().filter(|_| picked_asked()).map(|r| picked::stores(&program, &p.layout, &p.used, r));
+                picked_note(code, &p, &program, stores);
                 let graphics = matches!(p.stage, HwStage::Vs | HwStage::Ps);
                 let compute = p.stage == HwStage::Cs;
                 let mut raised = None;
@@ -484,7 +500,7 @@ fn translate_programs(container: &Container, programs: Vec<NativeProgram>, examp
                     *counter(t, p.stage, 0) += 1;
                     match emit::emit(container, &p, &program, &s, &i, &r) {
                         Ok(shader) => {
-                            census_line(&label(), &p, &program, &shader);
+                            census_line(&label(), &p, &program, &shader, stores.unwrap_or_default());
                             *counter(t, p.stage, 1) += 1;
                             if p.stage == HwStage::Cs
                                 && emit::host_max_wave() == 32
@@ -518,9 +534,12 @@ fn translate_programs(container: &Container, programs: Vec<NativeProgram>, examp
 
 /// `VICTORY_SHADER_CENSUS=<file>`: one line per emitted program, appended:
 /// its label, the console program's instructions by encoding class (a
-/// static count of the whole program, not of one thread's path), and the
-/// host module's instructions by kind (`emit::census::KINDS`).
-fn census_line(label: &str, native: &NativeProgram, p: &ir::Program, shader: &emit::HostShader) {
+/// static count of the whole program, not of one thread's path), the
+/// host module's instructions by kind (`emit::census::KINDS`), and its
+/// stores and atomics through descriptors by where the descriptor comes
+/// from (`picked_stores`: through views it picks from the view heap by an
+/// index it computes; `st_<class>`: by each class of `picked::Via`).
+fn census_line(label: &str, native: &NativeProgram, p: &ir::Program, shader: &emit::HostShader, stores: picked::Stores) {
     use std::io::Write;
     use victory_shader::gfx10::Fields;
     static OUT: std::sync::OnceLock<Option<Mutex<std::fs::File>>> = std::sync::OnceLock::new();
@@ -557,8 +576,131 @@ fn census_line(label: &str, native: &NativeProgram, p: &ir::Program, shader: &em
     for (name, n) in emit::census::KINDS.iter().zip(census.counts) {
         line.push_str(&format!("\t{name}={n}"));
     }
+    line.push_str(&format!("\tpicked_stores={}", stores.picked_stores()));
+    for via in picked::Via::ALL {
+        line.push_str(&format!("\tst_{}={}", via.name(), stores.through(via)));
+    }
     line.push('\n');
     let _ = lock(out).write_all(line.as_bytes());
+}
+
+/// `VICTORY_PICKED_STORES=<file>`: what [`picked_write`] lists.
+#[derive(Default)]
+struct PickedList {
+    /// Every container walked, duplicates of a code too: the hash of its
+    /// code, the hash a run's log names it by, its name.
+    containers: Vec<(blake3::Hash, String, String)>,
+    /// The programs that store or run atomics through descriptors, by the
+    /// hash of their container's code: the stage, the stores sorted (none:
+    /// the tracking did not follow a descriptor), and whether
+    /// [`picked::of`], which tracks the program by itself as a runtime
+    /// would ask, says the same.
+    programs: Vec<(blake3::Hash, String, Option<picked::Stores>, bool)>,
+}
+
+fn picked_list() -> Option<&'static Mutex<PickedList>> {
+    static LIST: std::sync::OnceLock<Option<Mutex<PickedList>>> = std::sync::OnceLock::new();
+    LIST.get_or_init(|| std::env::var_os("VICTORY_PICKED_STORES").map(|_| Mutex::default())).as_ref()
+}
+
+/// Whether an output that lists a program's stores by where their
+/// descriptors come from is asked for: `VICTORY_PICKED_STORES` (the list)
+/// or `VICTORY_SHADER_CENSUS` (its columns). Without either nothing reads
+/// them, and a walk does not look for them.
+fn picked_asked() -> bool {
+    static ASKED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ASKED.get_or_init(|| picked_list().is_some() || std::env::var_os("VICTORY_SHADER_CENSUS").is_some())
+}
+
+/// Notes a program that stores through descriptors for [`picked_write`].
+fn picked_note(code: &blake3::Hash, native: &NativeProgram, p: &ir::Program, stores: Option<picked::Stores>) {
+    let Some(list) = picked_list() else {
+        return;
+    };
+    if !picked::any(p) {
+        return;
+    }
+    let agrees = picked::of(native) == stores;
+    lock(list).programs.push((*code, format!("{:?}", native.stage), stores, agrees));
+}
+
+/// `VICTORY_PICKED_STORES=<file>`: the programs whose stores and atomics
+/// go through views no used-resource entry names, written (not appended)
+/// when the walk is over. First those that store through a view they pick
+/// from the view heap by an index they compute out of memory or per lane,
+/// then those whose every such index is made of root constants alone, then
+/// those with other such stores, then those whose descriptors the tracking
+/// did not follow; in
+/// each part one line per container and program, sorted by name: the hash
+/// a run's log names the container by, the stage, the name, the hash of
+/// the code (`~`: containers with the same code are all listed), and the
+/// stores by class as `class=buffer stores+texture stores`
+/// (`picked::Via`).
+fn picked_write() -> Result<()> {
+    let (Some(path), Some(list)) = (std::env::var_os("VICTORY_PICKED_STORES"), picked_list()) else {
+        return Ok(());
+    };
+    let list = lock(list);
+    // (name, hash, stage, code, classes)
+    let mut parts: [Vec<[String; 5]>; 4] = Default::default();
+    let mut programs = [0usize; 4];
+    let (mut bound, mut differs) = (0usize, 0usize);
+    for (code, stage, stores, agrees) in &list.programs {
+        differs += usize::from(!agrees);
+        let part = match stores {
+            Some(s) if s.through(picked::Via::HeapPicked) != 0 => 0,
+            Some(s) if s.picked() => 1,
+            Some(s) if s.undeclared() => 2,
+            Some(_) => {
+                bound += 1;
+                continue;
+            }
+            None => 3,
+        };
+        programs[part] += 1;
+        let columns = stores.map_or_else(|| "untraced".to_owned(), |s| s.columns().join(" "));
+        let code8 = code.to_hex()[..8].to_owned();
+        for (_, hash, name) in list.containers.iter().filter(|c| c.0 == *code) {
+            parts[part].push([name.clone(), hash.clone(), stage.clone(), code8.clone(), columns.clone()]);
+        }
+    }
+    let titles = [
+        "store through a view they pick from the view heap by an index out of memory or a lane's own (heap_picked)",
+        "store through a view they pick from the view heap by an index made of root constants alone (heap_root), none by another",
+        "store through other views no used-resource entry names, none picked from the view heap by an index they compute",
+        "store through a descriptor the tracking did not follow",
+    ];
+    let mut out = format!(
+        "# Stores and atomics through descriptors, by where the descriptor comes from (victory-shader's picked.rs).\n\
+         # {} programs store through descriptors ({} containers walked); {} of them only through views an entry names.\n\
+         # Columns: hash (as a run's log names the container), stage, name, ~hash of the code, class=buffer+texture stores.\n\
+         # picked::of (the program tracked by itself) differs from the census's tracking for {} programs.\n",
+        list.programs.len(),
+        list.containers.len(),
+        bound,
+        differs,
+    );
+    for ((title, lines), n) in titles.iter().zip(&mut parts).zip(programs) {
+        lines.sort();
+        out.push_str(&format!("\n# {n} programs ({} containers) {title}:\n", lines.len()));
+        for [name, hash, stage, code8, columns] in lines.iter() {
+            out.push_str(&format!("{hash}\t{stage}\t{name}\t~{code8}\t{columns}\n"));
+        }
+    }
+    println!(
+        "picked stores {} programs store through views picked from the view heap by an index they compute ({} out of \
+         memory or per lane, {} of root constants alone); {} through other views no entry names; {} untraced; {} only \
+         through named views ({})",
+        programs[0] + programs[1],
+        programs[0],
+        programs[1],
+        programs[2],
+        programs[3],
+        bound,
+        std::path::Path::new(&path).display()
+    );
+    std::fs::write(&path, out)?;
+    Ok(())
 }
 
 /// Validates an emitted shader if asked to.
@@ -907,6 +1049,9 @@ pub fn fill_cache(
         }
     }
     let filler = sc::Filler::open(dir, device, accept_changed)?;
+    // The run's log names its key too ("shader cache key"): another key
+    // there is a fill for other switches or another device.
+    println!("key          {}", filler.key_hex());
     let threads =
         jobs.unwrap_or_else(|| std::thread::available_parallelism().map_or(4, |n| n.get()));
     println!("threads      {threads}");

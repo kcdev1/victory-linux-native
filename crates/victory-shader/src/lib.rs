@@ -11,15 +11,19 @@
 extern crate victory_windows as windows;
 
 pub mod bvh;
+pub mod cube_arrays;
 pub mod dxbc;
 pub mod dxil;
 pub mod emit;
+pub mod georecord;
 pub mod gfx10;
 #[cfg(unix)]
 pub mod hostlib;
 pub mod io;
 pub mod ir;
+pub mod nan_exact;
 pub mod native;
+pub mod picked;
 pub mod resource;
 pub mod rooms;
 pub mod spill;
@@ -42,7 +46,12 @@ pub const TRANSLATOR_BUILD: &str = env!("VICTORY_TRANSLATOR_BUILD");
 /// entries); there each entry also names the builds known to emit it, and
 /// `victory translate --fill-cache` translates again the entries the
 /// current build has not checked; one whose output changed under the same
-/// version fails the fill (`--accept-changed-output` replaces it).
+/// version fails the fill (`--accept-changed-output` replaces it). An
+/// output only a run with a switch in the key emits (a spliced program's,
+/// `VICTORY_HOST_RT=probes`) is keyed instead by a record of its own under
+/// that switch in the cache's key (`victory-gpu`'s `shader_cache`: the
+/// reflection tracer's "reflect rays whole" and geometry record layout),
+/// which gives every entry of such a run another key and leaves the rest.
 ///
 /// 2: pixel programs the console runs only for samples that passed the
 /// depth test take the host's depth test before their memory writes
@@ -57,7 +66,10 @@ pub const TRANSLATOR_BUILD: &str = env!("VICTORY_TRANSLATOR_BUILD");
 /// waves of 32).
 /// 6: a listed program's branches are not taken wave-wide inside a loop left
 /// on a value its two host waves may hold differently (`VICTORY_WAVE_LATCH`).
-pub const TRANSLATOR_VERSION: u32 = 6;
+/// 7: `shader_binning_utils:CS_GenerateShaderBinOffsets` (8dd8d739047fe557) is on the
+/// default `VICTORY_WAVE32_ALLOW` list: with the switch unset it is emitted in its exact
+/// wave-wide form, not the per-half-wave sums (`emit::WAVE32_ALLOW_DEFAULT`).
+pub const TRANSLATOR_VERSION: u32 = 7;
 
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
 pub enum ShaderError {

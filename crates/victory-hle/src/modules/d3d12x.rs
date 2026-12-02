@@ -71,6 +71,14 @@ pub fn prebuild_pipelines(title: &str) {
     victory_gpu::pipeline::prebuild(title);
 }
 
+/// `victory prebuild --make`: the pipeline prebuild with no title after it
+/// (`victory_gpu::pipeline::prebuild_only`), a host GPU failure meanwhile
+/// ending the process as it ends a title's run.
+pub fn prebuild_pipelines_only(title: &str, window: bool) -> Result<victory_gpu::pipeline::Made, String> {
+    victory_gpu::on_failure(host_gpu_failed);
+    victory_gpu::pipeline::prebuild_only(title, window)
+}
+
 pub(crate) fn module() -> HleModule {
     HleModule {
         name: "d3d12x",

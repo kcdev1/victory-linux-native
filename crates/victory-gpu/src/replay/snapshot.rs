@@ -252,6 +252,13 @@ fn copy(
     barriers(&list.list, &textures, state, true);
     list.close();
     host.execute(&[&list]);
+    // Put back from a snapshot: an upload that has run (`crate::show_after`
+    // would hold a slot back for one that never comes).
+    if !into_buffer {
+        for t in &textures {
+            t.note_upload();
+        }
+    }
     true
 }
 

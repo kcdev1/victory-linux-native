@@ -368,12 +368,10 @@ pub(crate) fn ask_ahead_done() {
 /// submission. With the switch the journal answers all of them from one
 /// asking made when the submission starts.
 ///
-/// What changes: memory the title's other threads write while the
-/// submission is being prepared is seen by the next submission's asking,
-/// not by this one's later groups. What this submission's lists read was
-/// written before they were submitted, so before the asking. Our own
-/// writes into title memory while preparing are told to the journal
-/// ([`wrote`]) or end the asking ([`ask_once_end`]).
+/// The journal serves later groups while its answer is current. On Linux,
+/// a refresh asks again if the title reopened a page or an alias owes a
+/// written answer. Our own writes into title memory while preparing are
+/// told to the journal ([`wrote`]) or end the asking ([`ask_once_end`]).
 pub(crate) fn once() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     // On by default since run 81 (with card buffers: 375-450 ms a frame
@@ -556,16 +554,23 @@ fn ask_kernel(j: &mut Journal, first: usize, last: usize) -> Option<bool> {
     Some(false)
 }
 
-/// What [`writes`] would say of `[start, end)` from the journal alone, if
-/// the range lies in one asked ahead ([`ask_ahead`], [`ask_once`]): the
-/// pages written since tracking began and the asking that last found each
-/// written, with the number of the asking that stands (as [`writes`] gives
-/// it). `None` if the kernel would have to be asked.
+/// The latest write-watch answer for this range, if it is still current.
+/// This does not ask the kernel or mark a new page as watched.
 pub(crate) fn asked(start: usize, end: usize) -> Option<(u64, Vec<(usize, u64)>)> {
     let (first, last) = (start / PAGE, end.div_ceil(PAGE));
     let j = journal();
-    j.ahead_holds(first, last, true)
+    (j.ahead_holds(first, last, true) && ahead_current(first, last))
         .then(|| (j.ahead_asked, j.written.range(first..last).map(|(&p, &w)| (p, w)).collect()))
+}
+
+fn ahead_current(first: usize, last: usize) -> bool {
+    #[cfg(not(windows))]
+    return !victory_loader::linux::watch::needs_asking(first, last);
+    #[cfg(windows)]
+    {
+        let _ = (first, last);
+        true
+    }
 }
 
 /// The pages of `[start, end)` (whole pages) as last written, for pages
@@ -577,10 +582,11 @@ pub(crate) fn writes(start: usize, end: usize, guarded: bool) -> Option<(u64, Ve
     let (first, last) = (start / PAGE, end.div_ceil(PAGE));
     let mut j = journal();
     let j = &mut *j;
-    // Asked ahead with the submission's other ranges: the journal has it
-    // (unless the asker wants no answer for views and the range may hold
-    // some: then as without the asking ahead).
-    if j.ahead_holds(first, last, guarded) {
+    // A title thread can reopen pages after the submission's asking and
+    // before this refresh. On Linux, detect that before using the journal.
+    if j.ahead_holds(first, last, guarded) && ahead_current(first, last) {
+        #[cfg(feature = "diagnostics")]
+        crate::geo_lag::trace_watch(start, end, j.ahead_asked, true);
         return Some((
             j.ahead_asked,
             j.written
@@ -612,6 +618,8 @@ pub(crate) fn writes(start: usize, end: usize, guarded: bool) -> Option<(u64, Ve
     for page in pages {
         j.written.insert(page, now);
     }
+    #[cfg(feature = "diagnostics")]
+    crate::geo_lag::trace_watch(start, end, now, false);
     Some((
         now,
         j.written
@@ -1567,6 +1575,25 @@ mod linux_tests {
         let (again, written) = writes(base, base + 4 * PAGE, true).unwrap();
         assert!(again > later);
         assert_eq!(written, vec![(first, now), (first + 1, again), (first + 2, now), (first + 3, now)]);
+        vm::free(base, 0, vm::MEM_RELEASE).unwrap();
+    }
+
+    #[test]
+    fn a_page_reopened_after_the_submission_asking_is_reported_again() {
+        let _turn = TURNS.lock().unwrap_or_else(|e| e.into_inner());
+        victory_loader::linux::signals::install();
+        let base = vm::alloc(0, 2 * PAGE, vm::MEM_RESERVE | vm::MEM_COMMIT, vm::PAGE_READWRITE, vm::PAGE).unwrap();
+        let end = base + 2 * PAGE;
+        ask_once(&[(base, end)]);
+        let (early, _) = asked(base, end).expect("cached submission asking");
+        // SAFETY: our allocation, write-watched by the installed handler.
+        unsafe { ((base + PAGE + 8) as *mut u8).write_volatile(1) };
+        assert!(asked(base, end).is_none());
+        let (later, written) = writes(base, end, true).expect("fresh asking");
+        assert!(later > early);
+        assert_eq!(written, [(base / PAGE, early), (base / PAGE + 1, later)]);
+        assert!(asked(base, end).is_some());
+        ask_once_end();
         vm::free(base, 0, vm::MEM_RELEASE).unwrap();
     }
 

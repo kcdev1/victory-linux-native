@@ -371,8 +371,9 @@ pub(crate) struct Store<T> {
     /// of the same shape, or let go for the room.
     free: HashMap<TailShape, Vec<Block<T>>>,
     /// Given back while a submission may still read them: with the number
-    /// of the last submission started then.
-    retired: VecDeque<(u64, TailShape, Block<T>)>,
+    /// of the last submission started then, and the moment (milliseconds)
+    /// their rest is over (0: none, `VICTORY_POOL_REST_MS` unset).
+    retired: VecDeque<(u64, u64, TailShape, Block<T>)>,
 }
 
 /// A run of blocks and what lies there.
@@ -392,14 +393,29 @@ impl<T> Store<T> {
         (self.used.iter().filter(|&&u| u).count() as u32, self.used.len() as u32)
     }
 
-    /// Those retired whose submissions have all finished (`finished`) can
-    /// be used again.
-    pub(crate) fn settle(&mut self, finished: u64) {
-        while self.retired.front().is_some_and(|r| r.0 <= finished) {
-            if let Some((_, shape, block)) = self.retired.pop_front() {
+    /// Those retired whose submissions have all finished (`finished`) and
+    /// whose rest is over at `now` (milliseconds) can be used again. How
+    /// many of them had a rest.
+    ///
+    /// The rest (`VICTORY_POOL_REST_MS`, `crate::guards`; off unless set):
+    /// a piece is not handed to another texture the moment the last
+    /// submission known to read it has finished. After foxhound
+    /// (crates/victory-gpu/src/pool.rs, `REST`, as of 94c3c5f).
+    pub(crate) fn settle(&mut self, finished: u64, now: u64) -> u32 {
+        let mut rested = 0;
+        while self.retired.front().is_some_and(|r| r.0 <= finished && r.1 <= now) {
+            if let Some((_, ripe, shape, block)) = self.retired.pop_front() {
+                rested += u32::from(ripe != 0);
                 self.free.entry(shape).or_default().push(block);
             }
         }
+        rested
+    }
+
+    /// The pieces given back that wait on, and their blocks: for their
+    /// submissions, or for their rest.
+    pub(crate) fn waiting(&self) -> (u32, u32) {
+        (self.retired.len() as u32, self.retired.iter().map(|r| r.3.n).sum())
     }
 
     /// A free stand-in of `shape`, its blocks still taken.
@@ -452,9 +468,10 @@ impl<T> Store<T> {
     }
 
     /// A stand-in no slot shows any more, given back while submissions up
-    /// to `started` may read it.
-    pub(crate) fn give_back(&mut self, shape: TailShape, block: Block<T>, started: u64) {
-        self.retired.push_back((started, shape, block));
+    /// to `started` may read it, to rest until `ripe` (milliseconds; 0: no
+    /// rest).
+    pub(crate) fn give_back(&mut self, shape: TailShape, block: Block<T>, started: u64, ripe: u64) {
+        self.retired.push_back((started, ripe, shape, block));
     }
 }
 
@@ -856,15 +873,22 @@ fn shape_info(state: &mut State, shape: &TailShape, block: u64) -> Option<Arc<Sh
 fn settle(state: &mut State) {
     let finished = crate::host::finished();
     let given = std::mem::take(&mut *GIVEN.lock().unwrap_or_else(|e| e.into_inner()));
+    // `VICTORY_POOL_REST_MS` (unset: no rest, and the clock is not asked).
+    let rest = crate::guards::pool_rest_ms();
+    let now = if rest == 0 { 0 } else { crate::host::now_ms() };
+    let ripe = if rest == 0 { 0 } else { now + rest };
     if let Some(pool) = state.pool.as_mut() {
         for (started, shape, first, n, item, discard) in given {
             if discard {
                 pool.store.give_back_now(Block { first, n, item });
             } else {
-                pool.store.give_back(shape, Block { first, n, item }, started);
+                pool.store.give_back(shape, Block { first, n, item }, started, ripe);
             }
         }
-        pool.store.settle(finished);
+        let rested = pool.store.settle(finished, now);
+        if rest != 0 {
+            crate::guards::rested(rested, pool.store.waiting());
+        }
     }
     if let Some((_, _, ring)) = state.ring.as_mut() {
         ring.settle(finished);
@@ -1029,7 +1053,12 @@ fn make_timed(resource: &[u32; 14], desc: &[u32; 16], handle: u64, key: u64, fra
         let (taken, reused) = match pool.store.reuse(&shape) {
             Some(b) => (b, true),
             None => {
-                let first = pool.store.take(blocks, align).ok_or(Skip::PoolFull)?;
+                let Some(first) = pool.store.take(blocks, align) else {
+                    if crate::guards::pool_rest_ms() != 0 && pool.store.waiting().0 != 0 {
+                        crate::guards::rest_full();
+                    }
+                    return Err(Skip::PoolFull);
+                };
                 let mut placed: Option<ID3D12Resource> = None;
                 // SAFETY: blocks of the pool's heap taken for it alone.
                 let made = unsafe {
@@ -1060,7 +1089,8 @@ fn make_timed(resource: &[u32; 14], desc: &[u32; 16], handle: u64, key: u64, fra
         let fail = |state: &mut State, taken: Block<ID3D12Resource>, why: Skip| {
             if let Some(pool) = state.pool.as_mut() {
                 if reused {
-                    pool.store.give_back(shape, taken, 0);
+                    // (No rest: nothing was shown it since it was free.)
+                    pool.store.give_back(shape, taken, 0, 0);
                 } else {
                     pool.store.give_back_now(taken);
                 }
@@ -1679,17 +1709,17 @@ mod tests {
         assert_eq!(store.used(), (5, 8));
         // Given back while submission 10 may read it: not reused before
         // it has finished.
-        store.give_back(shape(0), Block { first: a, n: 2, item: 7 }, 10);
-        store.settle(9);
+        store.give_back(shape(0), Block { first: a, n: 2, item: 7 }, 10, 0);
+        store.settle(9, 0);
         assert!(store.reuse(&shape(0)).is_none());
-        store.settle(10);
+        store.settle(10, 0);
         assert!(store.reuse(&shape(1)).is_none());
         let again = store.reuse(&shape(0)).unwrap();
         assert_eq!((again.first, again.n, again.item), (0, 2, 7));
         // Still taken while reused.
         assert_eq!(store.used(), (5, 8));
-        store.give_back(shape(0), again, 11);
-        store.settle(11);
+        store.give_back(shape(0), again, 11, 0);
+        assert_eq!(store.settle(11, 0), 0);
         // The last three blocks taken: two more fit only where the free
         // one lies, which is let go.
         assert_eq!(store.take(3, 1), Some(5));
@@ -1706,6 +1736,44 @@ mod tests {
         // Given back at once (never shown).
         aligned.give_back_now(Block { first: 4, n: 2, item: 0 });
         assert_eq!(aligned.used(), (1, 16));
+    }
+
+    /// With a rest (`VICTORY_POOL_REST_MS`) a piece given back is not used
+    /// again, for its shape or for its blocks, before the rest is over,
+    /// though its submissions have finished; and not before they have,
+    /// though it has rested.
+    #[test]
+    fn a_piece_given_back_rests_before_it_is_used_again() {
+        let mut store: Store<u32> = Store::new(4);
+        let a = store.take(2, 1).unwrap();
+        let b = store.take(2, 1).unwrap();
+        // Given back at 1,000 ms with a rest of 2,500 ms, while submission
+        // 10 may read it.
+        store.give_back(shape(0), Block { first: a, n: 2, item: 7 }, 10, 3500);
+        assert_eq!(store.waiting(), (1, 2));
+        // Its submission has finished, its rest is not over: it is not
+        // reused, and its blocks are not let go for another shape.
+        assert_eq!(store.settle(10, 3499), 0);
+        assert!(store.reuse(&shape(0)).is_none());
+        assert_eq!(store.take(1, 1), None);
+        assert_eq!(store.used(), (4, 4));
+        // A second one, read by submission 12.
+        store.give_back(shape(1), Block { first: b, n: 2, item: 8 }, 12, 3600);
+        // Both rests are over, submission 12 has not finished: the first
+        // is free, the second waits as it did without a rest.
+        assert_eq!(store.settle(11, 4000), 1);
+        assert_eq!(store.waiting(), (1, 2));
+        assert!(store.reuse(&shape(1)).is_none());
+        let again = store.reuse(&shape(0)).unwrap();
+        assert_eq!((again.first, again.item), (a, 7));
+        assert_eq!(store.settle(12, 4000), 1);
+        assert_eq!(store.waiting(), (0, 0));
+        assert!(store.reuse(&shape(1)).is_some());
+        // No rest (the switch unset): free with the submission, whatever
+        // the clock says, and not counted as rested.
+        store.give_back(shape(0), again, 13, 0);
+        assert_eq!(store.settle(13, 0), 0);
+        assert!(store.reuse(&shape(0)).is_some());
     }
 
     /// The ring takes spans in order, wraps to its start, and frees the

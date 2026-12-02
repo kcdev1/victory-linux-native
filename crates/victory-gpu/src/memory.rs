@@ -296,16 +296,32 @@ pub(crate) fn ready(
     // dispatches hundreds of times a frame.
     // shortcut: a copy another list numbers meanwhile is brought up to date
     // by that list's submission, which may run after this one's.
+    // With host structures on (`VICTORY_HOST_RT`), where a shader that
+    // stores only through its views declares no copy written
+    // (`crate::draw`'s `address_writes`), the next that stores by address
+    // declares every copy the list has not declared yet, each once
+    // ([`to_declare`]): also one numbered earlier in the list by a
+    // dispatch that declared nothing, which the latch below leaves out.
+    // Without them, the latch as it was: all copies at the list's first
+    // dispatch that stores, then those numbered in the same call.
     const READ: usize = usize::MAX - 0x6d;
     const WRITE: usize = usize::MAX - 0x6e;
     let first_read = list.first_use(READ);
-    let first_write = writes && list.first_use(WRITE);
+    let declare = if crate::host_rt::on() {
+        list.memory_declare(m.copies.len(), writes)
+    } else if writes && list.first_use(WRITE) {
+        0..m.copies.len()
+    } else if writes {
+        numbered..m.copies.len()
+    } else {
+        0..0
+    };
     for (n, shadow) in m.copies.iter().enumerate() {
         let (start, len) = shadow.span();
         if first_read || n >= numbered {
             shadow.refresh(list, start, len);
         }
-        if writes && (first_write || n >= numbered) {
+        if declare.contains(&n) {
             shadow.gpu_writes(list, start, len);
         }
     }
@@ -319,4 +335,53 @@ pub(crate) fn ready(
         // Where shaders find that slot (a dynamic one).
         base: heap.shader_index(base),
     })
+}
+
+/// Of the `numbered` copies (copies are only ever added, so those a list
+/// declared written are the first `declared`), those a dispatch declares
+/// written now: with `writes`, every one the list has not declared since
+/// its reset, `declared` moved past them. A copy numbered earlier in the
+/// list by a dispatch that does not store is declared by the next one that
+/// does; none is declared twice in a list.
+pub(crate) fn to_declare(declared: &mut usize, numbered: usize, writes: bool) -> std::ops::Range<usize> {
+    if !writes {
+        return 0..0;
+    }
+    let from = (*declared).min(numbered);
+    *declared = (*declared).max(numbered);
+    from..numbered
+}
+
+#[cfg(test)]
+mod tests {
+    use super::to_declare;
+
+    /// One list: a dispatch that stores by address (A) declares the copies
+    /// numbered so far; one that does not (B) numbers another and declares
+    /// nothing; the next that stores (C) declares that one, though no copy
+    /// was numbered in its own call (the rule of one latch per list and the
+    /// copies numbered in the same call left it out, and C's stores into it
+    /// were never copied back). Each copy is declared once a list; a new
+    /// list (reset) declares all again.
+    #[test]
+    fn a_writer_declares_every_copy_the_list_has_not() {
+        let mut declared = 0;
+        assert_eq!(to_declare(&mut declared, 3, true), 0..3);
+        assert_eq!(to_declare(&mut declared, 4, false), 0..0);
+        assert_eq!(to_declare(&mut declared, 4, true), 3..4);
+        assert_eq!(to_declare(&mut declared, 4, true), 4..4);
+        assert_eq!(to_declare(&mut declared, 6, true), 4..6);
+        assert_eq!(declared, 6);
+        // The latch (kept without host structures), on the same calls: C
+        // (latch used, 4 numbered before its call and after) declares none.
+        let latch = |first_write: bool, before: usize, now: usize| (0..now).filter(|&n| first_write || n >= before).count();
+        assert_eq!(latch(false, 4, 4), 0);
+        let mut reset = 0;
+        assert_eq!(to_declare(&mut reset, 6, true), 0..6);
+        // A list whose first dispatch does not store declares nothing yet.
+        let mut late = 0;
+        assert_eq!(to_declare(&mut late, 5, false), 0..0);
+        assert_eq!(late, 0);
+        assert_eq!(to_declare(&mut late, 5, true), 0..5);
+    }
 }

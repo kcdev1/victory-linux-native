@@ -656,6 +656,124 @@ fn v_cmp_lg_is_false_for_nan() {
     }
 }
 
+/// `VICTORY_NAN_EXACT` (mandy a4fcebbf1's mechanism): the fourteen f32
+/// compares other than `f` and `tru` give what the hardware's give, for
+/// numbers and for NaNs of every kind, lowered with the rule and without
+/// it (where the driver folds no NaN case the two agree; the rule is for
+/// where it does). Skipped without a device.
+#[test]
+#[allow(clippy::neg_cmp_op_on_partial_ord, clippy::nonminimal_bool, clippy::double_comparisons)]
+fn float_compares_with_nan_by_the_bits_and_without() {
+    type Compare = fn(f32, f32) -> bool;
+    let compares: [(u16, &str, Compare); 14] = [
+        (0x001, "lt", |a, b| a < b),
+        (0x002, "eq", |a, b| a == b),
+        (0x003, "le", |a, b| a <= b),
+        (0x004, "gt", |a, b| a > b),
+        (0x005, "lg", |a, b| a < b || a > b),
+        (0x006, "ge", |a, b| a >= b),
+        (0x007, "o", |a, b| !a.is_nan() && !b.is_nan()),
+        (0x008, "u", |a, b| a.is_nan() || b.is_nan()),
+        (0x009, "nge", |a, b| !(a >= b)),
+        (0x00a, "nlg", |a, b| !(a < b || a > b)),
+        (0x00b, "ngt", |a, b| !(a > b)),
+        (0x00c, "nle", |a, b| !(a <= b)),
+        (0x00d, "neq", |a, b| !(a == b)),
+        (0x00e, "nlt", |a, b| !(a < b)),
+    ];
+    let f = f32::to_bits;
+    let (nan, signalling, negative) = (f32::NAN.to_bits(), 0x7F80_0001u32, 0xFFC0_0000u32);
+    let (inf, ninf) = (f32::INFINITY.to_bits(), f32::NEG_INFINITY.to_bits());
+    let inputs: Vec<[u32; 4]> = [
+        (f(1.0), f(2.0)),
+        (f(2.0), f(1.0)),
+        (f(1.0), f(1.0)),
+        (f(0.0), f(-0.0)),
+        (inf, ninf),
+        (inf, inf),
+        (nan, f(1.0)),
+        (f(1.0), nan),
+        (nan, nan),
+        (signalling, f(0.0)),
+        (negative, negative),
+        (nan, inf),
+    ]
+    .iter()
+    .map(|&(a, b)| [a, b, 0, 0])
+    .collect();
+    for on in [false, true] {
+        for (op, name, compare) in compares {
+            // v_cmp_<name>_f32_e64 s20, v1, v2; v_cndmask_b32_e64 v0, 0, 1, s20
+            let mut body = vop3(op, 20, vgpr(1), vgpr(2), 0x80).to_vec();
+            body.extend_from_slice(&vop3(0x101, 0, 0x80, 0x81, sgpr(20)));
+            crate::nan_exact::TEST_ON.set(Some(on));
+            let shader = build_valu_cs(&body);
+            crate::nan_exact::TEST_ON.set(None);
+            run_cases(&shader, &inputs, |backend, _, inp, got| {
+                let want = u32::from(compare(f32::from_bits(inp[0]), f32::from_bits(inp[1])));
+                assert_eq!(
+                    got, want,
+                    "{backend}: v_cmp_{name}_f32({:#010x}, {:#010x}) = {got}, want {want} (by the bits: {on})",
+                    inp[0], inp[1],
+                );
+            });
+        }
+    }
+}
+
+/// dxil-spirv (vkd3d-proton's translator, what the NVIDIA driver is handed
+/// on Linux) takes each float compare lowered with `VICTORY_NAN_EXACT`,
+/// the SPIR-V validates, and it tells the NaN on the bits (an integer
+/// mask and compare) with no `isnan` left; without the rule
+/// `v_cmp_u_f32` is an `isnan`. Skipped without
+/// `VICTORY_DXIL_SPIRV`; `VICTORY_DXIL_SPIRV_SHOW=1` prints the GLSL.
+#[test]
+fn dxil_spirv_takes_the_float_compares_by_the_bits() {
+    let Some(tool) = std::env::var_os("VICTORY_DXIL_SPIRV") else {
+        eprintln!("VICTORY_DXIL_SPIRV names no dxil-spirv; skipped");
+        return;
+    };
+    let dir = std::env::temp_dir().join(format!("victory-nan-exact-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let glsl_of = |op: u16, on: bool| {
+        // v_cmp_<op>_f32_e64 s20, v1, v2; v_cndmask_b32_e64 v0, 0, 1, s20
+        let mut body = vop3(op, 20, vgpr(1), vgpr(2), 0x80).to_vec();
+        body.extend_from_slice(&vop3(0x101, 0, 0x80, 0x81, sgpr(20)));
+        crate::nan_exact::TEST_ON.set(Some(on));
+        let shader = build_valu_cs(&body);
+        crate::nan_exact::TEST_ON.set(None);
+        let name = format!("cmp-{op:02x}-{}", u8::from(on));
+        let (input, glsl) = (dir.join(format!("{name}.dxil")), dir.join(format!("{name}.glsl")));
+        std::fs::write(&input, &shader.dxil).unwrap();
+        let dwords = shader.user_data_dwords().max(1).to_string();
+        let out = std::process::Command::new(&tool)
+            .arg(&input)
+            .args(["--validate", "--bindless", "--root-constant", "0", "0", "0", &dwords, "--glsl", "--output"])
+            .arg(&glsl)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{name}: {}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let text = std::fs::read_to_string(&glsl).unwrap_or_default();
+        if std::env::var_os("VICTORY_DXIL_SPIRV_SHOW").is_some() {
+            eprintln!("== {name}\n{text}");
+        }
+        text
+    };
+    for op in 0x001..=0x00eu16 {
+        let text = glsl_of(op, true);
+        // (bits & 0x7FFFFFFF) > 0x7F800000, on the register's own integer.
+        assert!(text.contains("& 2147483647u) > 2139095040u"), "{op:#x}: no test on the bits\n{text}");
+        assert!(!text.contains("isnan"), "{op:#x}: a float NaN test is left\n{text}");
+    }
+    assert!(glsl_of(0x008, false).contains("isnan"), "v_cmp_u_f32 without the rule is the float test");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn v_fract_f32_never_returns_one() {
     // v_fract_f32 v0, v1 (VOP1 opcode 0x020)

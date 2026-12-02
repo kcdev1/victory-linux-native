@@ -161,6 +161,15 @@ pub struct Hosted {
     pub reads: Vec<Reg>,
     pub writes: Vec<Reg>,
     pub exec_copies: Vec<u8>,
+    /// `(s, v)`: EXEC where the region leaves is the lanes of its entry
+    /// whose `v<v>` the stand-in left not 0 (a region with holes only): the
+    /// entry saves EXEC in `s<s>` (`s_mov_b32`) before its jump, and after
+    /// the stand-in (and its EXEC copy) EXEC is put back from it and
+    /// narrowed (`v_cmpx_ne_u32 exec_lo, 0, v<v>`).
+    pub narrow: Option<(u8, u8)>,
+    /// Instructions outside the region that only its own branches reach (a
+    /// loop's back edge target before the entry): removed with it.
+    pub dead: Vec<usize>,
 }
 
 /// [`build`] with the regions `hosted` replaced by their stand-ins.
@@ -190,8 +199,28 @@ pub fn build_hosted(code: &[u8], wave64: bool, vgprs: u16, hosted: &[Hosted]) ->
     }
     leaders.sort_unstable();
     leaders.dedup();
+    // A branch to the entry of a hosted region without parts lands on what
+    // stands there now: the entry holds nothing (the stand-in sits before
+    // the region's exit), and where the instruction before it does not
+    // fall through, the stand-in leads a block of its own and the entry's
+    // would be empty, ending the program there with the stand-in out of
+    // reach. Such an entry is no block: a branch to it goes to the block
+    // after it. (A region of parts has its own jump at its entry; every
+    // other leader is as it was.)
+    let mut moved: Vec<(usize, usize)> = Vec::new();
+    for h in hosted.iter().filter(|h| h.holes.is_empty()) {
+        let Ok(j) = leaders.binary_search(&h.entry) else { continue };
+        let first = list.get(list.partition_point(|i| i.offset < h.entry)).map(|i| i.offset);
+        if let (Some(first), Some(&next)) = (first, leaders.get(j + 1))
+            && next <= first
+        {
+            moved.push((h.entry, next));
+            leaders.remove(j);
+        }
+    }
     let parked = unspill(&mut list, &leaders, wave64, lanes, vgprs);
     let block_at = |offset: usize| {
+        let offset = moved.iter().find(|m| m.0 == offset).map_or(offset, |m| m.1);
         leaders
             .binary_search(&offset)
             .map_err(|_| isa(offset, "jump into a block"))
@@ -308,8 +337,8 @@ fn host_regions(
         let (Some(_), Some(_)) = (at(list, h.entry), at(list, h.exit)) else {
             return refuse(h.entry, "a hosted region not on instruction boundaries");
         };
-        if h.exit < h.entry + 8 || h.exec_copies.len() > 1 {
-            return refuse(h.entry, "a hosted region too short, or with more than one EXEC copy");
+        if h.exit < h.entry + 8 || h.exec_copies.len() > 1 || h.narrow.is_some() {
+            return refuse(h.entry, "a hosted region too short, or with more than one EXEC copy or a narrowing");
         }
         let stand_in = h.exit - 8;
         for &k in &h.kept {
@@ -340,6 +369,12 @@ fn host_regions(
             add.push(gfx10::Instruction::new(h.exit - 4, gfx10::Encoding::Sop1, 3, vec![word]));
         }
         list.splice(n..n, add);
+    }
+    for h in hosted.iter().filter(|h| !h.dead.is_empty()) {
+        if h.dead.iter().any(|&o| (h.entry..h.exit).contains(&o)) {
+            return refuse(h.entry, "a hosted region's dead code inside it");
+        }
+        list.retain(|i| !h.dead.contains(&i.offset));
     }
     Ok(())
 }
@@ -419,7 +454,7 @@ fn place_parts(list: &mut Vec<gfx10::Instruction>, h: &Hosted) -> Result<(), Sha
     // The stand-in, its EXEC copy and the jump to the exit in the part
     // that holds the place (each 4 bytes), after the kept ones; the
     // entry's jump in place of the entry's first instruction.
-    let used = 4 * (2 + h.exec_copies.len());
+    let used = 4 * (2 + h.exec_copies.len() + 2 * usize::from(h.narrow.is_some()));
     let part_end = h
         .holes
         .iter()
@@ -432,7 +467,14 @@ fn place_parts(list: &mut Vec<gfx10::Instruction>, h: &Hosted) -> Result<(), Sha
     if stand_in + used > part_end || !h.contains(stand_in) || !kept_in_order || !one_part || first == h.entry {
         return refuse(h.entry, "no room for a hosted region's stand-in in its part");
     }
-    let (Some(to_first), Some(to_exit)) = (branch_at(h.entry, first), branch_at(stand_in + used - 4, h.exit)) else {
+    // (a narrowing saves EXEC at the entry, before its jump: the entry's
+    // first part has room for both, none of it kept)
+    let jump = h.entry + 4 * usize::from(h.narrow.is_some());
+    let first_end = h.holes.first().map_or(h.exit, |hole| hole.0);
+    if h.narrow.is_some() && (jump + 4 > first_end || h.kept.iter().any(|&k| k < jump + 4)) {
+        return refuse(h.entry, "no room for a hosted region's EXEC save at its entry");
+    }
+    let (Some(to_first), Some(to_exit)) = (branch_at(jump, first), branch_at(stand_in + used - 4, h.exit)) else {
         return refuse(h.entry, "a hosted region's jumps out of reach");
     };
     list.retain(|i| !h.contains(i.offset) || h.kept.contains(&i.offset));
@@ -442,11 +484,25 @@ fn place_parts(list: &mut Vec<gfx10::Instruction>, h: &Hosted) -> Result<(), Sha
         let word = 0xbe80_0300 | u32::from(s) << 16 | u32::from(EXEC);
         add.push(gfx10::Instruction::new(stand_in + 4 * (1 + k), gfx10::Encoding::Sop1, 3, vec![word]));
     }
+    if let Some((save, v)) = h.narrow {
+        let at = stand_in + 4 * (1 + h.exec_copies.len());
+        // s_mov_b32 exec_lo, s<save>
+        let restore = 0xbefe_0300 | u32::from(save);
+        add.push(gfx10::Instruction::new(at, gfx10::Encoding::Sop1, 3, vec![restore]));
+        // v_cmpx_ne_u32 exec_lo, 0, v<v>
+        let narrow = 0x7daa_0080 | u32::from(v) << 9;
+        add.push(gfx10::Instruction::new(at + 4, gfx10::Encoding::Vopc, 0xd5, vec![narrow]));
+    }
     add.push(to_exit);
     let n = list.partition_point(|i| i.offset < stand_in);
     list.splice(n..n, add);
     let n = list.partition_point(|i| i.offset < h.entry);
     list.insert(n, to_first);
+    if let Some((save, _)) = h.narrow {
+        // s_mov_b32 s<save>, exec_lo
+        let word = 0xbe80_0300 | u32::from(save) << 16 | u32::from(EXEC);
+        list.insert(n, gfx10::Instruction::new(h.entry, gfx10::Encoding::Sop1, 3, vec![word]));
+    }
     Ok(())
 }
 
@@ -1829,6 +1885,8 @@ mod tests {
             reads: vec![Reg::V(0)],
             writes: vec![Reg::V(2)],
             exec_copies: vec![9],
+            narrow: None,
+            dead: vec![],
         };
         let p = build_hosted(&code, false, 256, &[region.clone()]).unwrap();
         let insts = &p.blocks[0].insts;
@@ -1852,6 +1910,156 @@ mod tests {
         let code: Vec<u8> = into.iter().flat_map(|w| w.to_le_bytes()).collect();
         let r = Hosted { entry: 4, exit: 16, kept: vec![], ..region };
         assert!(matches!(build_hosted(&code, false, 256, &[r]), Err(ShaderError::Unsupported { .. })));
+    }
+
+    /// A region without parts whose entry only a branch reaches (the
+    /// instruction before it jumps away): the branch lands on the stand-in,
+    /// which sits before the region's exit, and the code after the region
+    /// sees the stand-in's values on that way and the other's on the other.
+    #[test]
+    fn a_branch_to_a_hosted_regions_entry_lands_on_its_stand_in() {
+        const MOV_V1_V0: u32 = 0x7E02_0300; // v_mov_b32 v1, v0
+        const MOV_V2_V1: u32 = 0x7E04_0301; // v_mov_b32 v2, v1
+        const MOV_V3_V2: u32 = 0x7E06_0302; // v_mov_b32 v3, v2
+        const SCC1_TO_12: u32 = 0xBF85_0002; // s_cbranch_scc1 (from 0) to 12
+        const BRANCH_TO_32: u32 = 0xBF82_0005; // s_branch (from 8) to 32
+        let words = [
+            SCC1_TO_12,   // 0
+            MOV_V2_V1,    // 4
+            BRANCH_TO_32, // 8
+            MOV_V1_V0,    // 12: the entry
+            MOV_V2_V1,    // 16
+            MOV_V1_V0,    // 20
+            MOV_V2_V1,    // 24
+            MOV_V1_V0,    // 28
+            MOV_V3_V2,    // 32: the exit
+            S_ENDPGM,     // 36
+        ];
+        let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let region = Hosted {
+            id: 11,
+            entry: 12,
+            exit: 32,
+            holes: vec![],
+            kept: vec![],
+            reads: vec![Reg::V(0)],
+            writes: vec![Reg::V(2)],
+            exec_copies: vec![9],
+            narrow: None,
+            dead: vec![],
+        };
+        let p = build_hosted(&code, false, 256, std::slice::from_ref(&region)).unwrap();
+        let mut names: Vec<(usize, &str)> =
+            p.blocks.iter().flat_map(|b| &b.insts).map(|i| (i.machine.offset, i.name())).collect();
+        names.sort();
+        assert_eq!(
+            names,
+            [
+                (0, "s_cbranch_scc1"),
+                (4, "v_mov_b32"),
+                (8, "s_branch"),
+                (24, gfx10::HOSTED),
+                (28, "s_mov_b32"),
+                (32, "v_mov_b32"),
+                (36, "s_endpgm")
+            ]
+        );
+        // No block is empty, and the first one's branch is taken to the
+        // stand-in's.
+        assert!(p.blocks.iter().all(|b| !b.insts.is_empty()));
+        let host = p.blocks.iter().position(|b| b.insts[0].machine.hosted_region() == Some(11)).unwrap();
+        assert!(matches!(p.blocks[0].exit, Exit::Branch { taken, .. } if taken == host));
+        assert_eq!(p.blocks[host].preds, [0]);
+        // v3 = v2 at the exit joins the stand-in's v2 and the other way's.
+        let stand_in = &p.blocks[host].insts[0];
+        let exit = p.blocks.iter().find(|b| b.offset == 32).unwrap();
+        let phi = exit.phis.iter().find(|f| f.reg == Reg::V(2)).expect("a join of v2 at the exit");
+        assert!(phi.args.contains(&stand_in.write(Reg::V(2)).unwrap()));
+        assert_eq!(exit.insts[0].read(Reg::V(2)), Some(phi.value));
+        // Unspliced, the branch's target is the entry's own instruction.
+        let p0 = build(&code, false, 256).unwrap();
+        assert!(p0.blocks.iter().any(|b| b.offset == 12 && b.insts[0].machine.offset == 12));
+    }
+
+    /// A region that narrows EXEC where it leaves (`Hosted::narrow`) and
+    /// takes its loop's back edge target before its entry with it
+    /// (`Hosted::dead`): the entry saves EXEC before its jump, the stand-in
+    /// is followed by EXEC put back and narrowed to its output's lanes, and
+    /// the dead code is gone.
+    #[test]
+    fn a_hosted_region_narrows_exec_and_takes_its_dead_code() {
+        const MOV_V1_V0: u32 = 0x7E02_0300; // v_mov_b32 v1, v0
+        const MOV_V2_V1: u32 = 0x7E04_0301; // v_mov_b32 v2, v1
+        const MOV_V3_V2: u32 = 0x7E06_0302; // v_mov_b32 v3, v2
+        const SCC1_TO_28: u32 = 0xBF85_0006; // s_cbranch_scc1 (from 0) to 28
+        const BRANCH_TO_16: u32 = 0xBF82_0002; // s_branch (from 4) to 16
+        const BRANCH_TO_36: u32 = 0xBF82_0002; // s_branch (from 24) to 36
+        const SCC1_TO_8: u32 = 0xBF85_FFF3; // s_cbranch_scc1 (from 56) to 8
+        let words = [
+            SCC1_TO_28,   // 0
+            BRANCH_TO_16, // 4
+            MOV_V1_V0,    // 8: dead (the back edge's target)
+            MOV_V1_V0,    // 12: dead
+            MOV_V2_V1,    // 16: the entry
+            MOV_V1_V0,    // 20
+            BRANCH_TO_36, // 24
+            MOV_V3_V2,    // 28: the hole
+            S_ENDPGM,     // 32
+            MOV_V1_V0,    // 36: the second part
+            MOV_V2_V1,    // 40: kept
+            MOV_V1_V0,    // 44
+            MOV_V1_V0,    // 48
+            MOV_V1_V0,    // 52
+            SCC1_TO_8,    // 56: the back edge
+            MOV_V3_V2,    // 60: the exit
+            S_ENDPGM,     // 64
+        ];
+        let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let region = Hosted {
+            id: 9,
+            entry: 16,
+            exit: 60,
+            holes: vec![(28, 36)],
+            kept: vec![40],
+            reads: vec![Reg::V(0)],
+            writes: vec![Reg::V(2)],
+            exec_copies: vec![],
+            narrow: Some((10, 2)),
+            dead: vec![8, 12],
+        };
+        let p = build_hosted(&code, false, 256, std::slice::from_ref(&region)).unwrap();
+        let mut names: Vec<(usize, &str)> =
+            p.blocks.iter().flat_map(|b| &b.insts).map(|i| (i.machine.offset, i.name())).collect();
+        names.sort();
+        assert_eq!(
+            names,
+            [
+                (0, "s_cbranch_scc1"),
+                (4, "s_branch"),
+                (16, "s_mov_b32"),
+                (20, "s_branch"),
+                (28, "v_mov_b32"),
+                (32, "s_endpgm"),
+                (40, "v_mov_b32"),
+                (44, gfx10::HOSTED),
+                (48, "s_mov_b32"),
+                (52, "v_cmpx_ne_u32"),
+                (56, "s_branch"),
+                (60, "v_mov_b32"),
+                (64, "s_endpgm")
+            ]
+        );
+        let insts: Vec<&Inst> = p.blocks.iter().flat_map(|b| &b.insts).collect();
+        let at = |o: usize| insts.iter().find(|i| i.machine.offset == o).unwrap();
+        let stand_in = insts.iter().find(|i| i.machine.hosted_region() == Some(9)).unwrap();
+        // the save at the entry, put back after the stand-in; the narrowing
+        // reads the stand-in's v2
+        assert!(at(16).write(Reg::S(10)).is_some());
+        assert_eq!(at(48).read(Reg::S(10)), at(16).write(Reg::S(10)));
+        assert_eq!(at(52).read(Reg::V(2)), stand_in.write(Reg::V(2)));
+        // Dead code inside the region refuses it.
+        let inside = Hosted { dead: vec![20], ..region };
+        assert!(matches!(build_hosted(&code, false, 256, std::slice::from_ref(&inside)), Err(ShaderError::Unsupported { .. })));
     }
 
     /// A region of two parts with a hole between them (`Hosted::holes`):
@@ -1891,6 +2099,8 @@ mod tests {
             reads: vec![Reg::V(0)],
             writes: vec![Reg::V(2)],
             exec_copies: vec![9],
+            narrow: None,
+            dead: vec![],
         };
         assert!(region.contains(4) && region.contains(20) && !region.contains(12) && !region.contains(40));
         let p = build_hosted(&code, false, 256, std::slice::from_ref(&region)).unwrap();

@@ -1,0 +1,28 @@
+--- a/tools/warm.sh	2026-12-02 06:54:36.268433580 -0300
++++ b/tools/warm.sh	2026-12-02 06:54:45.446600918 -0300
+@@ -26,7 +26,12 @@
+ # handoff2 11-26). WARM_JOBS sets the translation threads (default 16 since
+ # 2026-11-28, the user's word; the case heats with every core busy). Prints the seconds and the fill's last
+ # line; the whole output is kept in a log under /tmp. WARM_DRY=1 prints
+-# the command and runs nothing.
++# the command and runs nothing. Prints the key the fill stored under
++# (`warm: key <hex>`): the run's log names its own ("shader cache key"),
++# and another there means it misses the fill (w1 and v1, 2026-12-01: three
++# key switches were constants in the key lists, not read here, and the
++# fill ran without them). A key switch the build lists that this script
++# did not read is named after the fill.
+ set -euo pipefail
+ 
+ G=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
+@@ -122,4 +127,11 @@
+ t1=$(date +%s.%N)
+ printf 'warm: %s s, exit %d (log %s)\n' "$(awk -v a="$t0" -v b="$t1" 'BEGIN { printf "%.0f", b - a }')" "$status" "$log"
+ sed -e 's/\x1b\[[0-9;]*m//g' "$log" | grep -v '^\s*$' | tail -1 | sed 's/^/warm: last line: /'
++# The key the fill stored under (builds from 2026-12-02 print it), and
++# key switches the build lists ("  NAME=value") that were not read above.
++key=$(sed -e 's/\x1b\[[0-9;]*m//g' "$log" | sed -nE 's/^key +([0-9a-f]{64})$/\1/p' | head -1)
++echo "warm: key ${key:-(not printed: a build before 2026-12-02)} (the run's log: shader cache key)"
++while read -r name; do
++    is_key "$name" || echo "warm: the build keys on $name, which was not read from $key_src: the fill ran without it" >&2
++done < <(sed -e 's/\x1b\[[0-9;]*m//g' "$log" | sed -nE 's/^  (VICTORY_[A-Z0-9_]+)=.*/\1/p' | sort -u)
+ exit "$status"

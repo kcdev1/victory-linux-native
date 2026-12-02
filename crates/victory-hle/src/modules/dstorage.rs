@@ -14,6 +14,11 @@
 //! in order: a status entry is written once every request enqueued before
 //! it on its queue has finished, with the first failure (in queue order)
 //! since the previous status entry, or success.
+//!
+//! A queue half full of commands the title has not submitted submits itself,
+//! as the console's does, unless `VICTORY_DSTORAGE_HALF=0` ([`half_submits`]);
+//! what that starts early, and the page lists the title fills in between, are
+//! counted ([`ListCounts`]).
 #![allow(non_snake_case)]
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
@@ -25,7 +30,7 @@ use std::os::unix::fs::FileExt;
 #[cfg(windows)]
 use std::os::windows::fs::FileExt;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering};
-use std::sync::{Condvar, Mutex, MutexGuard, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 
 use victory_formats::bcpack::{self, Tables};
 
@@ -413,7 +418,71 @@ struct Lanes {
     /// BCPack bytes written and time spent on them.
     bcpack: (u64, std::time::Duration),
     since: Option<std::time::Instant>,
+    /// Requests started before the title's Submit and page lists that changed
+    /// under them, since the start; and what the last line said of them.
+    lists: ListCounts,
+    lists_said: ListCounts,
 }
+
+/// What the layer started before the title's Submit, and what the title's page
+/// lists did meanwhile, since the start (always counted; the page lists' line
+/// every 5 s tells them). The title fills in a request's page list after it
+/// has enqueued the request and before its Submit: a request the layer
+/// submits by itself can run on the list as it was, which names page 0 (the
+/// request waits, "written late") or the pages its address showed before (the
+/// data goes into those, with no word until this count).
+///
+/// Two kinds of figures for the self-submitted requests. `early_at_risk` is an
+/// upper bound: every self-submitted request whose list changed between its
+/// enqueue and the title's Submit, whether or not a worker had read the list
+/// by then (most still wait their turn at the Submit and run on the right
+/// list afterwards). `early_misdirected` is what went wrong: the request had
+/// written before the Submit ([`Used`]) and its pages are not the ones the list
+/// names at the Submit. A request under way at the Submit (`early_running`) is
+/// in neither; the workers' `changed_after_write` tells of it, and also counts
+/// a misdirected request once more if its list changed during the write.
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
+struct ListCounts {
+    /// Read requests the layer submitted by itself, and how often a full
+    /// queue did it (`VICTORY_DSTORAGE_HALF=0`'s way out).
+    self_submitted: u64,
+    full_queues: u64,
+    /// With `VICTORY_DSTORAGE_HALF=0`: read requests left for the title's
+    /// Submit that a queue half full would have started.
+    held: u64,
+    /// Page lists looked at in the title's Submit; those that differ from
+    /// what they held at enqueue; of them, those that named pages then (no
+    /// page 0: stale, not empty).
+    lists: u64,
+    changed: u64,
+    stale: u64,
+    /// The same two for the requests the layer had submitted by itself: at
+    /// risk only, an upper bound of what went wrong (see above).
+    early_at_risk: u64,
+    early_at_risk_stale: u64,
+    /// Self-submitted requests that had written by the title's Submit; of
+    /// them, those whose pages the list no longer names (data in pages the
+    /// title means for something else); and those a worker had started that
+    /// had not written yet.
+    early_written: u64,
+    early_misdirected: u64,
+    early_running: u64,
+    /// Self-submitted requests that were done by the title's Submit and
+    /// whose list could not be read any more ([`Listed::now_if_mapped`]): in
+    /// none of the counts above.
+    early_unread: u64,
+    /// Self-submitted requests whose list was not kept for the title's
+    /// Submit ([`EARLY_KEPT`]).
+    unkept: u64,
+    /// The workers' ([`Rereads`]), copied in for the line.
+    changed_after_write: u64,
+    written_again: u64,
+    not_followed: u64,
+}
+
+/// Lists of self-submitted requests a queue keeps for the title's next
+/// Submit; a title that never submits must not make it grow for ever.
+const EARLY_KEPT: usize = 1 << 14;
 
 /// A queue's requests in the scheduler.
 struct Lane {
@@ -423,9 +492,16 @@ struct Lane {
     clock: u64,
     /// Enqueued, not yet submitted.
     unsubmitted: Vec<Command>,
+    /// The page lists of requests the layer submitted by itself, until the
+    /// title's next Submit compares them.
+    early: Vec<Listed>,
+    /// With `VICTORY_DSTORAGE_HALF=0`: how many of `unsubmitted` a queue
+    /// half full would have submitted by now (else 0).
+    held: usize,
     /// Submitted, by sequence number: reads not started, status entries
     /// not written, reads running, and failures not yet reported.
-    reads: VecDeque<(u64, Request)>,
+    /// A read the layer submitted by itself carries its [`Used`].
+    reads: VecDeque<(u64, Request, Option<Used>)>,
     statuses: VecDeque<(u64, Status)>,
     running: BTreeSet<u64>,
     failures: BTreeMap<u64, HRESULT>,
@@ -443,10 +519,19 @@ struct Job {
     seq: u64,
     request: Request,
     staging: u64,
+    /// Where a self-submitted read notes the pages it wrote.
+    used: Option<Used>,
 }
 
 // SAFETY: as for `Lane`.
 unsafe impl Send for Job {}
+
+/// An optional limit on the shared pool, for machines where file work
+/// competes with title and translation threads.
+fn worker_count(limit: Option<&str>, available: usize) -> usize {
+    let limit = limit.and_then(|value| value.trim().parse::<std::num::NonZeroUsize>().ok());
+    limit.map_or(available, |count| count.get().min(available))
+}
 
 /// The scheduler, with its workers started on first use; `None` if not
 /// even one worker could start.
@@ -470,6 +555,8 @@ fn scheduler() -> Option<&'static Scheduler> {
                     refused: 0,
                     bcpack: Default::default(),
                     since: None,
+                    lists: ListCounts::default(),
+                    lists_said: ListCounts::default(),
                 }),
                 work: Condvar::new(),
                 finished: Condvar::new(),
@@ -477,7 +564,9 @@ fn scheduler() -> Option<&'static Scheduler> {
         })
         .as_ref()?;
     STARTED.call_once(|| {
-        let workers = std::thread::available_parallelism().map_or(4, |n| n.get());
+        let available = std::thread::available_parallelism().map_or(4, |n| n.get());
+        let limit = std::env::var("VICTORY_DSTORAGE_WORKERS").ok();
+        let workers = worker_count(limit.as_deref(), available);
         let started = (0..workers)
             .filter(|i| {
                 std::thread::Builder::new()
@@ -487,6 +576,10 @@ fn scheduler() -> Option<&'static Scheduler> {
             })
             .count();
         tracing::info!(workers = started, "dstorage: workers");
+        // Read here so their lines stand at the start, before the first stream.
+        bcpack_bc7();
+        half_submits();
+        rereads();
     });
     Some(scheduler)
 }
@@ -553,7 +646,7 @@ fn work(scheduler: &'static Scheduler) {
         };
         drop(lanes);
         let started = std::time::Instant::now();
-        let result = execute(&job.request);
+        let result = execute(&job.request, job.used.as_deref());
         walls_request(&job.request, &result, started);
         lanes = scheduler.lock();
         lanes.finish(&job, result);
@@ -581,6 +674,8 @@ impl Lanes {
         if elapsed.as_secs() >= 5 {
             let waiting: usize = self.lanes.values().map(|l| l.reads.len()).sum();
             let reading = READING.swap(0, Ordering::Relaxed) as f64 / 1e9;
+            let lists = REREADS.told(self.lists);
+            let said = std::mem::replace(&mut self.lists_said, lists);
             tracing::debug!(
                 requests = *requests,
                 mb_per_s = format_args!("{:.1}", *bytes as f64 / elapsed.as_secs_f64() / 1e6),
@@ -590,12 +685,48 @@ impl Lanes {
                 bcpack_mb = self.bcpack.0 / 1_000_000,
                 bcpack_workers = format_args!("{:.2}", self.bcpack.1.as_secs_f64() / elapsed.as_secs_f64()),
                 waiting,
+                self_submitted = lists.self_submitted - said.self_submitted,
+                lists_changed = lists.changed - said.changed,
                 "dstorage: last {:.1} s",
                 elapsed.as_secs_f64()
             );
+            // At info, since the summary above is not in a run's log: what
+            // the layer submitted by itself, the lists at the title's Submit
+            // against their enqueue (at risk: an upper bound) and against
+            // what the early requests wrote (misdirected), and the lists
+            // after their write ([`ListCounts`]), whenever a total moved.
+            if lists != said {
+                tracing::info!(
+                    self_submitted = lists.self_submitted,
+                    full_queue_submits = lists.full_queues,
+                    held_for_submit = lists.held,
+                    lists = lists.lists,
+                    changed = lists.changed,
+                    stale = lists.stale,
+                    early_at_risk = lists.early_at_risk,
+                    early_at_risk_stale = lists.early_at_risk_stale,
+                    early_written = lists.early_written,
+                    early_misdirected = lists.early_misdirected,
+                    early_running = lists.early_running,
+                    early_unread = lists.early_unread,
+                    early_unkept = lists.unkept,
+                    changed_after_write = lists.changed_after_write,
+                    written_again = lists.written_again,
+                    not_followed = lists.not_followed,
+                    "dstorage: page lists, since the start"
+                );
+            }
             self.done = Default::default();
             self.bcpack = Default::default();
             self.since = None;
+            let tables = TABLES.get().and_then(|t| t.as_ref().ok());
+            if let Some((new, total)) = tables.and_then(|t| bc7_progress(t, &BC7_SAID)) {
+                tracing::info!(
+                    "dstorage: BC7 blocks unpacked under the corrected rule (VICTORY_BCPACK_BC7): \
+                     {new} in the last {:.1} s, {total} since the start",
+                    elapsed.as_secs_f64()
+                );
+            }
         }
     }
 
@@ -610,14 +741,16 @@ impl Lanes {
             .filter_map(|(&id, l)| Some((l.clock, l.reads.front()?.0, id)))
             .min()?;
         let lane = self.lanes.get_mut(&id)?;
-        let &(seq, request) = lane.reads.front()?;
-        let staging = staging_bytes(&request);
+        let staging = staging_bytes(&lane.reads.front()?.1);
         if self.staged > 0 && self.staged + staging > self.staging {
             self.starved = true;
             self.refused += 1;
             return None;
         }
-        lane.reads.pop_front();
+        let (seq, request, used) = lane.reads.pop_front()?;
+        if let Some(used) = &used {
+            used.store(STARTED, Ordering::Release);
+        }
         lane.running.insert(seq);
         self.staged += staging;
         let size = u64::from(request.destination_size.max(request.source_size)).max(1);
@@ -630,11 +763,15 @@ impl Lanes {
             seq,
             request,
             staging,
+            used,
         })
     }
 
     fn finish(&mut self, job: &Job, result: Result<(), HRESULT>) {
         self.staged -= job.staging;
+        if let (Some(used), Err(_)) = (&job.used, &result) {
+            used.store(UNWRITTEN, Ordering::Release);
+        }
         if let Some(lane) = self.lanes.get_mut(&job.lane) {
             lane.running.remove(&job.seq);
             if let Err(hr) = result {
@@ -644,8 +781,139 @@ impl Lanes {
         }
     }
 
-    /// Moves a queue's enqueued commands to the workers.
+    /// Whether lane `id` takes one more command. Without `half`
+    /// (`VICTORY_DSTORAGE_HALF=0`), a queue full of commands nobody
+    /// submitted, with nothing waiting or running that could make room,
+    /// submits itself: the caller then wakes the workers and asks again
+    /// ([`wait_for_room`]). (With `half` such a queue cannot be: it submits
+    /// itself long before.)
+    fn room(&mut self, id: u64, half: bool) -> Room {
+        let Some(lane) = self.lanes.get(&id).filter(|l| !l.closed) else {
+            return Room::Gone;
+        };
+        // One slot stays free, as the console's count of empty slots says.
+        if lane.entries() + 1 < lane.capacity.max(2) {
+            return Room::Free;
+        }
+        if half || !lane.stuck() {
+            return Room::Full;
+        }
+        let commands = lane.unsubmitted.len();
+        self.submit_early(id, true);
+        let so_far = self.lists.full_queues;
+        if so_far.is_power_of_two() {
+            tracing::warn!(
+                queue = id,
+                commands,
+                so_far,
+                "dstorage: a queue full of commands the title has not submitted submits itself \
+                 (VICTORY_DSTORAGE_HALF=0)"
+            );
+        }
+        Room::Escaped
+    }
+
+    /// Adds a command to a lane with room. With `half` the lane submits
+    /// itself once half of it is enqueued, as the console does; whether it
+    /// did. Without, the requests it would have started are counted and stay
+    /// for the title's Submit.
+    fn push(&mut self, id: u64, command: Command, half: bool) -> bool {
+        let Some(lane) = self.lanes.get_mut(&id) else {
+            return false;
+        };
+        lane.unsubmitted.push(command);
+        let due = lane.unsubmitted.len() - lane.held >= (lane.capacity / 2).max(1);
+        if due && !half {
+            let reads = |c: &&Command| matches!(c, Command::Read(..));
+            self.lists.held += lane.unsubmitted[lane.held..].iter().filter(reads).count() as u64;
+            lane.held = lane.unsubmitted.len();
+        }
+        let submits = due && half;
+        if submits {
+            self.submit_early(id, false);
+        }
+        submits
+    }
+
+    /// The layer's own submit, before the title's: counted, and the page
+    /// lists of its requests kept for the title's Submit to compare, each
+    /// with the note of what its request wrote (`full`: by a full queue, not
+    /// at half).
+    fn submit_early(&mut self, id: u64, full: bool) {
+        if let Some(lane) = self.lanes.get_mut(&id) {
+            self.lists.full_queues += u64::from(full);
+            for command in &lane.unsubmitted {
+                let Command::Read(_, listed) = command else {
+                    continue;
+                };
+                self.lists.self_submitted += 1;
+                match listed {
+                    Some(listed) if lane.early.len() < EARLY_KEPT => lane.early.push(listed.clone()),
+                    Some(_) => self.lists.unkept += 1,
+                    None => {}
+                }
+            }
+        }
+        self.release(id, true);
+    }
+
+    /// The title's Submit: moves a queue's enqueued commands to the workers.
+    /// The title has filled in their page lists by now, so each is compared
+    /// with what it held at enqueue, and so are those of the requests the
+    /// layer had submitted by itself (they are the title's own page table,
+    /// which it wrote just before this call). A changed list of a
+    /// self-submitted request only says it was at risk; what it wrote, if it
+    /// has written, says whether its data went astray ([`ListCounts`]).
     fn submit(&mut self, id: u64) {
+        if let Some(lane) = self.lanes.get_mut(&id) {
+            let counts = &mut self.lists;
+            for listed in std::mem::take(&mut lane.early) {
+                let used = listed.used.load(Ordering::Acquire);
+                // A request that is not done still needs its list, as its
+                // worker does (and none finishes while we hold the lock). One
+                // that is done may have been seen done by the title, which is
+                // then free to give the list's memory back: read with care.
+                let now = match used {
+                    WAITING | STARTED => Some(listed.now()),
+                    _ => listed.now_if_mapped(),
+                };
+                let Some(now) = now else {
+                    counts.early_unread += 1;
+                    continue;
+                };
+                counts.lists += 1;
+                if now != listed.hash {
+                    counts.changed += 1;
+                    counts.stale += u64::from(listed.named);
+                    counts.early_at_risk += 1;
+                    counts.early_at_risk_stale += u64::from(listed.named);
+                }
+                match used {
+                    WAITING | UNWRITTEN => {}
+                    STARTED => counts.early_running += 1,
+                    written => {
+                        counts.early_written += 1;
+                        counts.early_misdirected += u64::from(written != written_mark(now));
+                    }
+                }
+            }
+            for command in &lane.unsubmitted {
+                let Command::Read(_, Some(listed)) = command else {
+                    continue;
+                };
+                counts.lists += 1;
+                if listed.changed() {
+                    counts.changed += 1;
+                    counts.stale += u64::from(listed.named);
+                }
+            }
+        }
+        self.release(id, false);
+    }
+
+    /// Moves a queue's enqueued commands to the workers; `early`: before the
+    /// title's Submit, so each read with a page list takes its [`Used`] along.
+    fn release(&mut self, id: u64, early: bool) {
         let Some(class) = self.lanes.get(&id).map(|l| l.class) else {
             return;
         };
@@ -664,11 +932,15 @@ impl Lanes {
         if lane.reads.is_empty() {
             lane.clock = lane.clock.max(self.lane_now[class]);
         }
+        lane.held = 0;
         for command in std::mem::take(&mut lane.unsubmitted) {
             let seq = self.next_seq;
             self.next_seq += 1;
             match command {
-                Command::Read(request) => lane.reads.push_back((seq, request)),
+                Command::Read(request, listed) => {
+                    let used = listed.filter(|_| early).map(|l| l.used);
+                    lane.reads.push_back((seq, request, used));
+                }
                 Command::Status(status) => lane.statuses.push_back((seq, status)),
             }
         }
@@ -683,6 +955,8 @@ impl Lane {
             capacity: usize::from(capacity),
             clock: 0,
             unsubmitted: Vec::new(),
+            early: Vec::new(),
+            held: 0,
             reads: VecDeque::new(),
             statuses: VecDeque::new(),
             running: BTreeSet::new(),
@@ -694,6 +968,12 @@ impl Lane {
     /// Requests and status entries held, submitted or not.
     fn entries(&self) -> usize {
         self.unsubmitted.len() + self.reads.len() + self.statuses.len() + self.running.len()
+    }
+
+    /// Holding commands nobody submitted, and nothing waiting or running
+    /// whose end would make room.
+    fn stuck(&self) -> bool {
+        !self.unsubmitted.is_empty() && self.reads.is_empty() && self.running.is_empty()
     }
 
     /// Writes the status entries whose earlier reads have all finished.
@@ -741,6 +1021,8 @@ fn close_lane(id: u64) {
     };
     lane.closed = true;
     lane.unsubmitted.clear();
+    lane.early.clear();
+    lane.held = 0;
     lane.reads.clear();
     lane.statuses.clear(); // releases their arrays
     while lanes.lanes.get(&id).is_some_and(|l| !l.running.is_empty()) {
@@ -789,10 +1071,149 @@ const MEMORY_SOURCE: u64 = 1 << 22;
 const PAGE: usize = 64 * 1024;
 
 enum Command {
-    Read(Request),
+    /// A read, with its page list as the title enqueued it.
+    Read(Request, Option<Listed>),
     Status(Status),
 }
 
+/// What [`Lanes::room`] says of a queue about to take a command.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Room {
+    Free,
+    /// Full: wait for a request to finish.
+    Full,
+    /// Full, and it has just submitted itself: wake the workers and ask
+    /// again (status entries with no read before them are written at once,
+    /// and then nobody would wake a caller that waited).
+    Escaped,
+    /// Closed or gone: the command is dropped.
+    Gone,
+}
+
+/// A request's page list at enqueue: where it is, how many numbers the
+/// request reads from it, a hash of them, and whether none was page 0; and
+/// what became of the request, if the layer submits it by itself.
+#[derive(Clone)]
+struct Listed {
+    list: *const usize,
+    count: usize,
+    hash: u64,
+    named: bool,
+    used: Used,
+}
+
+/// What became of a read the layer submitted by itself, shared by its queue
+/// (for the title's Submit) and the worker that runs it: [`WAITING`],
+/// [`STARTED`] by a worker, [`UNWRITTEN`] (it failed), or the mark of the
+/// pages its first write went into ([`written_mark`]).
+type Used = Arc<AtomicU64>;
+const WAITING: u64 = 0;
+const STARTED: u64 = 1;
+const UNWRITTEN: u64 = 2;
+
+/// A [`Used`] for a list that hashes to `hash` ([`list_hash`]): never one of
+/// the three states above.
+fn written_mark(hash: u64) -> u64 {
+    hash | 1 << 63
+}
+
+impl Listed {
+    /// None without a page list, or for a request `execute` refuses before
+    /// it reads one. The numbers read are the ones a worker reads.
+    fn of(request: &Request) -> Option<Listed> {
+        let options = request.options;
+        let refused = options & !(ZLIB | BCPACK | PAGE_DESTINATION | MEMORY_SOURCE) != 0
+            || request.source.is_null()
+            || request.destination.is_null();
+        let raw = options & (ZLIB | BCPACK) == 0;
+        if refused || options & PAGE_DESTINATION == 0 || (raw && request.source_size > request.destination_size) {
+            return None;
+        }
+        let len = if raw { request.source_size } else { request.destination_size } as usize;
+        let count = ((request.page_offset & 0xffff) as usize + len).div_ceil(PAGE);
+        let list = request.destination.cast::<usize>().cast_const();
+        let (hash, named) = hash_in_place(list, count);
+        Some(Listed {
+            list,
+            count,
+            hash,
+            named,
+            used: Used::default(),
+        })
+    }
+
+    /// The hash of the numbers the list holds now. For a request that is
+    /// not done: the title keeps its list until then.
+    fn now(&self) -> u64 {
+        hash_in_place(self.list, self.count).0
+    }
+
+    /// The same for a request that may be done, whose list the title may
+    /// have given back: read through the kernel, which answers memory that
+    /// is no longer mapped with an error where a read of ours would fault.
+    /// `None`: not read.
+    #[cfg(target_os = "linux")]
+    fn now_if_mapped(&self) -> Option<u64> {
+        let mut numbers = [0usize; 64];
+        let (mut hash, mut done) = (self.count as u64, 0);
+        while done < self.count {
+            let n = (self.count - done).min(numbers.len());
+            let bytes = n * size_of::<usize>();
+            let ours = libc::iovec {
+                iov_base: numbers.as_mut_ptr().cast(),
+                iov_len: bytes,
+            };
+            let titles = libc::iovec {
+                iov_base: self.list.wrapping_add(done).cast_mut().cast(),
+                iov_len: bytes,
+            };
+            // SAFETY: the kernel writes `bytes` bytes of `numbers` at most,
+            // and only reads the other side, with an error if it cannot.
+            let read = unsafe { libc::process_vm_readv(libc::getpid(), &ours, 1, &titles, 1, 0) };
+            if usize::try_from(read) != Ok(bytes) {
+                return None;
+            }
+            hash = hash_more(hash, numbers[..n].iter().copied());
+            done += n;
+        }
+        Some(hash)
+    }
+
+    /// Not on this host: nothing here reads memory that may be gone.
+    #[cfg(not(target_os = "linux"))]
+    fn now_if_mapped(&self) -> Option<u64> {
+        None
+    }
+
+    /// Whether the list holds other numbers now.
+    fn changed(&self) -> bool {
+        self.now() != self.hash
+    }
+}
+
+/// A hash of page numbers, for telling a list that changed.
+fn list_hash(pages: &[usize]) -> u64 {
+    hash_more(pages.len() as u64, pages.iter().copied())
+}
+
+/// [`list_hash`], from the count of numbers on: `hash` with `pages` in.
+fn hash_more(hash: u64, pages: impl Iterator<Item = usize>) -> u64 {
+    pages.fold(hash, |hash, page| {
+        (hash.rotate_left(23) ^ page as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15)
+    })
+}
+
+/// [`list_hash`] of the `count` numbers at `list` as they are now, and
+/// whether none of them is page 0: read where they are, volatile as
+/// [`page_list`] reads them, with nothing allocated (the title's thread does
+/// this at every enqueue, and its Submit under the scheduler's lock).
+fn hash_in_place(list: *const usize, count: usize) -> (u64, bool) {
+    let mut named = true;
+    // SAFETY: the title's list holds `count` page numbers.
+    let pages = (0..count).map(|k| unsafe { list.add(k).read_volatile() });
+    let hash = hash_more(count as u64, pages.inspect(|&page| named &= page != 0));
+    (hash, named)
+}
 
 /// A status entry to write, holding a reference on its array.
 struct Status {
@@ -818,7 +1239,7 @@ extern "win64" fn enqueue_request(this: QueueRef, request: *const Request) {
     let Some(&request) = (unsafe { request.as_ref() }) else {
         return;
     };
-    queue(this, Command::Read(request));
+    queue(this, Command::Read(request, Listed::of(&request)));
 }
 
 extern "win64" fn enqueue_status(this: QueueRef, array: Array, index: u32) {
@@ -835,35 +1256,74 @@ extern "win64" fn enqueue_status(this: QueueRef, array: Array, index: u32) {
     queue(this, Command::Status(Status { array, index }));
 }
 
+/// Whether a queue submits itself once half of it is enqueued, as the
+/// console does: yes, unless `VICTORY_DSTORAGE_HALF=0`. The title's batches
+/// hold more than half of its queues now and then, and it fills in their
+/// page lists only in its own submit, after it has enqueued them all: the
+/// requests started before that run on lists of page 0 or of the pages their
+/// addresses showed before ([`ListCounts`] counts both). With 0, requests
+/// wait for the title's Submit, and only a queue full of commands nobody
+/// submitted submits itself ([`Lanes::room`]). Read once, with a line when it
+/// is 0. The rule is foxhound's (crates/victory-hle/src/modules/dstorage.rs,
+/// in its tree since 4000506), written afresh here.
+fn half_submits() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = !std::env::var_os("VICTORY_DSTORAGE_HALF").is_some_and(|v| v == "0");
+        if !on {
+            tracing::info!(
+                "dstorage: a queue half full no longer submits itself: requests wait for the title's \
+                 Submit, and only a queue full of commands nobody submitted submits itself \
+                 (VICTORY_DSTORAGE_HALF=0)"
+            );
+        }
+        on
+    })
+}
+
 /// Adds a command to the queue; blocks while the queue is full, and
-/// submits on its own once half of it is enqueued, as the console does.
+/// submits on its own once half of it is enqueued, as the console does
+/// (unless [`half_submits`] says no).
 fn queue(this: QueueRef, command: Command) {
     // SAFETY: a queue we created and the title still holds.
     let id = unsafe { &*this }.state.id;
     let Some(scheduler) = scheduler() else {
         return;
     };
-    let mut lanes = scheduler.lock();
+    let half = half_submits();
+    let Some(mut lanes) = wait_for_room(scheduler, scheduler.lock(), id, half) else {
+        return; // closed: dropped (a status releases its array)
+    };
+    if lanes.push(id, command, half) {
+        scheduler.work.notify_all();
+    }
+}
+
+/// Blocks while lane `id` is full; `None` once it is closed or gone. A full
+/// queue that submits itself ([`Lanes::room`], `VICTORY_DSTORAGE_HALF=0` only)
+/// is asked again before any wait, as foxhound's queue() does: if it held
+/// status entries only, they are all written by now, the queue has room, and
+/// no worker has a job whose end would wake a waiting caller.
+fn wait_for_room<'a>(
+    scheduler: &'a Scheduler,
+    mut lanes: MutexGuard<'a, Lanes>,
+    id: u64,
+    half: bool,
+) -> Option<MutexGuard<'a, Lanes>> {
     loop {
-        let Some(lane) = lanes.lanes.get(&id).filter(|l| !l.closed) else {
-            return; // closed: dropped (a status releases its array)
-        };
-        // One slot stays free, as the console's count of empty slots says.
-        if lane.entries() + 1 < lane.capacity.max(2) {
-            break;
+        match lanes.room(id, half) {
+            Room::Gone => return None,
+            Room::Free => return Some(lanes),
+            Room::Escaped => {
+                scheduler.work.notify_all();
+                continue;
+            }
+            Room::Full => {}
         }
         lanes = scheduler
             .finished
             .wait(lanes)
             .unwrap_or_else(|e| e.into_inner());
-    }
-    let Some(lane) = lanes.lanes.get_mut(&id) else {
-        return;
-    };
-    lane.unsubmitted.push(command);
-    if lane.unsubmitted.len() >= (lane.capacity / 2).max(1) {
-        lanes.submit(id);
-        scheduler.work.notify_all();
     }
 }
 
@@ -888,8 +1348,9 @@ extern "win64" fn close(this: QueueRef) {
     close_lane(unsafe { &*this }.state.id);
 }
 
-/// Reads, inflates and/or unpacks, and writes one request.
-fn execute(request: &Request) -> Result<(), HRESULT> {
+/// Reads, inflates and/or unpacks, and writes one request; a write into
+/// physical pages notes them in `used` ([`Used`]).
+fn execute(request: &Request, used: Option<&AtomicU64>) -> Result<(), HRESULT> {
     let options = request.options;
     let fail = |hr: HRESULT, why: &str| {
         tracing::warn!(
@@ -918,7 +1379,7 @@ fn execute(request: &Request) -> Result<(), HRESULT> {
             return Err(fail(E_INVALIDARG, "source larger than destination"));
         }
         let size = request.source_size as usize;
-        return into_destination(request, size, |out| read_into(request, out).map(|()| size))
+        return into_destination(request, size, used, |out| read_into(request, out).map(|()| size))
             .map_err(|hr| fail(hr, "copying"));
     }
     let tables = if bc != 0 { Some(bcpack_tables()?) } else { None };
@@ -932,7 +1393,7 @@ fn execute(request: &Request) -> Result<(), HRESULT> {
     } else {
         source
     };
-    into_destination(request, size, |out| match tables {
+    into_destination(request, size, used, |out| match tables {
         Some(tables) => bcpack::decode(bc, &source, out, tables)
             .map(|()| out.len())
             .map_err(|e| fail(INVALID_DATA, &e.to_string())),
@@ -958,10 +1419,46 @@ fn inflate(source: &[u8], out: &mut [u8]) -> Result<usize, HRESULT> {
         })
 }
 
+/// The BCPack format's constant tables, parsed once for the process
+/// ([`bcpack_tables`]).
+static TABLES: OnceLock<Result<Tables, String>> = OnceLock::new();
+/// The corrected rule's BC7 blocks the last 5 s line told of.
+static BC7_SAID: AtomicU64 = AtomicU64::new(0);
+
+/// Whether BC7 streams are unpacked the corrected way (`VICTORY_BCPACK_BC7=1`;
+/// off unless set: `Tables::parse_with` has the two readings). Read once,
+/// with a line when it is on. Nothing on disk holds unpacked blocks (they go
+/// to the title's memory and from there to the card), so a launch with the
+/// switch changed needs nothing emptied.
+fn bcpack_bc7() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var_os("VICTORY_BCPACK_BC7").is_some_and(|v| v == "1");
+        if on {
+            tracing::info!(
+                "dstorage: BC7 streams unpacked under the corrected rule: all 32 index slots of a \
+                 dictionary entry, a channel rotation in modes 4 and 5 only (VICTORY_BCPACK_BC7)"
+            );
+        }
+        on
+    })
+}
+
+/// For the 5 s line of the corrected BC7 rule: the blocks `tables` unpacked
+/// under it since `said` was last brought up to date, and in all. None with
+/// tables of the first reading (the switch unset): they count nothing.
+fn bc7_progress(tables: &Tables, said: &AtomicU64) -> Option<(u64, u64)> {
+    if !tables.bc7_corrected() {
+        return None;
+    }
+    let total = tables.bc7_corrected_blocks();
+    let before = said.swap(total, Ordering::Relaxed);
+    Some((total.saturating_sub(before), total))
+}
+
 /// The BCPack format's constant tables, parsed once for the process. If
 /// they do not parse every BCPack request fails: one warning, then debug.
 fn bcpack_tables() -> Result<&'static Tables, HRESULT> {
-    static TABLES: OnceLock<Result<Tables, String>> = OnceLock::new();
     static WARNED: AtomicBool = AtomicBool::new(false);
     match TABLES.get_or_init(load_bcpack_tables) {
         Ok(tables) => Ok(tables),
@@ -979,7 +1476,7 @@ fn bcpack_tables() -> Result<&'static Tables, HRESULT> {
 /// The tables VIctory ships with.
 #[cfg(not(test))]
 fn load_bcpack_tables() -> Result<Tables, String> {
-    Tables::builtin().map_err(|e| format!("the built-in BCPack tables: {e}"))
+    Tables::builtin_with(bcpack_bc7()).map_err(|e| format!("the built-in BCPack tables: {e}"))
 }
 
 /// Tests decode streams made against tables of their own, from this folder.
@@ -1096,7 +1593,8 @@ fn bounce(file: &std::fs::File, offset: u64, out: &mut [u8]) -> Result<(), HRESU
 fn into_destination(
     request: &Request,
     len: usize,
-    fill: impl FnOnce(&mut [u8]) -> Result<usize, HRESULT>,
+    used: Option<&AtomicU64>,
+    mut fill: impl FnMut(&mut [u8]) -> Result<usize, HRESULT>,
 ) -> Result<(), HRESULT> {
     if request.options & PAGE_DESTINATION == 0 {
         // Diagnostics (`VICTORY_GEO_CHECK`): a file read's until filled.
@@ -1128,7 +1626,185 @@ fn into_destination(
     // pages is a file read's until filled (written past its guards).
     #[cfg(target_os = "linux")]
     let _geo = GeoFill::new(|| super::xmem::shown_ranges(&page_list(list, (offset + len).div_ceil(PAGE)), offset, len));
-    into_pages(list, (offset + len).div_ceil(PAGE), offset, len, fill)
+    // A further write (`VICTORY_DSTORAGE_REREAD=1`) goes to other pages: the
+    // title memory that shows those is under way for it, as the first
+    // list's is above (which only knows the ranges of the first list).
+    #[cfg(target_os = "linux")]
+    let again = |pages: &[usize]| {
+        victory_gpu::title_writes_tracked().then(|| Writing::new(super::xmem::shown_ranges(pages, offset, len)))
+    };
+    #[cfg(not(target_os = "linux"))]
+    let again = |_: &[usize]| None::<Writing>;
+    let after = After {
+        follow: rereads(),
+        counts: &REREADS,
+        used,
+        begin: &again,
+    };
+    into_listed_pages(list, (offset + len).div_ceil(PAGE), offset, len, fill, after)
+}
+
+/// What [`into_listed_pages`] does once the first write is done: whether a
+/// list that changed is followed (`VICTORY_DSTORAGE_REREAD=1`), where that is
+/// counted, where the pages of the first write are noted ([`Used`]), and what
+/// says a further write into other pages is under way (called with the new
+/// pages before it; what it gives is dropped after it).
+struct After<'a> {
+    follow: bool,
+    counts: &'a Rereads,
+    used: Option<&'a AtomicU64>,
+    begin: &'a dyn Fn(&[usize]) -> Option<Writing>,
+}
+
+/// Whether a write into physical pages is done again when its page list
+/// names other pages afterwards (`VICTORY_DSTORAGE_REREAD=1`; off unless
+/// set). Read once, with a line when it is on.
+///
+/// A fallback for when `VICTORY_DSTORAGE_HALF=0` cannot be used, not a
+/// companion to the half submit: the further write goes into whatever the
+/// list names by then. If the title has given the address to another object
+/// meanwhile, that object's pages take the old request's data, and if its own
+/// request is done already nothing puts it right until it is streamed again.
+/// Each further write runs the request's fill once more (the file read and
+/// the decoding), so the BC7 block counts include it.
+fn rereads() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var_os("VICTORY_DSTORAGE_REREAD").is_some_and(|v| v == "1");
+        if on {
+            tracing::info!(
+                "dstorage: a page list is read again after its write; if it names other pages we know, \
+                 they are written too, at most {REREAD_TRIES} times (VICTORY_DSTORAGE_REREAD)"
+            );
+        }
+        on
+    })
+}
+
+/// How often one request writes again for a page list that changed.
+const REREAD_TRIES: u32 = 3;
+
+/// Page lists read again after their write, since the start: those that
+/// named other pages by then (always counted), and with
+/// `VICTORY_DSTORAGE_REREAD=1` the writes to the new pages and the lists
+/// left as they were (new pages unknown, a list that kept changing, or a
+/// write that failed).
+struct Rereads {
+    changed: AtomicU64,
+    written: AtomicU64,
+    left: AtomicU64,
+}
+
+static REREADS: Rereads = Rereads::new();
+
+impl Rereads {
+    const fn new() -> Rereads {
+        Rereads {
+            changed: AtomicU64::new(0),
+            written: AtomicU64::new(0),
+            left: AtomicU64::new(0),
+        }
+    }
+
+    /// `counts` with these in, for the page lists' line.
+    fn told(&self, counts: ListCounts) -> ListCounts {
+        ListCounts {
+            changed_after_write: self.changed.load(Ordering::Relaxed),
+            written_again: self.written.load(Ordering::Relaxed),
+            not_followed: self.left.load(Ordering::Relaxed),
+            ..counts
+        }
+    }
+}
+
+/// [`into_pages`], then the list is read once more: the title sees its
+/// destination through the pages the list names, so a list that names others
+/// by the time the data is written is counted, and with `follow`
+/// (`VICTORY_DSTORAGE_REREAD=1`) the new pages get the data as well if we
+/// know them, [`REREAD_TRIES`] times at most. The first write's result
+/// stands whatever comes of the others, and its pages are what `used` notes:
+/// the title's Submit asks where a request it had not submitted wrote first.
+/// (The second look is foxhound's,
+/// crates/victory-hle/src/modules/dstorage.rs, in its tree since 4000506;
+/// written afresh here.)
+fn into_listed_pages(
+    list: *const usize,
+    count: usize,
+    offset: usize,
+    len: usize,
+    mut fill: impl FnMut(&mut [u8]) -> Result<usize, HRESULT>,
+    after: After<'_>,
+) -> Result<(), HRESULT> {
+    let After {
+        follow,
+        counts,
+        used,
+        begin,
+    } = after;
+    let mut pages = into_pages(list, count, offset, len, &mut fill)?;
+    if let Some(used) = used {
+        used.store(written_mark(list_hash(&pages)), Ordering::Release);
+    }
+    let mut tries = 0;
+    loop {
+        let now = page_list(list, count);
+        if now == pages {
+            return Ok(());
+        }
+        if tries == 0 {
+            counts.changed.fetch_add(1, Ordering::Relaxed);
+        }
+        if !follow {
+            return Ok(());
+        }
+        let known = super::xmem::pages_known(&now, offset, len);
+        let followed = known && tries < REREAD_TRIES && {
+            let _under_way = begin(&now);
+            again_into(&now, offset, len, &mut fill)
+        };
+        if !followed {
+            let left = counts.left.fetch_add(1, Ordering::Relaxed) + 1;
+            if left.is_power_of_two() {
+                tracing::warn!(
+                    left,
+                    known,
+                    tries,
+                    "dstorage: a page list changed during its write and was not followed (new pages \
+                     unknown, still changing, or the write failed)"
+                );
+            }
+            return Ok(());
+        }
+        tries += 1;
+        let written = counts.written.fetch_add(1, Ordering::Relaxed) + 1;
+        if written.is_power_of_two() {
+            tracing::info!(
+                written,
+                tries,
+                first = pages.first().copied().unwrap_or(0),
+                first_now = now.first().copied().unwrap_or(0),
+                "dstorage: a page list changed during its write: written to its new pages too \
+                 (VICTORY_DSTORAGE_REREAD)"
+            );
+        }
+        pages = now;
+    }
+}
+
+/// Runs `fill` once more, on `pages` as given: in place when they are one
+/// run, else through a buffer; no waiting and no second try. Whether the
+/// data is there.
+fn again_into(
+    pages: &[usize],
+    offset: usize,
+    len: usize,
+    fill: &mut impl FnMut(&mut [u8]) -> Result<usize, HRESULT>,
+) -> bool {
+    if let Some(mut window) = super::xmem::page_window(pages, offset, len) {
+        return fill(window.bytes()).is_ok();
+    }
+    let mut data = vec![0; len];
+    fill(&mut data).is_ok_and(|n| super::xmem::write_physical(pages, offset, &data[..n]))
 }
 
 /// Title memory a request fills, for the GPU side's geometry lag check
@@ -1200,18 +1876,22 @@ fn page_list(list: *const usize, count: usize) -> Vec<usize> {
 /// written once filled (upstream #1726).
 static LATE_LISTS: AtomicU32 = AtomicU32::new(0);
 
+/// Runs `fill` on the `len` bytes from `offset` into the pages `list` names,
+/// and returns the pages written.
 fn into_pages(
     list: *const usize,
     count: usize,
     offset: usize,
     len: usize,
-    fill: impl FnOnce(&mut [u8]) -> Result<usize, HRESULT>,
-) -> Result<(), HRESULT> {
+    fill: &mut impl FnMut(&mut [u8]) -> Result<usize, HRESULT>,
+) -> Result<Vec<usize>, HRESULT> {
     let mut pages = page_list(list, count);
     // Consecutive pages of one allocation (the usual case): written in
     // place through one view.
     if let Some(mut window) = super::xmem::page_window(&pages, offset, len) {
-        return fill(window.bytes()).map(drop);
+        let filled = fill(window.bytes());
+        drop(window);
+        return filled.map(|_| pages);
     }
     let mut data = vec![0; len];
     let n = fill(&mut data)?;
@@ -1245,7 +1925,7 @@ fn into_pages(
         } else if tries > 0 {
             tracing::info!(offset, len, tries, "dstorage: a destination's physical pages written after a retry");
         }
-        Ok(())
+        Ok(pages)
     } else {
         let known = super::xmem::pages_known(&pages, offset, len);
         let zero = pages.iter().filter(|&&p| p == 0).count();
@@ -1303,6 +1983,14 @@ mod tests {
     use super::*;
     use crate::modules::xgameruntime::method;
 
+    #[test]
+    fn a_worker_limit_only_reduces_the_available_count() {
+        assert_eq!(worker_count(Some(" 8 "), 32), 8);
+        assert_eq!(worker_count(Some("64"), 32), 32);
+        assert_eq!(worker_count(Some("0"), 32), 32);
+        assert_eq!(worker_count(Some("bad"), 32), 32);
+        assert_eq!(worker_count(None, 32), 32);
+    }
     fn call<F: Copy>(object: *mut c_void, slot: usize) -> F {
         // SAFETY: every object here starts with the runtime header.
         method(unsafe { &*object.cast::<Object>() }, slot)
@@ -1561,6 +2249,8 @@ mod tests {
             refused: 0,
             bcpack: Default::default(),
             since: None,
+            lists: ListCounts::default(),
+            lists_said: ListCounts::default(),
         }
     }
 
@@ -1568,7 +2258,576 @@ mod tests {
         let mut r = request(options, std::ptr::null_mut(), 0, std::ptr::null(), 0, 0);
         (r.destination_size, r.source_size) = (size, size);
         let lane = lanes.lanes.get_mut(&id).unwrap();
-        lane.unsubmitted.push(Command::Read(r));
+        lane.unsubmitted.push(Command::Read(r, None));
+    }
+
+    /// A read of 16 bytes from memory into the page `list` names.
+    fn to_page(list: *mut usize) -> Command {
+        static SOURCE: [u8; 16] = [7; 16];
+        let r = request(PAGE_DESTINATION | MEMORY_SOURCE, list.cast(), 16, SOURCE.as_ptr().cast(), 0, 16);
+        Command::Read(r, Listed::of(&r))
+    }
+
+    #[test]
+    fn a_request_keeps_its_page_list_as_enqueued() {
+        let mut list = [0x40usize, 0x41, 0];
+        let source = [0u8; 8];
+        let at = list.as_mut_ptr();
+        let page = |options: u64, size: usize| {
+            let options = options | PAGE_DESTINATION | MEMORY_SOURCE;
+            request(options, at.cast(), size, source.as_ptr().cast(), 0, 8)
+        };
+        // No list: an address; options `execute` refuses; nothing to read;
+        // a copy larger than its destination.
+        let address = request(MEMORY_SOURCE, at.cast(), 8, source.as_ptr().cast(), 0, 8);
+        assert!(Listed::of(&address).is_none());
+        assert!(Listed::of(&page(1 << 5, 8)).is_none());
+        let mut nothing = page(0, 8);
+        nothing.source = std::ptr::null();
+        assert!(Listed::of(&nothing).is_none());
+        assert!(Listed::of(&page(0, 4)).is_none());
+
+        // The numbers a worker reads: a copy's source size, else the
+        // destination's, from where in the first page it starts.
+        assert_eq!(Listed::of(&page(0, 3 * PAGE)).unwrap().count, 1);
+        let mut inflated = page(ZLIB, PAGE);
+        inflated.page_offset = 0x7_0000 | (PAGE as u64 - 8);
+        let listed = Listed::of(&inflated).unwrap();
+        assert_eq!((listed.count, listed.named), (2, true));
+        assert!(!Listed::of(&page(ZLIB, 3 * PAGE)).unwrap().named, "page 0 is no page");
+
+        assert!(!listed.changed());
+        // SAFETY: our own list.
+        unsafe { at.add(2).write_volatile(0x42) };
+        assert!(!listed.changed(), "past what the request reads");
+        // SAFETY: as above.
+        unsafe { at.add(1).write_volatile(0x40) };
+        assert!(listed.changed());
+        // Hashed where it is: the same as a copy of it, either way of reading.
+        assert_eq!(hash_in_place(at, 3), (list_hash(&[0x40, 0x40, 0x42]), true));
+        assert_eq!(hash_in_place(at, 2), (list_hash(&page_list(at, 2)), true));
+        assert_eq!(listed.now(), list_hash(&[0x40, 0x40]));
+        #[cfg(target_os = "linux")]
+        assert_eq!(listed.now_if_mapped(), Some(listed.now()));
+        // More numbers than one read of the careful way takes.
+        let mut long: Vec<usize> = (1..=150).collect();
+        let source = [0u8; 8];
+        let mut wide = request(ZLIB | PAGE_DESTINATION | MEMORY_SOURCE, long.as_mut_ptr().cast(), 150 * PAGE, source.as_ptr().cast(), 0, 8);
+        let wide_listed = Listed::of(&wide).unwrap();
+        assert_eq!((wide_listed.count, wide_listed.hash, wide_listed.named), (150, list_hash(&long), true));
+        #[cfg(target_os = "linux")]
+        assert_eq!(wide_listed.now_if_mapped(), Some(list_hash(&long)));
+        long[149] = 0;
+        wide.destination = long.as_mut_ptr().cast();
+        assert!(!Listed::of(&wide).unwrap().named);
+        assert!(wide_listed.changed());
+        // The same numbers in another order are another list.
+        assert_ne!(list_hash(&[0x40, 0x41]), list_hash(&[0x41, 0x40]));
+        assert_ne!(list_hash(&[0]), list_hash(&[0, 0]));
+    }
+
+    #[test]
+    fn requests_started_before_the_titles_submit_are_counted_with_their_lists() {
+        let mut l = lanes(STAGING);
+        l.lanes.insert(0, Lane::new(0, 8));
+        // The title's page table: one number per request here.
+        let mut table = [0usize, 0x77, 0x78, 0x79, 0];
+        let at = table.as_mut_ptr();
+        // SAFETY: our own table, five numbers.
+        let set = |i: usize, page: usize| unsafe { at.add(i).write_volatile(page) };
+
+        // Half of eight: the fourth command submits them all.
+        // SAFETY: inside the table.
+        assert!((0..3).all(|i| !l.push(0, to_page(unsafe { at.add(i) }), true)));
+        assert!(l.lanes[&0].reads.is_empty());
+        let mut out = [0u8; 16];
+        let plain = request(MEMORY_SOURCE, out.as_mut_ptr().cast(), 16, out.as_ptr().cast(), 0, 16);
+        assert!(l.push(0, Command::Read(plain, Listed::of(&plain)), true));
+        assert_eq!((l.lanes[&0].reads.len(), l.lanes[&0].early.len()), (4, 3));
+        let early = ListCounts { self_submitted: 4, ..ListCounts::default() };
+        assert_eq!(l.lists, early, "nothing compared before the title's Submit");
+
+        // The title fills in its lists: an empty one, a stale one, and one
+        // that was right already. Two more requests wait for its Submit.
+        set(0, 0x80);
+        set(1, 0x81);
+        // SAFETY: inside the table.
+        assert!((3..5).all(|i| !l.push(0, to_page(unsafe { at.add(i) }), true)));
+        set(3, 0x90);
+        set(4, 0x91);
+        l.submit(0);
+        // No worker has run: the two changed lists of the early requests
+        // were at risk, and nothing went astray.
+        let told = ListCounts {
+            lists: 5,
+            changed: 4,
+            stale: 2,
+            early_at_risk: 2,
+            early_at_risk_stale: 1,
+            ..early
+        };
+        assert_eq!(l.lists, told);
+        assert_eq!((told.early_written, told.early_misdirected, told.early_running), (0, 0, 0));
+        assert_eq!(l.lanes[&0].reads.len(), 6);
+        assert!(l.lanes[&0].early.is_empty());
+        // Compared once.
+        set(2, 0x99);
+        l.submit(0);
+        assert_eq!(l.lists, told);
+
+        // What the workers count goes on the same line.
+        let workers = Rereads::new();
+        workers.changed.store(3, Ordering::Relaxed);
+        workers.written.store(2, Ordering::Relaxed);
+        workers.left.store(1, Ordering::Relaxed);
+        let line = workers.told(told);
+        assert_eq!(
+            (line.changed_after_write, line.written_again, line.not_followed),
+            (3, 2, 1)
+        );
+        assert_eq!(ListCounts { changed_after_write: 0, written_again: 0, not_followed: 0, ..line }, told);
+    }
+
+    #[test]
+    fn only_what_an_early_request_wrote_elsewhere_is_misdirected() {
+        let mut l = lanes(STAGING);
+        l.lanes.insert(0, Lane::new(0, 12));
+        // The title's page table, one number per request: each names the
+        // page its address showed before (ours, so a write can go there).
+        let pages = physical(10);
+        let mut table: Vec<usize> = pages[..6].to_vec();
+        let at = table.as_mut_ptr();
+        // SAFETY: our own table, six numbers.
+        let set = |i: usize, page: usize| unsafe { at.add(i).write_volatile(page) };
+        // Half of twelve: the sixth command submits them all.
+        // SAFETY: inside the table.
+        assert!((0..5).all(|i| !l.push(0, to_page(unsafe { at.add(i) }), true)));
+        // SAFETY: as above.
+        assert!(l.push(0, to_page(unsafe { at.add(5) }), true));
+        assert_eq!(l.lanes[&0].early.len(), 6);
+        let run = |l: &mut Lanes| {
+            let job = l.start().unwrap();
+            let result = execute(&job.request, job.used.as_deref());
+            l.finish(&job, result);
+            result
+        };
+
+        // Workers get through the first two before the title's Submit, a
+        // third fails, and a fourth is under way.
+        assert_eq!((run(&mut l), run(&mut l)), (Ok(()), Ok(())));
+        let failed = l.start().unwrap();
+        l.finish(&failed, Err(INVALID_DATA));
+        let under_way = l.start().unwrap();
+        // The title fills in its lists: the first request's and the last
+        // two's change, the second's was right already.
+        set(0, pages[6]);
+        set(4, pages[7]);
+        set(5, pages[8]);
+        l.submit(0);
+        let told = ListCounts {
+            self_submitted: 6,
+            lists: 6,
+            changed: 3,
+            stale: 3,
+            // Three lists changed under self-submitted requests...
+            early_at_risk: 3,
+            early_at_risk_stale: 3,
+            // ...but only one of them had been written to by then.
+            early_written: 2,
+            early_misdirected: 1,
+            early_running: 1,
+            ..ListCounts::default()
+        };
+        assert_eq!(l.lists, told);
+        assert_eq!(page_bytes(pages[0], 0, 16), [7; 16], "the first went into the page before");
+        assert_eq!(page_bytes(pages[6], 0, 16), [0; 16], "and not where the title sees it");
+        assert_eq!(page_bytes(pages[1], 0, 16), [7; 16]);
+
+        // The two that waited run on the lists the title filled in: at risk
+        // in the count, right in the pages.
+        l.finish(&under_way, Ok(()));
+        assert_eq!((run(&mut l), run(&mut l)), (Ok(()), Ok(())));
+        assert!(l.start().is_none());
+        assert_eq!(page_bytes(pages[7], 0, 16), [7; 16]);
+        assert_eq!(page_bytes(pages[8], 0, 16), [7; 16]);
+        assert_eq!(page_bytes(pages[4], 0, 16), [0; 16]);
+        assert_eq!(page_bytes(pages[5], 0, 16), [0; 16]);
+        assert_eq!(l.lists, told);
+
+        // A request the title submits itself notes nothing.
+        // SAFETY: inside the table.
+        assert!(!l.push(0, to_page(unsafe { at.add(3) }), true));
+        set(3, pages[9]);
+        l.submit(0);
+        assert!(l.lanes[&0].reads.iter().all(|r| r.2.is_none()));
+        assert_eq!(run(&mut l), Ok(()));
+        assert_eq!(l.lists, ListCounts { lists: 7, changed: 4, stale: 4, ..told });
+    }
+
+    /// A request that is done may have been seen done by the title, which
+    /// may then give its list's memory back before its own Submit on that
+    /// queue: such a list is not read (a plain read would fault).
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_finished_requests_list_that_is_gone_is_left_unread() {
+        // A list in a page of its own, which can be taken away.
+        // SAFETY: a fresh anonymous mapping of one host page.
+        let map = unsafe {
+            let (protection, flags) = (libc::PROT_READ | libc::PROT_WRITE, libc::MAP_PRIVATE | libc::MAP_ANONYMOUS);
+            libc::mmap(std::ptr::null_mut(), 4096, protection, flags, -1, 0)
+        };
+        assert_ne!(map, libc::MAP_FAILED);
+        let at = map.cast::<usize>();
+        let pages = physical(2);
+        // SAFETY: the mapping holds 512 numbers.
+        unsafe {
+            at.write_volatile(pages[0]);
+            at.add(1).write_volatile(pages[1]);
+        }
+        let mut l = lanes(STAGING);
+        // Half of four: the second command submits both.
+        l.lanes.insert(0, Lane::new(0, 4));
+        assert!(!l.push(0, to_page(at), true));
+        // SAFETY: inside the mapping.
+        assert!(l.push(0, to_page(unsafe { at.add(1) }), true));
+        // The first is done, the second still waits.
+        let job = l.start().unwrap();
+        let result = execute(&job.request, job.used.as_deref());
+        l.finish(&job, result);
+        assert_eq!(result, Ok(()));
+        let (done, waiting) = (l.lanes[&0].early[0].clone(), l.lanes[&0].early[1].clone());
+        assert_eq!(done.now_if_mapped(), Some(done.hash));
+        // The list's memory goes (kept reserved, so nothing else moves in).
+        // SAFETY: our own mapping.
+        assert_eq!(unsafe { libc::mprotect(map, 4096, libc::PROT_NONE) }, 0);
+        assert_eq!((done.now_if_mapped(), waiting.now_if_mapped()), (None, None));
+        // The title's Submit looks at the lists of requests that are not
+        // done only: forget the waiting one, as closing its queue would.
+        l.lanes.get_mut(&0).unwrap().early.truncate(1);
+        l.lanes.get_mut(&0).unwrap().reads.clear();
+        l.submit(0);
+        let told = ListCounts { self_submitted: 2, early_unread: 1, ..ListCounts::default() };
+        assert_eq!(l.lists, told);
+        // SAFETY: our own mapping, not used after this.
+        assert_eq!(unsafe { libc::munmap(map, 4096) }, 0);
+    }
+
+    #[test]
+    fn without_half_submits_a_queue_waits_for_the_title_unless_it_is_full() {
+        let mut l = lanes(STAGING);
+        l.lanes.insert(0, Lane::new(0, 4));
+        // One slot stays free: three commands fill a queue of four.
+        for _ in 0..3 {
+            assert_eq!(l.room(0, false), Room::Free);
+            let mut r = request(0, std::ptr::null_mut(), 0, std::ptr::null(), 0, 0);
+            (r.destination_size, r.source_size) = (16, 16);
+            assert!(!l.push(0, Command::Read(r, None), false), "no submit at half");
+        }
+        assert!(l.lanes[&0].reads.is_empty() && l.start().is_none());
+        // The two a queue half full would have started by now.
+        let held = ListCounts { held: 2, ..ListCounts::default() };
+        assert_eq!(l.lists, held);
+
+        // Full, nothing submitted, nothing running: nobody else could make
+        // room, so it submits itself, once.
+        assert_eq!(l.room(0, false), Room::Escaped);
+        assert_eq!((l.lanes[&0].reads.len(), l.lanes[&0].unsubmitted.len()), (3, 0));
+        let escaped = ListCounts { self_submitted: 3, full_queues: 1, ..held };
+        assert_eq!(l.lanes[&0].held, 0);
+        assert_eq!(l.lists, escaped);
+        assert_eq!(l.room(0, false), Room::Full);
+        let job = l.start().unwrap();
+        assert_eq!(l.room(0, false), Room::Full, "a running request still holds its slot");
+        l.finish(&job, Ok(()));
+        assert_eq!(l.room(0, false), Room::Free);
+        assert_eq!(l.lists, escaped);
+
+        // A full queue with requests under way waits for them, submitted or
+        // not: no second way out.
+        read(&mut l, 0, 0, 16);
+        assert_eq!(l.room(0, false), Room::Full);
+        assert_eq!((l.lanes[&0].unsubmitted.len(), l.lists), (1, escaped));
+
+        // With half submits (the switch unset) there is no such way out, even
+        // for a queue made to look stuck; half of four submits itself.
+        l.lanes.insert(1, Lane::new(0, 4));
+        (0..3).for_each(|_| read(&mut l, 1, 0, 16));
+        assert_eq!(l.room(1, true), Room::Full);
+        assert_eq!((l.lanes[&1].reads.len(), l.lists), (0, escaped));
+        l.lanes.insert(2, Lane::new(0, 4));
+        let two = |l: &mut Lanes| {
+            let mut r = request(0, std::ptr::null_mut(), 0, std::ptr::null(), 0, 0);
+            (r.destination_size, r.source_size) = (16, 16);
+            [l.push(2, Command::Read(r, None), true), l.push(2, Command::Read(r, None), true)]
+        };
+        assert_eq!(two(&mut l), [false, true]);
+        assert_eq!(l.lists, ListCounts { self_submitted: 5, ..escaped });
+
+        // A closed queue takes nothing.
+        l.lanes.get_mut(&2).unwrap().closed = true;
+        assert_eq!(l.room(2, false), Room::Gone);
+        assert_eq!(l.room(9, true), Room::Gone);
+
+        // Full of status entries only: the way out writes them all at once
+        // (no read is ahead of them), so the queue has room right away and
+        // nothing is left whose end a caller could wait for.
+        l.lanes.insert(3, Lane::new(0, 4));
+        let array = status_array(3).cast::<Instance<StatusArray>>();
+        for index in 0..3 {
+            add_ref_instance(array);
+            // SAFETY: an array we created.
+            let entries = unsafe { &(*array).state.entries };
+            entries[index as usize].store(E_PENDING, Ordering::Release);
+            l.lanes.get_mut(&3).unwrap().unsubmitted.push(Command::Status(Status { array, index }));
+        }
+        assert_eq!(l.room(3, false), Room::Escaped);
+        assert_eq!((l.lanes[&3].entries(), l.lanes[&3].stuck()), (0, false));
+        assert!((0..3).all(|index| result(array.cast(), index) == S_OK));
+        assert_eq!(l.room(3, false), Room::Free);
+    }
+
+    /// `wait_for_room` on another thread; what it returned, once it has.
+    fn room_on_a_thread(scheduler: &Arc<Scheduler>, id: u64) -> std::sync::mpsc::Receiver<bool> {
+        let (scheduler, (tell, told)) = (scheduler.clone(), std::sync::mpsc::channel());
+        std::thread::spawn(move || {
+            let room = wait_for_room(&scheduler, scheduler.lock(), id, false).is_some();
+            let _ = tell.send(room);
+        });
+        told
+    }
+
+    #[test]
+    fn a_full_queue_that_submitted_itself_is_asked_again_before_any_wait() {
+        let scheduler = Arc::new(Scheduler {
+            lanes: Mutex::new(lanes(STAGING)),
+            work: Condvar::new(),
+            finished: Condvar::new(),
+        });
+        let array = status_array(3).cast::<Instance<StatusArray>>();
+        {
+            let mut l = scheduler.lock();
+            // Queue 0: full of status entries nobody submitted. Queue 1:
+            // full of reads nobody submitted.
+            l.lanes.insert(0, Lane::new(0, 4));
+            for index in 0..3 {
+                add_ref_instance(array);
+                l.lanes.get_mut(&0).unwrap().unsubmitted.push(Command::Status(Status { array, index }));
+            }
+            l.lanes.insert(1, Lane::new(0, 4));
+            (0..3).for_each(|_| read(&mut l, 1, 0, 16));
+        }
+        // No worker exists here, so nobody ever signals `finished`: a caller
+        // that waited after the way out would sleep for good.
+        let told = room_on_a_thread(&scheduler, 0);
+        assert_eq!(told.recv_timeout(Duration::from_secs(20)), Ok(true), "room, without a wait");
+        assert!((0..3).all(|index| result(array.cast(), index) == S_OK));
+        assert_eq!(scheduler.lock().lists.full_queues, 1);
+
+        // With reads the queue is still full after its way out: the caller
+        // waits for one of them to finish, as before.
+        let told = room_on_a_thread(&scheduler, 1);
+        let job = loop {
+            if let Some(job) = scheduler.lock().start() {
+                break job;
+            }
+            std::thread::yield_now();
+        };
+        assert!(told.recv_timeout(Duration::from_millis(50)).is_err(), "full while it runs");
+        scheduler.lock().finish(&job, Ok(()));
+        scheduler.finished.notify_all();
+        assert_eq!(told.recv_timeout(Duration::from_secs(20)), Ok(true));
+        assert_eq!(scheduler.lock().lists.full_queues, 2);
+    }
+
+    /// Physical pages of a test's own, zeroed: the next `n` of one
+    /// allocation that is never given back. (The pool hands out freed pages
+    /// again, lowest first, and the page tests of `xmem` count on theirs
+    /// coming as one run: pages freed here in other counts would break those
+    /// runs up.)
+    fn physical(n: usize) -> Vec<usize> {
+        static PAGES: OnceLock<Vec<usize>> = OnceLock::new();
+        static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let pages = PAGES.get_or_init(|| {
+            let (mut pages, mut given) = (vec![0usize; 64], 64);
+            let allocate = crate::modules::xmem::XMemAllocatePhysicalPages;
+            assert_eq!(allocate(0, &mut given, pages.as_mut_ptr()), 1);
+            assert_eq!(given, 64);
+            pages
+        });
+        let first = NEXT.fetch_add(n, Ordering::Relaxed);
+        pages[first..first + n].to_vec()
+    }
+
+    /// `len` bytes of `page` from `offset`.
+    fn page_bytes(page: usize, offset: usize, len: usize) -> Vec<u8> {
+        let window = crate::modules::xmem::page_window(&[page], offset, len);
+        window.expect("a page we own").bytes().to_vec()
+    }
+
+    /// Nothing noted: a request the title submitted.
+    fn after(follow: bool, counts: &Rereads) -> After<'_> {
+        After {
+            follow,
+            counts,
+            used: None,
+            begin: &|_| None,
+        }
+    }
+
+    fn reread_counts(counts: &Rereads) -> (u64, u64, u64) {
+        let line = counts.told(ListCounts::default());
+        (line.changed_after_write, line.written_again, line.not_followed)
+    }
+
+    #[test]
+    fn a_page_list_that_changes_during_the_write_is_counted_and_followed_when_asked() {
+        let data = pattern(100);
+        for follow in [false, true] {
+            let pages = physical(2);
+            let (stale, right) = (pages[0], pages[1]);
+            // The list names the page its address showed before; the title
+            // fills it in while the request writes.
+            let mut list = [stale];
+            let at = list.as_mut_ptr();
+            let mut calls = 0;
+            let fill = |out: &mut [u8]| {
+                out.copy_from_slice(&data);
+                calls += 1;
+                // SAFETY: our own list.
+                unsafe { at.write_volatile(right) };
+                Ok(out.len())
+            };
+            let counts = Rereads::new();
+            let begun = std::cell::Cell::new(0);
+            let begin = |_: &[usize]| {
+                begun.set(begun.get() + 1);
+                None
+            };
+            let said = After { begin: &begin, ..after(follow, &counts) };
+            assert_eq!(into_listed_pages(at, 1, 40, 100, fill, said), Ok(()));
+            assert_eq!(begun.get(), u32::from(follow), "only a further write is said");
+            assert_eq!(page_bytes(stale, 40, 100), data, "the first write is as ever");
+            let seen = page_bytes(right, 0, PAGE);
+            if follow {
+                assert_eq!(seen[40..140], data);
+                assert!(seen[..40].iter().chain(&seen[140..]).all(|&b| b == 0));
+            } else {
+                assert!(seen.iter().all(|&b| b == 0), "the switch unset: counted only");
+            }
+            assert_eq!(calls, 1 + u32::from(follow));
+            assert_eq!(reread_counts(&counts), (1, u64::from(follow), 0));
+        }
+    }
+
+    #[test]
+    fn a_page_list_that_stays_or_fails_changes_nothing() {
+        let pages = physical(1);
+        let mut list = [pages[0]];
+        let counts = Rereads::new();
+        let mut calls = 0;
+        let fill = |out: &mut [u8]| {
+            out.fill(0x5a);
+            calls += 1;
+            Ok(out.len())
+        };
+        assert_eq!(into_listed_pages(list.as_mut_ptr(), 1, 0, 64, fill, after(true, &counts)), Ok(()));
+        assert_eq!((calls, reread_counts(&counts)), (1, (0, 0, 0)));
+        assert_eq!(page_bytes(pages[0], 0, 64), [0x5a; 64]);
+        // A request that fails is not looked at again.
+        let at = list.as_mut_ptr();
+        let failing = |_: &mut [u8]| {
+            // SAFETY: our own list.
+            unsafe { at.write_volatile(0) };
+            Err(INVALID_DATA)
+        };
+        assert_eq!(into_listed_pages(at, 1, 0, 64, failing, after(true, &counts)), Err(INVALID_DATA));
+        assert_eq!(reread_counts(&counts), (0, 0, 0));
+    }
+
+    #[test]
+    fn a_page_list_is_followed_three_times_and_only_to_pages_we_know() {
+        // A list that names another page after every write.
+        let pages = physical(6);
+        let mut list = [pages[0]];
+        let at = list.as_mut_ptr();
+        let mut calls = 0;
+        // The pages said to be under way, in order.
+        let begun = std::cell::RefCell::new(Vec::<Vec<usize>>::new());
+        let begin = |pages: &[usize]| {
+            begun.borrow_mut().push(pages.to_vec());
+            None
+        };
+        let hopping = |out: &mut [u8]| {
+            // Every further write was said first, with the pages it goes to
+            // (the ones the list named after the write before).
+            let said = begun.borrow();
+            assert_eq!(said.len(), calls);
+            assert!(calls == 0 || said[calls - 1] == [pages[calls]]);
+            out.fill(0xa5);
+            calls += 1;
+            // SAFETY: our own list.
+            unsafe { at.write_volatile(pages[calls]) };
+            Ok(out.len())
+        };
+        let counts = Rereads::new();
+        let said = After { begin: &begin, ..after(true, &counts) };
+        assert_eq!(into_listed_pages(at, 1, 8, 32, hopping, said), Ok(()));
+        assert_eq!(calls, 1 + REREAD_TRIES as usize);
+        // Not for the list left as it was after the third.
+        assert_eq!(begun.borrow().len(), REREAD_TRIES as usize);
+        for (i, &page) in pages.iter().enumerate() {
+            let written = page_bytes(page, 8, 32) == [0xa5; 32];
+            assert_eq!(written, i <= REREAD_TRIES as usize, "page {i}");
+        }
+        assert_eq!(reread_counts(&counts), (1, 3, 1));
+
+        // New pages we do not know (page 0 is no page): left alone, the
+        // request still done.
+        let mut list = [pages[5]];
+        let at = list.as_mut_ptr();
+        let emptied = |out: &mut [u8]| {
+            out.fill(0x33);
+            // SAFETY: our own list.
+            unsafe { at.write_volatile(0) };
+            Ok(out.len())
+        };
+        let counts = Rereads::new();
+        let said = After { begin: &begin, ..after(true, &counts) };
+        assert_eq!(into_listed_pages(at, 1, 0, 16, emptied, said), Ok(()));
+        assert_eq!(page_bytes(pages[5], 0, 16), [0x33; 16]);
+        assert_eq!(reread_counts(&counts), (1, 0, 1));
+        assert_eq!(begun.borrow().len(), REREAD_TRIES as usize, "no write, nothing under way");
+    }
+
+    #[test]
+    fn new_pages_out_of_order_are_written_through_a_buffer() {
+        let (a, b) = (physical(2), physical(2));
+        let data = pattern(PAGE + 100);
+        // The new pages: two that no single view shows (in one order or
+        // the other they are not consecutive).
+        let one_run = |pages: &[usize]| crate::modules::xmem::page_window(pages, 10, data.len()).is_some();
+        let new = if one_run(&[b[1], b[0]]) { [b[0], b[1]] } else { [b[1], b[0]] };
+        assert!(!one_run(&new));
+        let mut list = [a[0], a[1]];
+        let at = list.as_mut_ptr();
+        let fill = |out: &mut [u8]| {
+            out.copy_from_slice(&data);
+            // SAFETY: our own list of two.
+            unsafe {
+                at.write_volatile(new[0]);
+                at.add(1).write_volatile(new[1]);
+            }
+            Ok(out.len())
+        };
+        let counts = Rereads::new();
+        assert_eq!(into_listed_pages(at, 2, 10, data.len(), fill, after(true, &counts)), Ok(()));
+        assert_eq!(reread_counts(&counts), (1, 1, 0));
+        let seen = [page_bytes(new[0], 0, PAGE), page_bytes(new[1], 0, PAGE)].concat();
+        assert!(seen[..10].iter().all(|&b| b == 0));
+        assert_eq!(seen[10..10 + data.len()], data);
+        assert!(seen[10 + data.len()..].iter().all(|&b| b == 0));
+        let first = [page_bytes(a[0], 0, PAGE), page_bytes(a[1], 0, PAGE)].concat();
+        assert_eq!(first[10..10 + data.len()], data);
     }
 
     #[test]
@@ -1664,25 +2923,72 @@ mod tests {
     }
 
     /// BCPack tables we made (uniform models; BC4 index pairs: low 3 bits,
-    /// next 3 bits), in a folder kept for the test process.
+    /// next 3 bits; no BC7 control code).
+    fn test_tables() -> Vec<u8> {
+        let mut t = Vec::new();
+        for m in 0..128 {
+            let g = m / 16;
+            for b in 0..9 {
+                let f: u16 = if b < g + 2 { 1 << (15 - g) } else { 0 };
+                t.extend_from_slice(&f.to_le_bytes());
+            }
+        }
+        t.extend([0; 256 + 64 + 256]);
+        t.extend((0..64u8).map(|v| (v & 7) | (v >> 3) << 4));
+        t.resize(bcpack::TABLES_SIZE, 0);
+        t
+    }
+
+    /// [`test_tables`] in a folder kept for the test process.
     fn with_test_tables() {
         static DIR: OnceLock<()> = OnceLock::new();
         DIR.get_or_init(|| {
-            let mut t = Vec::new();
-            for m in 0..128 {
-                let g = m / 16;
-                for b in 0..9 {
-                    let f: u16 = if b < g + 2 { 1 << (15 - g) } else { 0 };
-                    t.extend_from_slice(&f.to_le_bytes());
-                }
-            }
-            t.extend([0; 256 + 64 + 256]);
-            t.extend((0..64u8).map(|v| (v & 7) | (v >> 3) << 4));
-            t.resize(bcpack::TABLES_SIZE, 0);
             let dir = tempfile::tempdir().unwrap().keep();
-            std::fs::write(dir.join("tables.bin"), t).unwrap();
+            std::fs::write(dir.join("tables.bin"), test_tables()).unwrap();
             use_bcpack_tables(dir);
         });
+    }
+
+    /// One BC7 block (mode 6) from the format's test encoder, under control
+    /// code 0, and what it unpacks to.
+    const BC7_STREAM: [u8; 160] = [
+        0, 0, 0, 0, 0, 0, 0, 0, 4, 4, 5, 5, 5, 5, 5, 4, 1, 1, 1, 1, 1, 1, 1, 64, 0, 0, 0, 1, 2, 1,
+        2, 64, 2, 2, 170, 6, 0, 126, 0, 0, 1, 1, 1, 0, 3, 0, 3, 65, 2, 2, 0, 2, 2, 2, 2, 65, 0, 0,
+        0, 0, 0, 0, 0, 0, 4, 4, 4, 5, 5, 5, 5, 4, 64, 4, 16, 1, 1, 1, 1, 4, 64, 1, 8, 2, 2, 2, 2,
+        1, 0, 0, 0, 0, 0, 0, 0, 0, 65, 2, 9, 3, 3, 3, 3, 2, 65, 5, 17, 2, 2, 2, 2, 5, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 1, 1, 1, 0, 0, 0, 0, 0,
+    ];
+    const BC7_BLOCK: [u8; 16] = [64, 213, 127, 0, 0, 0, 126, 128, 1, 0, 0, 0, 0, 0, 0, 0];
+
+    /// The corrected BC7 rule's 5 s line: nothing with tables of the first
+    /// reading (the switch unset), else the blocks since the line before and
+    /// in all.
+    #[test]
+    fn the_corrected_bc7_line_counts_blocks_since_the_last_one() {
+        let mut bytes = test_tables();
+        // Control code 0: mode 6, one subset.
+        let ctrl = 128 * 9 * 2 + 256 + 64 + 256 + 64 + 64;
+        bytes[ctrl..ctrl + 2].copy_from_slice(&0x46u16.to_le_bytes());
+        let said = AtomicU64::new(0);
+        let mut out = [0u8; 16];
+
+        let first = Tables::parse(&bytes).unwrap();
+        bcpack::decode(7, &BC7_STREAM, &mut out, &first).unwrap();
+        assert_eq!(out, BC7_BLOCK);
+        assert_eq!(bc7_progress(&first, &said), None);
+
+        let corrected = Tables::parse_with(&bytes, true).unwrap();
+        assert_eq!(bc7_progress(&corrected, &said), Some((0, 0)));
+        for _ in 0..3 {
+            out = [0; 16];
+            bcpack::decode(7, &BC7_STREAM, &mut out, &corrected).unwrap();
+            assert_eq!(out, BC7_BLOCK);
+        }
+        assert_eq!(bc7_progress(&corrected, &said), Some((3, 3)));
+        bcpack::decode(7, &BC7_STREAM, &mut out, &corrected).unwrap();
+        assert_eq!(bc7_progress(&corrected, &said), Some((1, 4)));
+        assert_eq!(bc7_progress(&corrected, &said), Some((0, 4)));
     }
 
     /// Two BC4 blocks from the format's test encoder: endpoints 10, -3 with

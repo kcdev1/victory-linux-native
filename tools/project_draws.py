@@ -16,6 +16,7 @@ Decode (from the programs' code; bp3 rounds, disassembly of 093c 0x6e0-0x1230
 and 0x1eec, e63c 0x168-0x468):
   093c64546c55554e: record s1+0, meshlets s1+24, matrix s1+40, b0 s1+48
   e63c35e6d9301ca8: record s1+0, meshlets s1+16, matrix s1+32, b0 s1+40
+  5bd95fdec765c0d6: record s1+0, meshlets s1+32, matrix s1+56, b0 s1+80
   4332a100adad3d40 (rigid prop, project_rigid): positions in the root SRV
   (rootsrv3, 24:24:16 with the box at bytes 0x60-0x78), matrix s1+32, b0
   s1+40; verdict IN? when the window's vertices are out but the box is not
@@ -108,6 +109,7 @@ U5 = re.compile(r'^(\d+) list \S+ .*?\bu5=(0x[0-9a-f]+)')
 LAYOUT = {
     '093c6454': dict(rec='s1+0', mesh='s1+24', mat='s1+40', cb='s1+48'),
     'e63c35e6': dict(rec='s1+0', mesh='s1+16', mat='s1+32', cb='s1+40'),
+    '5bd95fde': dict(rec='s1+0', mesh='s1+32', mat='s1+56', cb='s1+80'),
 }
 W, H = 960, 540
 WORDS = re.compile(r'^[0-9a-f]{8}$')

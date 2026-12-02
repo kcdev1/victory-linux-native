@@ -988,6 +988,9 @@ fn object_desc(unordered: bool, desc: *const [u32; 10]) -> (Option<[u32; 10]>, b
         return (None, false);
     };
     let clean = view_clean(unordered, &raw);
+    if !unordered {
+        crate::cube_arrays::view_written(&clean);
+    }
     OBJECT_WRITTEN[0].fetch_add(1, Relaxed);
     let junk = clean != raw;
     if junk {
@@ -1115,6 +1118,9 @@ pub(crate) static PLACED_WRITTEN: [std::sync::atomic::AtomicU64; 4] = [const { s
 fn placed_view(unordered: bool, resource: &[u32; 14], desc: &[u32; 16]) -> (View, bool) {
     use std::sync::atomic::Ordering::Relaxed;
     let (clean, clean_desc) = placed_clean(unordered, resource, desc);
+    if !unordered {
+        crate::cube_arrays::view_written(&clean_desc[..10]);
+    }
     PLACED_WRITTEN[0].fetch_add(1, Relaxed);
     let junk = [clean != *resource, clean_desc != *desc];
     for (n, &junk) in junk.iter().enumerate() {

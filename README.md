@@ -61,10 +61,14 @@ gain less than that. No faster card or other CPU has been tried.
 ## What is broken
 
 - Speed: about 15 fps in the first room on the card above.
-- Ray tracing does not run. The light the console traces is replaced by
-  estimates: bounce light from the last frame, and reflections held to the
-  ambient light. The menu's EXPERIMENTAL hardware ray tracing makes the
-  picture darker and slower (11.3-11.9 fps in the cell).
+- Ray tracing runs on the card's ray hardware and is on by default
+  (`VICTORY_HOST_RT=probes`): 13 of the title's 14 ray programs, the
+  reflections among them, trace against VIctory's own acceleration
+  structures. Not yet traced: the particles' collisions. Five more
+  shadow-mask programs do not translate; no scene here uses them. Reflections cost about 10 ms a frame on
+  Series S and about 43 ms on Series X in the first diner scene on the card
+  above. `VICTORY_HOST_RT=0` (or OFF in the F1 menu) turns it all off.
+- Glass and water look wrong (a held glass of water is not clear).
 - Some emissive surfaces stay dark, for example the phone's screen on the
   Series S profile.
 - At some camera cuts one face is black for one frame.
@@ -187,7 +191,7 @@ The window's caption and the counter at its top left show the frame rate
 ## The F1 settings menu
 
 F1 in the window opens VIctory's settings over the picture: console
-profile, render scale, the frame-rate counter, experimental ray tracing,
+profile, render scale, the frame-rate counter, hardware ray tracing,
 intro videos, and five picture fixes. While it is open the title gets no
 keys. Changes apply at the next start; RESTART NOW ends the run and the
 launcher starts the title again. The menu's file is untrusted data to the
@@ -221,9 +225,12 @@ The switches a player may change (most are also in the F1 menu):
 | `VICTORY_RENDER_SCALE` | `0.5` | the world's size before scaling to the window; empty: the title's own |
 | `VICTORY_DISPLAY_MODE` | `1920x1080` | the one display mode the title sees, e.g. `3840x2160` |
 | `VICTORY_FPS_OVERLAY` | `1` | the frame-rate counter |
-| `VICTORY_HOST_RT` | off | `probes`: experimental hardware ray tracing |
-| `VICTORY_SKIP_BINK` | `0` | `1`: movies that play once end after their first frame |
+| `VICTORY_HOST_RT` | `probes` | the title's ray tracing on the card's ray hardware; `0`: off |
+| `VICTORY_HOST_RT_REFLECT` | `shadows,rays-lane` | reflections traced on the card (with `VICTORY_HOST_RT_GEORECORD=1`); `shadows`: only their sun shadows |
+| `VICTORY_LOADING_SCREEN` | `1` | a loading picture while pipelines are made before the title starts; `0`: a black window |
+| `VICTORY_SKIP_BINK` | `0` | `intro`: the intro's movies end after their first frame; `1`: every movie that plays once does, a television's clips in the world too |
 | `VICTORY_AMBIENT_GI` | `1` | bounce light from the last frame |
+| `VICTORY_AMBIENT_GI_FOLLOW` | off | `on`: the bounce light's level follows the picture too (the shade beside a sunlit wall, a room beside its window); experimental |
 | `VICTORY_AMBIENT_REFLECT` | `0.5` | reflections held to the ambient light (eyes do not glow) |
 | `VICTORY_TEXTURE_STANDIN` | `1` | a texture not ready yet is drawn blurry, not black |
 | `VICTORY_UAV_DEPTH_GUARD` | `1` | glass and decals write only where they are seen |

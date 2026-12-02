@@ -208,7 +208,7 @@ const SET_SWITCHES: [&str; 31] = [
 /// `output` mode key ([`KeyMode::Output`]) of a run without them is the
 /// key it was before they were added, so a filled cache stays good for
 /// such runs. For switches whose default leaves the output unchanged.
-const SET_ONLY_SWITCHES: [&str; 4] = [
+const SET_ONLY_SWITCHES: [&str; 11] = [
     // Marks of the textures programs read by heap index
     // (`descriptor::host::texture_feedback_switch`).
     "VICTORY_TEXTURE_FEEDBACK",
@@ -225,6 +225,49 @@ const SET_ONLY_SWITCHES: [&str; 4] = [
     // test (`victory_shader::rooms`); `count` and the other values change
     // no output, so the key holds `1` alone ([`set_only_value`]).
     "VICTORY_CACHE_ROOMS",
+    // revictory f60e7a7. `1` or `on`: a cube array's 2D-array accesses are
+    // lowered as a cube array's (`victory_shader::cube_arrays`); `count`
+    // and the other values change no output, so the key holds it only
+    // while on (with its name, [`set_only_value`]).
+    "VICTORY_CUBE_ARRAYS",
+    // mandy a4fcebbf1. `1` or `on`: float compares and the lowering's NaN
+    // tests tell a NaN by its bits (`victory_shader::nan_exact`); the other
+    // values change no output, so the key holds it only while on (with
+    // its name, [`set_only_value`]).
+    "VICTORY_NAN_EXACT",
+    // The other gathers (with `VICTORY_HOST_RT=probes`): a named record
+    // per program its entries splice, `primary=3592426e3e9142d8`,
+    // `alpha=36f04a4ed0ad1d9b`
+    // (`victory_shader::splice::gathers_key`); an entry that splices none
+    // changes no output and no key. (`splice::GATHERS_SWITCH`, written out:
+    // tools/warm.sh reads the names in these lists from this file, string
+    // literals alone; `warm_sh_reads_every_key_switch` holds them equal.)
+    "VICTORY_HOST_RT_GATHERS",
+    // `shadows` (with `VICTORY_HOST_RT=probes`): the reflections' sun
+    // shadow trace's traversal as host ray queries
+    // (`victory_shader::splice::REFLECT_SHADOWS_PROGRAM`); no other entry
+    // changes an output, so the key holds that entry alone, with the
+    // switch's name ([`set_only_value`]).
+    "VICTORY_HOST_RT_REFLECT",
+    // `shadows`, `laser` (with `VICTORY_HOST_RT=probes`): the lamp shadow
+    // tracer's and the laser's traversals as host ray queries
+    // (`victory_shader::splice::lamps`). Listed here for the key file; the
+    // key holds a record of its own per program, and only with
+    // `VICTORY_HOST_RT=probes` ([`lamps_records`]), so [`set_only_value`]
+    // gives none for it. (`splice::lamps::SWITCH`, written out as above.)
+    "VICTORY_HOST_RT_LAMPS",
+    // `trace` (with `VICTORY_HOST_RT=probes`): the distant sun shadow
+    // trace's walks as host ray queries (`victory_shader::splice::sun`);
+    // no other entry changes an output, so the key holds the entries that
+    // do alone, with the switch's name ([`set_only_value`]).
+    "VICTORY_HOST_RT_SUN",
+    // `upsample` (with `VICTORY_HOST_RT=probes`): the sun family's other
+    // walks as host ray queries (`victory_shader::splice::walks`). Listed
+    // here for the key file; the key holds a record of its own per program,
+    // and only with `VICTORY_HOST_RT=probes` ([`walks_records`]), so
+    // [`set_only_value`] gives none for it. (`splice::walks::SWITCH`,
+    // written out as above.)
+    "VICTORY_HOST_RT_WALKS",
 ];
 
 /// What the key holds of set-only switch `name` set to `value` (`None`: as
@@ -236,6 +279,53 @@ fn set_only_value(name: &str, value: &std::ffi::OsStr) -> Option<Vec<u8>> {
     if name == "VICTORY_CACHE_ROOMS" {
         let on = victory_shader::rooms::parse(Some(&value.to_string_lossy())).unwrap_or(false);
         return on.then(|| b"1".to_vec());
+    }
+    if name == "VICTORY_CUBE_ARRAYS" {
+        // With its name, as `VICTORY_NAN_EXACT` below: a record of `1`
+        // alone is also `VICTORY_TEXTURE_FEEDBACK=1`'s and
+        // `VICTORY_CACHE_ROOMS=1`'s (the launcher sets both), so a run with
+        // this switch on and the rooms rule off had the launcher run's key
+        // and was served its translations, and the other way round.
+        let on = victory_shader::cube_arrays::parse(Some(&value.to_string_lossy())).unwrap_or(false);
+        return on.then(|| b"VICTORY_CUBE_ARRAYS=1".to_vec());
+    }
+    if name == "VICTORY_NAN_EXACT" {
+        // With its name: the key holds a set-only switch's value and not
+        // its name, so `VICTORY_TEXTURE_FEEDBACK=1` and
+        // `VICTORY_CACHE_ROOMS=1` have one key between them; this one's
+        // record is no other's.
+        let on = victory_shader::nan_exact::parse(Some(&value.to_string_lossy())).unwrap_or(false);
+        return on.then(|| b"VICTORY_NAN_EXACT=1".to_vec());
+    }
+    if name == victory_shader::splice::GATHERS_SWITCH {
+        return victory_shader::splice::gathers_key(&value.to_string_lossy());
+    }
+    if name == "VICTORY_HOST_RT_REFLECT" {
+        // The spliced program's own record: its entry, with the switch's
+        // name (a value alone could be another set-only switch's).
+        let value = value.to_string_lossy();
+        let named: Vec<&str> = REFLECT_TRANSLATED
+            .into_iter()
+            .filter(|n| victory_shader::splice::ic_names(Some(&value), n))
+            .collect();
+        return (!named.is_empty()).then(|| format!("VICTORY_HOST_RT_REFLECT={}", named.join(",")).into_bytes());
+    }
+    if name == victory_shader::splice::lamps::SWITCH {
+        // (its records are the programs' own: [`lamps_records`])
+        return None;
+    }
+    if name == victory_shader::splice::walks::SWITCH {
+        // (its records are the programs' own: [`walks_records`])
+        return None;
+    }
+    if name == "VICTORY_HOST_RT_SUN" {
+        // With its name: `trace` alone is no other switch's record.
+        let value = value.to_string_lossy();
+        let named: Vec<&str> = victory_shader::splice::sun::TRANSLATED
+            .into_iter()
+            .filter(|n| victory_shader::splice::ic_names(Some(&value), n))
+            .collect();
+        return (!named.is_empty()).then(|| format!("VICTORY_HOST_RT_SUN={}", named.join(",")).into_bytes());
     }
     if name != "VICTORY_HOST_RT_IC" {
         return Some(value.as_encoded_bytes().to_vec());
@@ -251,6 +341,40 @@ fn set_only_value(name: &str, value: &std::ffi::OsStr) -> Option<Vec<u8>> {
 /// `VICTORY_HOST_RT_IC`'s entries that change a translation, in the
 /// order the key holds them.
 const IC_TRANSLATED: [&str; 2] = ["shadow", "gather"];
+
+/// `VICTORY_HOST_RT_REFLECT`'s entries that change a translation, in the
+/// order the key holds them.
+const REFLECT_TRANSLATED: [&str; 2] =
+    [victory_shader::splice::REFLECT_SHADOWS_NAME, victory_shader::splice::reflect::RAYS_LANE_NAME];
+
+/// The key's records for `VICTORY_HOST_RT_LAMPS` set to `value`: one per
+/// program it splices (`shadows`: the lamp shadow tracer's, `laser`: the
+/// laser's; `victory_shader::splice::lamps::TRANSLATED`), each with the
+/// program's hash, in a fixed order; another entry has none. They are in
+/// the key only with `VICTORY_HOST_RT=probes`, without which the switch
+/// changes no translation.
+fn lamps_records(value: &std::ffi::OsStr) -> Vec<&'static str> {
+    let value = value.to_string_lossy();
+    victory_shader::splice::lamps::TRANSLATED
+        .into_iter()
+        .filter(|(name, _)| victory_shader::splice::lamps::names(Some(&value), name))
+        .map(|(_, record)| record)
+        .collect()
+}
+
+/// The key's records for `VICTORY_HOST_RT_WALKS` set to `value`: one per
+/// program it splices (`victory_shader::splice::walks::TRANSLATED`), each
+/// with the program's hash, in a fixed order; another entry has none. They
+/// are in the key only with `VICTORY_HOST_RT=probes`, without which the
+/// switch changes no translation.
+fn walks_records(value: &std::ffi::OsStr) -> Vec<&'static str> {
+    let value = value.to_string_lossy();
+    victory_shader::splice::walks::TRANSLATED
+        .into_iter()
+        .filter(|(name, _)| victory_shader::splice::walks::names(Some(&value), name))
+        .map(|(_, record)| record)
+        .collect()
+}
 
 /// Every environment variable the key depends on, and its value in this
 /// process (`None`: unset). Values that are not UTF-8 are shown lossily.
@@ -294,12 +418,34 @@ fn base_for(mode: KeyMode, build: &str, version: u32) -> [u8; 32] {
     base_with(mode, build, version, |name| std::env::var_os(name))
 }
 
+/// What the spliced reflection tracer (`VICTORY_HOST_RT_REFLECT=rays-lane`)
+/// compiles in of the geometry record's layout (`victory_shader::georecord`):
+/// every number of it, by name (`georecord::LAYOUT`, which a test there
+/// holds to every constant the module declares and the emitted code
+/// names). Its emitted code changes with any of them, so `rays-lane`'s key
+/// holds them ([`base_with`]); the host writes the magic, and a tracer of
+/// another layout reads a record with another as none.
+type Layout = [(&'static str, u64)];
+const GEORECORD_LAYOUT: &Layout = &victory_shader::georecord::LAYOUT;
+
 /// [`base_for`] with the switches' values as `value` gives them.
 fn base_with(
     mode: KeyMode,
     build: &str,
     version: u32,
     value: impl Fn(&str) -> Option<std::ffi::OsString>,
+) -> [u8; 32] {
+    base_with_layout(mode, build, version, value, GEORECORD_LAYOUT)
+}
+
+/// [`base_with`] for the geometry record's layout `georecord`
+/// ([`GEORECORD_LAYOUT`]).
+fn base_with_layout(
+    mode: KeyMode,
+    build: &str,
+    version: u32,
+    value: impl Fn(&str) -> Option<std::ffi::OsString>,
+    georecord: &Layout,
 ) -> [u8; 32] {
     use victory_shader::emit;
     let mut hash = blake3::Hasher::new();
@@ -341,6 +487,31 @@ fn base_with(
         // ... and the rays that met a candidate facing front or back
         // (`victory_shader::emit::HITS_COUNTS` 5): another output again.
         hash.update(&[b'h', b'c', victory_shader::emit::HITS_COUNTS as u8]);
+        // ... over more counted views than host views (the reflection
+        // tracer's second half: `victory_shader::emit::HITS_VIEWS`).
+        hash.update(&[b'h', b'v', victory_shader::emit::HITS_VIEWS]);
+    }
+    // The reflection tracer spliced whole (`victory_shader::splice::
+    // reflect::WHOLE`): `rays-lane`'s output changed, so another key for it
+    // (any other as before).
+    let rays_lane = probes
+        && value("VICTORY_HOST_RT_REFLECT").is_some_and(|v| {
+            victory_shader::splice::ic_names(v.to_str(), victory_shader::splice::reflect::RAYS_LANE_NAME)
+        });
+    if rays_lane && victory_shader::splice::reflect::WHOLE {
+        hash.update(b"reflect rays whole\0");
+    }
+    // ... and the geometry record's layout its normal blocks read
+    // ([`GEORECORD_LAYOUT`]: the geometry entry went from 32 to 80 bytes
+    // with its transform), each number with its name, so a layout change
+    // gives `rays-lane` another key (any other as before).
+    if rays_lane {
+        hash.update(b"georecord layout\0");
+        for (name, value) in georecord {
+            hash.update(name.as_bytes());
+            hash.update(&[0]);
+            hash.update(&value.to_le_bytes());
+        }
     }
     // The host top levels' root SRVs moved to make room for the shadow
     // trace's (`victory_shader::emit::SLOT_TLAS`): the probe tracer's
@@ -348,6 +519,29 @@ fn base_with(
     // mode key of such a run is another (a key without it as before).
     if probes {
         hash.update(&[b'h', b'r', b't', victory_shader::emit::SLOT_TLAS, victory_shader::emit::HOST_TLAS_VIEWS]);
+        // ... and each program's first view (its root SRVs `t<SLOT_TLAS +
+        // first_view + k>`): renumbered views give other keys even where
+        // their count stays.
+        for s in victory_shader::splice::PROGRAMS {
+            hash.update(s.hash.as_bytes());
+            hash.update(&[s.first_view]);
+        }
+    }
+    // The lamp shadow tracer and the laser spliced
+    // (`VICTORY_HOST_RT_LAMPS`): a record of its own for each.
+    if probes && let Some(lamps) = value(victory_shader::splice::lamps::SWITCH) {
+        for record in lamps_records(&lamps) {
+            hash.update(record.as_bytes());
+            hash.update(&[0]);
+        }
+    }
+    // The sun family's other walks spliced (`VICTORY_HOST_RT_WALKS`): a
+    // record of its own for each program.
+    if probes && let Some(walks) = value(victory_shader::splice::walks::SWITCH) {
+        for record in walks_records(&walks) {
+            hash.update(record.as_bytes());
+            hash.update(&[0]);
+        }
     }
     *hash.finalize().as_bytes()
 }
@@ -382,6 +576,80 @@ fn say_switches() {
              (host rt ic gather lines count its binds)"
         );
     }
+    if victory_shader::splice::primary_gather_on() {
+        tracing::warn!(
+            program = victory_shader::splice::PRIMARY_GATHER,
+            "VICTORY_HOST_RT_GATHERS=primary: the primary gather's traversal is host ray queries too \
+             (host rt primary gather lines count its binds)"
+        );
+    }
+    if victory_shader::splice::alpha_gather_on() {
+        tracing::warn!(
+            program = victory_shader::splice::ALPHA_GATHER,
+            "VICTORY_HOST_RT_GATHERS=alpha: the alpha gather's traversal is host ray queries too \
+             (host rt alpha gather lines count its binds)"
+        );
+    }
+    let any = victory_shader::splice::primary_gather_on() || victory_shader::splice::alpha_gather_on();
+    if !any && std::env::var(victory_shader::splice::GATHERS_SWITCH).is_ok() {
+        tracing::warn!(
+            "VICTORY_HOST_RT_GATHERS is set but changes no translation: it names neither `primary` nor `alpha`, or \
+             VICTORY_HOST_RT is not `probes`"
+        );
+    }
+    if victory_shader::splice::lamps::shadows_on() {
+        tracing::warn!(
+            program = victory_shader::splice::lamps::LAMP_SHADOWS,
+            "VICTORY_HOST_RT_LAMPS=shadows: the lamp shadow tracer's traversal is host ray queries too (host rt \
+             lamp shadows lines count its binds)"
+        );
+    }
+    if victory_shader::splice::lamps::laser_on() {
+        tracing::warn!(
+            program = victory_shader::splice::lamps::LASER,
+            "VICTORY_HOST_RT_LAMPS=laser: the laser tracer's traversal is host ray queries too (host rt laser \
+             lines count its binds)"
+        );
+    }
+    if !victory_shader::splice::lamps::shadows_on()
+        && !victory_shader::splice::lamps::laser_on()
+        && std::env::var(victory_shader::splice::lamps::SWITCH).is_ok()
+    {
+        tracing::warn!(
+            "VICTORY_HOST_RT_LAMPS is set but changes no translation: it names no `shadows` or `laser`, or \
+             VICTORY_HOST_RT is not `probes`"
+        );
+    }
+    let mut walks_on = false;
+    for (entry, record) in victory_shader::splice::walks::TRANSLATED {
+        if victory_shader::splice::walks::entry_on(entry) {
+            walks_on = true;
+            tracing::warn!(
+                entry,
+                record,
+                "VICTORY_HOST_RT_WALKS: this sun family program's walks are host ray queries too (host rt walks \
+                 lines count its binds)"
+            );
+        }
+    }
+    if !walks_on && std::env::var(victory_shader::splice::walks::SWITCH).is_ok() {
+        tracing::warn!(
+            "VICTORY_HOST_RT_WALKS is set but changes no translation: it names no `upsample`, `leak` or `leakup`, or \
+             VICTORY_HOST_RT is not `probes`"
+        );
+    }
+    if victory_shader::splice::sun::trace_on() {
+        tracing::warn!(
+            program = victory_shader::splice::sun::TRACE,
+            "VICTORY_HOST_RT_SUN=trace: the distant sun shadow trace's walks are host ray queries too \
+             (host rt sun lines count its binds)"
+        );
+    } else if std::env::var("VICTORY_HOST_RT_SUN").is_ok() {
+        tracing::warn!(
+            "VICTORY_HOST_RT_SUN is set but changes no translation: it names no `trace`, or VICTORY_HOST_RT is \
+             not `probes`"
+        );
+    }
     if std::env::var("VICTORY_HOST_RT_IC").is_ok_and(|v| {
         v.split(',').any(|e| e.trim().split('=').next().is_some_and(|n| n.trim().eq_ignore_ascii_case("bridge")))
     }) {
@@ -396,6 +664,31 @@ fn say_switches() {
     {
         tracing::warn!(
             "VICTORY_HOST_RT_IC is set but changes no translation: it names no `shadow` or `gather`, or \
+             VICTORY_HOST_RT is not `probes`"
+        );
+    }
+    if victory_shader::splice::reflect_shadows_on() {
+        tracing::warn!(
+            program = victory_shader::splice::REFLECT_SHADOWS,
+            "VICTORY_HOST_RT_REFLECT=shadows: the reflections' sun shadow trace's traversal is host ray queries too \
+             (host rt reflect shadows lines count its binds)"
+        );
+    }
+    if victory_shader::splice::reflect::rays_on() {
+        tracing::warn!(
+            program = victory_shader::splice::REFLECT_RAYS,
+            "VICTORY_HOST_RT_REFLECT=rays-lane: the reflections' ray tracer's seven loops (both halves and the far \
+             loop) are host ray queries too, the alpha test run per candidate (host rt reflect rays lines count its \
+             binds, and its dispatches and rays per half); the reflections' stand-in steps aside in a picture whose \
+             dispatches of it were given every view"
+        );
+    }
+    if !victory_shader::splice::reflect_shadows_on()
+        && !victory_shader::splice::reflect::rays_on()
+        && std::env::var("VICTORY_HOST_RT_REFLECT").is_ok()
+    {
+        tracing::warn!(
+            "VICTORY_HOST_RT_REFLECT is set but changes no translation: it names no `shadows` or `rays-lane`, or \
              VICTORY_HOST_RT is not `probes`"
         );
     }
@@ -458,7 +751,25 @@ fn build() -> [u8; 32] {
             write_key_file(dir, device);
         }
     });
-    device_key(base, device)
+    let key = device_key(base, device);
+    // Once, beside the key `victory translate --fill-cache` prints (and
+    // tools/warm.sh after it): the two differ where the fill missed.
+    static SAID: std::sync::Once = std::sync::Once::new();
+    SAID.call_once(|| {
+        tracing::info!(
+            key = %key_hex(&key),
+            mode = key_mode().name(),
+            host_max_wave = device.host_max_wave,
+            view_heap_limit = device.view_heap_limit,
+            "shader cache key (a fill made for this run printed the same)"
+        )
+    });
+    key
+}
+
+/// A key as the runtime logs it and `--fill-cache` prints it.
+fn key_hex(key: &[u8; 32]) -> String {
+    blake3::Hash::from(*key).to_hex().to_string()
 }
 
 fn device_key(base: &[u8; 32], device: DeviceKey) -> [u8; 32] {
@@ -738,6 +1049,12 @@ impl Filler {
             failures: failures_used(),
             replace: replace_changed,
         })
+    }
+
+    /// The key it fills under, as the runtime logs its own ("shader cache
+    /// key").
+    pub fn key_hex(&self) -> String {
+        key_hex(&self.key)
     }
 
     /// Makes sure `container` has an entry this build made or checked.
@@ -1678,6 +1995,387 @@ mod tests {
         }
     }
 
+    /// `VICTORY_HOST_RT_GATHERS` is keyed by a named record per program it
+    /// splices: an entry that splices none (or the switch unset) leaves the
+    /// key it was, each program's entry gives a key of its own, whatever
+    /// the order or case, and no other switch's record is its.
+    #[test]
+    fn the_gathers_switch_is_keyed_by_a_record_per_program() {
+        const NAME: &str = victory_shader::splice::GATHERS_SWITCH;
+        assert_eq!(NAME, "VICTORY_HOST_RT_GATHERS");
+        for mode in [KeyMode::Build, KeyMode::Output] {
+            let (build, version) = (victory_shader::TRANSLATOR_BUILD, victory_shader::TRANSLATOR_VERSION);
+            let with = |v: Option<&str>| {
+                base_with(mode, build, version, |name| if name == NAME { v.map(Into::into) } else { None })
+            };
+            let primary = with(Some("primary"));
+            assert_ne!(primary, with(None));
+            for same in ["primary,other", " Primary ", "primary,primary"] {
+                assert_eq!(with(Some(same)), primary, "{same}");
+            }
+            for unset in ["", "other", "primaries", "shadow,gather"] {
+                assert_eq!(with(Some(unset)), with(None), "{unset}");
+            }
+            // Not the irradiance cache switch's key for the same word.
+            let ic = base_with(mode, build, version, |name| (name == "VICTORY_HOST_RT_IC").then(|| "primary".into()));
+            assert_eq!(ic, with(None));
+            // `alpha` a key of its own, and both another again, in either
+            // order.
+            let alpha = with(Some("alpha"));
+            assert!(alpha != with(None) && alpha != primary);
+            let both = with(Some("alpha,primary"));
+            assert!(both != alpha && both != primary);
+            assert_eq!(with(Some(" primary , Alpha")), both);
+        }
+        let record = set_only_value(NAME, std::ffi::OsStr::new("primary")).unwrap();
+        let record = String::from_utf8(record).unwrap();
+        assert_eq!(record, "VICTORY_HOST_RT_GATHERS:primary=3592426e3e9142d8");
+        let record = set_only_value(NAME, std::ffi::OsStr::new("alpha")).unwrap();
+        let record = String::from_utf8(record).unwrap();
+        assert_eq!(record, "VICTORY_HOST_RT_GATHERS:alpha=36f04a4ed0ad1d9b");
+        for (name, program) in victory_shader::splice::GATHERS {
+            let record = set_only_value(NAME, std::ffi::OsStr::new(name)).unwrap();
+            assert!(String::from_utf8(record).unwrap().contains(&format!("{name}={program}")));
+        }
+    }
+
+    /// `VICTORY_HOST_RT_REFLECT` is keyed by its entry that changes a
+    /// translation, `shadows`, as a record of its own with the switch's
+    /// name: another entry or none is unset's key, and the record is not
+    /// the irradiance cache switch's for any of its values.
+    #[test]
+    fn the_reflections_switch_is_keyed_by_what_it_translates() {
+        const NAME: &str = "VICTORY_HOST_RT_REFLECT";
+        let key = |v: &str| set_only_value(NAME, std::ffi::OsStr::new(v));
+        assert_eq!(key("shadows").as_deref(), Some(&b"VICTORY_HOST_RT_REFLECT=shadows"[..]));
+        assert_eq!(key(" Shadows , rays"), key("shadows"));
+        assert_eq!(key("rays-lane").as_deref(), Some(&b"VICTORY_HOST_RT_REFLECT=rays-lane"[..]));
+        assert_eq!(key("Rays-Lane, shadows").as_deref(), Some(&b"VICTORY_HOST_RT_REFLECT=shadows,rays-lane"[..]));
+        for none in ["", "rays", "shadow", "1", "on"] {
+            assert_eq!(key(none), None, "{none}");
+        }
+        for mode in [KeyMode::Build, KeyMode::Output] {
+            let (build, version) = (victory_shader::TRANSLATOR_BUILD, victory_shader::TRANSLATOR_VERSION);
+            let with = |switch: &str, v: Option<&str>| {
+                base_with(mode, build, version, |name| if name == switch { v.map(Into::into) } else { None })
+            };
+            let unset = with(NAME, None);
+            let shadows = with(NAME, Some("shadows"));
+            assert_ne!(shadows, unset);
+            assert_eq!(with(NAME, Some("rays")), unset);
+            assert_eq!(with(NAME, Some("shadows,rays")), shadows);
+            for ic in ["shadow", "gather", "shadow,gather", "shadows"] {
+                assert_ne!(with("VICTORY_HOST_RT_IC", Some(ic)), shadows, "{ic}");
+            }
+            assert_eq!(with("VICTORY_HOST_RT_IC", Some("shadows")), unset);
+        }
+        assert!(key_switches().iter().any(|s| s.0 == NAME));
+    }
+
+    /// `rays-lane`'s key holds the geometry record's layout its tracer
+    /// compiles in, every number of it: another magic or another geometry
+    /// entry's size (the 32-byte entry before transforms), or any one
+    /// number of `georecord::LAYOUT` other, gives another key; a key
+    /// without `rays-lane` (unset, `shadows`, or no `probes`) is the same
+    /// for any layout.
+    #[test]
+    fn the_reflection_tracers_key_holds_the_record_layout() {
+        use victory_shader::georecord as gr;
+        let value = |layout: &Layout, n: &str| layout.iter().find(|l| l.0 == n).unwrap().1;
+        assert_eq!(value(GEORECORD_LAYOUT, "MAGIC"), u64::from(gr::MAGIC));
+        assert_eq!(value(GEORECORD_LAYOUT, "GEOMETRY"), gr::GEOMETRY as u64);
+        assert_eq!(gr::GEOMETRY, 80);
+        assert_ne!(gr::MAGIC, 0x4345_5247, "the magic of the 32-byte layout");
+        let with = |changes: &[(&str, u64)]| -> Vec<(&'static str, u64)> {
+            let mut l = GEORECORD_LAYOUT.to_vec();
+            for &(n, v) in changes {
+                l.iter_mut().find(|e| e.0 == n).unwrap().1 = v;
+            }
+            l
+        };
+        let old = with(&[("MAGIC", 0x4345_5247), ("GEOMETRY", 32)]);
+        let mut others = vec![old.clone(), with(&[("MAGIC", 0x4345_5247)]), with(&[("GEOMETRY", 32)])];
+        // Each number alone, once one more and once flipped high.
+        for (n, v) in GEORECORD_LAYOUT {
+            others.push(with(&[(n, v.wrapping_add(1))]));
+            others.push(with(&[(n, v ^ 1 << 40)]));
+        }
+        assert_eq!(others.len(), 3 + 2 * GEORECORD_LAYOUT.len());
+        assert!(GEORECORD_LAYOUT.len() >= 33);
+        for mode in [KeyMode::Build, KeyMode::Output] {
+            let (build, version) = (victory_shader::TRANSLATOR_BUILD, victory_shader::TRANSLATOR_VERSION);
+            let env = |reflect: Option<&'static str>, probes: bool| {
+                move |name: &str| match name {
+                    "VICTORY_HOST_RT" => probes.then(|| "probes".into()),
+                    "VICTORY_HOST_RT_REFLECT" => reflect.map(Into::into),
+                    _ => None,
+                }
+            };
+            let now = base_with(mode, build, version, env(Some("rays-lane"), true));
+            for layout in &others {
+                assert_ne!(base_with_layout(mode, build, version, env(Some("rays-lane"), true), layout), now, "{layout:?}");
+            }
+            assert_eq!(base_with_layout(mode, build, version, env(Some("rays-lane"), true), GEORECORD_LAYOUT), now);
+            for (reflect, probes) in [(None, true), (Some("shadows"), true), (Some("rays-lane"), false)] {
+                let here = base_with(mode, build, version, env(reflect, probes));
+                assert_eq!(base_with_layout(mode, build, version, env(reflect, probes), &old), here, "{reflect:?} {probes}");
+                assert_ne!(here, now);
+            }
+        }
+    }
+
+    /// `VICTORY_HOST_RT_LAMPS` is keyed by a record of its own for each
+    /// program it splices, in a fixed order, and only with
+    /// `VICTORY_HOST_RT=probes`: without it, or with entries that splice
+    /// nothing, the key is the one it was.
+    #[test]
+    fn the_lamps_switch_is_keyed_by_a_record_per_program() {
+        const NAME: &str = "VICTORY_HOST_RT_LAMPS";
+        assert_eq!(NAME, victory_shader::splice::lamps::SWITCH);
+        assert!(SET_ONLY_SWITCHES.contains(&NAME));
+        let os = std::ffi::OsStr::new;
+        assert_eq!(lamps_records(os("shadows")), ["host rt lamp shadows 559d9f0184e15fe3"]);
+        assert_eq!(lamps_records(os("laser")), ["host rt laser 32ed072b9f845048"]);
+        assert_eq!(lamps_records(os(" Laser , shadows,laser")).len(), 2);
+        assert_eq!(lamps_records(os("laser,shadows")), lamps_records(os("shadows,laser")));
+        assert!(lamps_records(os("shadow,lasers,")).is_empty());
+        assert_eq!(set_only_value(NAME, os("shadows,laser")), None);
+        for mode in [KeyMode::Build, KeyMode::Output] {
+            let (build, version) = (victory_shader::TRANSLATOR_BUILD, victory_shader::TRANSLATOR_VERSION);
+            let with = |rt: Option<&str>, lamps: Option<&str>| {
+                base_with(mode, build, version, |name| match name {
+                    "VICTORY_HOST_RT" => rt.map(Into::into),
+                    NAME => lamps.map(Into::into),
+                    _ => None,
+                })
+            };
+            // Without the probe tracer's switch: the key it was.
+            for rt in [None, Some("1"), Some("structures")] {
+                for lamps in ["shadows", "laser", "shadows,laser", ""] {
+                    assert_eq!(with(rt, Some(lamps)), with(rt, None), "{rt:?} {lamps}");
+                }
+            }
+            let probes = with(Some("probes"), None);
+            let shadows = with(Some("probes"), Some("shadows"));
+            let laser = with(Some("probes"), Some("laser"));
+            let both = with(Some("probes"), Some("shadows,laser"));
+            let keys = [probes, shadows, laser, both];
+            for (a, x) in keys.iter().enumerate() {
+                for y in &keys[a + 1..] {
+                    assert_ne!(x, y);
+                }
+            }
+            for same in ["laser,shadows", " LASER , Shadows ", "shadows,laser,other"] {
+                assert_eq!(with(Some("probes"), Some(same)), both, "{same}");
+            }
+            for unset in ["", "shadow", "lasers", "other"] {
+                assert_eq!(with(Some("probes"), Some(unset)), probes, "{unset}");
+            }
+        }
+    }
+
+    /// `VICTORY_HOST_RT_WALKS` is keyed by a record of its own for each
+    /// program it splices, and only with `VICTORY_HOST_RT=probes`: without
+    /// it, or with entries that splice nothing, the key is the one it was.
+    #[test]
+    fn the_walks_switch_is_keyed_by_a_record_per_program() {
+        const NAME: &str = "VICTORY_HOST_RT_WALKS";
+        assert_eq!(NAME, victory_shader::splice::walks::SWITCH);
+        assert!(SET_ONLY_SWITCHES.contains(&NAME));
+        let os = std::ffi::OsStr::new;
+        assert_eq!(walks_records(os("upsample")), ["host rt walks upsample 17829ac71aab4e8d"]);
+        assert_eq!(walks_records(os("leak")), ["host rt walks leak e8c962358d862e3f"]);
+        assert_eq!(walks_records(os("leak,upsample")), walks_records(os("upsample,leak")));
+        assert_eq!(walks_records(os("leak,upsample")).len(), 2);
+        assert_eq!(walks_records(os("leakup")), ["host rt walks leakup afeea48bbb9913ad"]);
+        assert_eq!(walks_records(os("leakup,leak,upsample")).len(), 3);
+        assert_eq!(walks_records(os(" Upsample ,x")), walks_records(os("upsample")));
+        assert!(walks_records(os("upsampled,trace,")).is_empty());
+        assert_eq!(set_only_value(NAME, os("upsample")), None);
+        for mode in [KeyMode::Build, KeyMode::Output] {
+            let (build, version) = (victory_shader::TRANSLATOR_BUILD, victory_shader::TRANSLATOR_VERSION);
+            let with = |rt: Option<&str>, walks: Option<&str>| {
+                base_with(mode, build, version, |name| match name {
+                    "VICTORY_HOST_RT" => rt.map(Into::into),
+                    NAME => walks.map(Into::into),
+                    _ => None,
+                })
+            };
+            // Without the probe tracer's switch: the key it was.
+            for rt in [None, Some("1"), Some("structures")] {
+                for walks in ["upsample", "leak", "leakup", "leak,upsample", ""] {
+                    assert_eq!(with(rt, Some(walks)), with(rt, None), "{rt:?} {walks}");
+                }
+            }
+            let probes = with(Some("probes"), None);
+            let upsample = with(Some("probes"), Some("upsample"));
+            let leak = with(Some("probes"), Some("leak"));
+            let both = with(Some("probes"), Some("leak,upsample"));
+            let leakup = with(Some("probes"), Some("leakup"));
+            let all = with(Some("probes"), Some("leakup,leak,upsample"));
+            let keys = [probes, upsample, leak, both, leakup, all];
+            for (a, x) in keys.iter().enumerate() {
+                for y in &keys[a + 1..] {
+                    assert_ne!(x, y);
+                }
+            }
+            assert_eq!(with(Some("probes"), Some(" UPSAMPLE , other")), upsample);
+            for unset in ["", "trace", "upsampled", "other"] {
+                assert_eq!(with(Some("probes"), Some(unset)), probes, "{unset}");
+            }
+            // ... and it is no other switch's record.
+            let sun = base_with(mode, build, version, |name| match name {
+                "VICTORY_HOST_RT" => Some("probes".into()),
+                "VICTORY_HOST_RT_SUN" => Some("upsample".into()),
+                _ => None,
+            });
+            assert_ne!(sun, upsample);
+        }
+    }
+
+    /// The key switch names tools/warm.sh passes to a fill: its awk rule
+    /// over this file, as it is there. Lines of a list opened by
+    /// `const <NAME>SWITCHES: [&str; <n>] = [` at the start of a line, up
+    /// to a line starting `];`; in them every `"VICTORY_<A-Z0-9_>"` string
+    /// literal (a constant's name is not read).
+    fn warm_sh_key_names(source: &str) -> std::collections::BTreeSet<String> {
+        let opens = |line: &str| {
+            let Some(rest) = line.strip_prefix("const ") else { return false };
+            let Some((name, rest)) = rest.split_once(": [&str; ") else { return false };
+            let Some((count, rest)) = rest.split_once(']') else { return false };
+            name.ends_with("SWITCHES")
+                && name.bytes().all(|b| b.is_ascii_uppercase() || b == b'_')
+                && !count.is_empty()
+                && count.bytes().all(|b| b.is_ascii_digit())
+                && rest == " = ["
+        };
+        let mut names = std::collections::BTreeSet::new();
+        let mut inside = false;
+        for line in source.lines() {
+            if opens(line) {
+                inside = true;
+                continue;
+            }
+            if inside && line.starts_with("];") {
+                inside = false;
+            }
+            if !inside {
+                continue;
+            }
+            let bytes = line.as_bytes();
+            let mut at = 0;
+            while let Some(found) = line[at..].find("\"VICTORY_") {
+                let start = at + found + 1;
+                let mut end = start + "VICTORY_".len();
+                while end < bytes.len() && (bytes[end].is_ascii_uppercase() || bytes[end].is_ascii_digit() || bytes[end] == b'_') {
+                    end += 1;
+                }
+                if end > start + "VICTORY_".len() && bytes.get(end) == Some(&b'"') {
+                    names.insert(line[start..end].to_owned());
+                    at = end + 1;
+                } else {
+                    at = start;
+                }
+            }
+        }
+        names
+    }
+
+    /// tools/warm.sh fills with the key switches it finds in this file and
+    /// leaves the others out of the fill's environment, so every name the
+    /// key reads must be one it finds: the w1 and v1 runs of 2026-12-01
+    /// missed 2959 and 2948 translations after a fill with their switches,
+    /// as `VICTORY_HOST_RT_GATHERS`, `_LAMPS` and `_WALKS` were constants
+    /// in the lists and the fill ran without them.
+    #[test]
+    fn warm_sh_reads_every_key_switch() {
+        let read = warm_sh_key_names(include_str!("shader_cache.rs"));
+        let keyed: std::collections::BTreeSet<String> =
+            key_switches().into_iter().map(|(name, _)| name.to_owned()).collect();
+        assert_eq!(read, keyed);
+        // The lists' literals are the switches' own names.
+        assert!(SET_ONLY_SWITCHES.contains(&victory_shader::splice::GATHERS_SWITCH));
+        assert!(SET_ONLY_SWITCHES.contains(&victory_shader::splice::lamps::SWITCH));
+        assert!(SET_ONLY_SWITCHES.contains(&victory_shader::splice::walks::SWITCH));
+    }
+
+    /// The key a fill made by tools/warm.sh stores under (the switches it
+    /// passes, `Filler::open`'s key) is the key the runtime reads under
+    /// (the run's whole environment, `build`), for the w1 run's switches
+    /// and the launcher's defaults.
+    #[test]
+    fn a_warm_fill_keys_as_the_ray_traced_run_does() {
+        let run: [(&str, &str); 15] = [
+            // the launcher's defaults (victory-sandbox.sh) in the key
+            ("VICTORY_D16_VIEW_KIND", "1"),
+            ("VICTORY_TEXTURE_FEEDBACK", "1"),
+            ("VICTORY_CACHE_ROOMS", "1"),
+            ("VICTORY_CUBE_ARRAYS", "1"),
+            // the run's
+            ("VICTORY_HOST_RT", "probes"),
+            ("VICTORY_HOST_RT_IC", "shadow,gather"),
+            ("VICTORY_HOST_RT_GATHERS", "primary,alpha"),
+            ("VICTORY_HOST_RT_REFLECT", "shadows"),
+            ("VICTORY_HOST_RT_LAMPS", "shadows,laser"),
+            ("VICTORY_HOST_RT_SUN", "trace"),
+            ("VICTORY_HOST_RT_WALKS", "upsample,leak,leakup"),
+            ("VICTORY_HOST_RT_SKINNED", "1"),
+            ("VICTORY_RT_LEAVE_OUT", "resolves"),
+            // others the run's environment holds
+            ("VICTORY_BVH_HOOK", "log"),
+            ("VICTORY_SKIP_BINK", "intro"),
+        ];
+        let warm_names = warm_sh_key_names(include_str!("shader_cache.rs"));
+        let fill_env: Vec<(&str, &str)> =
+            run.iter().copied().filter(|(name, _)| warm_names.contains(*name)).collect();
+        let device = DeviceKey {
+            host_max_wave: 32,
+            view_heap_limit: 999_999,
+        };
+        let lookup = |env: &[(&str, &str)], name: &str| {
+            env.iter().find(|(n, _)| *n == name).map(|(_, v)| std::ffi::OsString::from(v))
+        };
+        for mode in [KeyMode::Build, KeyMode::Output] {
+            let (build, version) = (victory_shader::TRANSLATOR_BUILD, victory_shader::TRANSLATOR_VERSION);
+            let key = |env: &[(&str, &str)]| device_key(&base_with(mode, build, version, |n| lookup(env, n)), device);
+            let runtime = key(&run);
+            let filled = key(&fill_env);
+            assert_eq!(key_hex(&filled), key_hex(&runtime), "{mode:?}");
+            // The fill without the three switches (the w1 run's) keyed
+            // otherwise: each is in this key.
+            for left_out in ["VICTORY_HOST_RT_GATHERS", "VICTORY_HOST_RT_LAMPS", "VICTORY_HOST_RT_WALKS"] {
+                let fewer: Vec<(&str, &str)> = fill_env.iter().copied().filter(|(n, _)| *n != left_out).collect();
+                assert_ne!(key(&fewer), runtime, "{mode:?} {left_out}");
+            }
+        }
+    }
+
+    /// `VICTORY_HOST_RT_SUN` is keyed by `trace` alone, with its name:
+    /// another entry changes no key, and its record is no other switch's.
+    #[test]
+    fn the_sun_switch_is_keyed_by_what_it_translates() {
+        const NAME: &str = "VICTORY_HOST_RT_SUN";
+        assert!(key_switches().iter().any(|(name, _)| *name == NAME));
+        for mode in [KeyMode::Build, KeyMode::Output] {
+            let (build, version) = (victory_shader::TRANSLATOR_BUILD, victory_shader::TRANSLATOR_VERSION);
+            let with = |v: Option<&str>| {
+                base_with(mode, build, version, |name| if name == NAME { v.map(Into::into) } else { None })
+            };
+            let trace = with(Some("trace"));
+            assert_ne!(trace, with(None));
+            for same in ["trace,upsample", " Trace ", "trace,trace", "leak,TRACE"] {
+                assert_eq!(with(Some(same)), trace, "{same}");
+            }
+            for unset in ["", "upsample", "traces", "leak"] {
+                assert_eq!(with(Some(unset)), with(None), "{unset}");
+            }
+            // Not the record of the irradiance cache's switch.
+            let ic = base_with(mode, build, version, |name| (name == "VICTORY_HOST_RT_IC").then(|| "trace".into()));
+            assert_ne!(ic, trace);
+        }
+        assert_eq!(set_only_value(NAME, std::ffi::OsStr::new("trace")).as_deref(), Some(&b"VICTORY_HOST_RT_SUN=trace"[..]));
+    }
+
     /// `VICTORY_CACHE_ROOMS` keys only the translations it changes: `1` or
     /// `on` as `1`; `count`, `0`, `off` as unset.
     #[test]
@@ -1688,6 +2386,102 @@ mod tests {
         for none in ["count", "0", "off", "", "2"] {
             assert_eq!(key(none), None, "{none}");
         }
+    }
+
+    /// `VICTORY_CUBE_ARRAYS` likewise: a run with it on has a key of its
+    /// own, one without it (or with `count`) the key it had before the
+    /// switch was there. Its record names it, so its key is not that of
+    /// another set-only switch set to `1`, alone or beside the launcher's
+    /// two (`VICTORY_TEXTURE_FEEDBACK=1`, `VICTORY_CACHE_ROOMS=1`), in
+    /// either key mode.
+    #[test]
+    fn the_cube_arrays_rule_alone_is_in_the_key() {
+        const NAME: &str = "VICTORY_CUBE_ARRAYS";
+        let key = |v: &str| set_only_value(NAME, std::ffi::OsStr::new(v));
+        assert_eq!(key("1").as_deref(), Some(&b"VICTORY_CUBE_ARRAYS=1"[..]));
+        assert_eq!(key("on"), key("1"));
+        for none in ["count", "0", "off", "", "2"] {
+            assert_eq!(key(none), None, "{none}");
+        }
+        let (feedback, rooms) = (("VICTORY_TEXTURE_FEEDBACK", "1"), ("VICTORY_CACHE_ROOMS", "1"));
+        for mode in [KeyMode::Output, KeyMode::Build] {
+            let with = |set: &[(&str, &str)]| {
+                base_with(mode, "build", 6, |n| set.iter().find(|s| s.0 == n).map(|s| std::ffi::OsString::from(s.1)))
+            };
+            let unset = with(&[]);
+            assert_ne!(with(&[(NAME, "1")]), unset);
+            assert_eq!(with(&[(NAME, "on")]), with(&[(NAME, "1")]));
+            assert_eq!(with(&[(NAME, "count")]), unset);
+            assert_eq!(with(&[(NAME, "0")]), unset);
+            // Not another set-only switch's key, alone ...
+            for other in ["VICTORY_TEXTURE_FEEDBACK", "VICTORY_CACHE_ROOMS", "VICTORY_NAN_EXACT", "VICTORY_HOST_RT"] {
+                assert_ne!(with(&[(NAME, "1")]), with(&[(other, "1")]), "{other}");
+            }
+            // ... or beside the launcher's texture marks, with the rooms
+            // rule off, counting or unset: the launcher run's key is that
+            // of the marks and the rooms rule, and must be no such run's.
+            let launcher = with(&[feedback, rooms]);
+            for rooms_off in [None, Some("0"), Some("count"), Some("off")] {
+                let mut set = vec![feedback, (NAME, "1")];
+                set.extend(rooms_off.map(|v| (rooms.0, v)));
+                assert_ne!(with(&set), launcher, "rooms {rooms_off:?}");
+                assert_ne!(with(&set), with(&[feedback]), "rooms {rooms_off:?}");
+            }
+            // With the launcher's two: a key of its own, and the
+            // launcher's while it is off or counting.
+            assert_ne!(with(&[feedback, rooms, (NAME, "1")]), launcher);
+            assert_ne!(with(&[feedback, rooms, (NAME, "1")]), with(&[feedback, (NAME, "1")]));
+            assert_eq!(with(&[feedback, rooms, (NAME, "count")]), launcher);
+            assert_eq!(with(&[feedback, rooms, (NAME, "0")]), launcher);
+            // Beside the NaN rule: both, either, neither are four keys.
+            let nan = ("VICTORY_NAN_EXACT", "1");
+            let four = [with(&[]), with(&[(NAME, "1")]), with(&[nan]), with(&[(NAME, "1"), nan])];
+            for (a, x) in four.iter().enumerate() {
+                for y in &four[a + 1..] {
+                    assert_ne!(x, y);
+                }
+            }
+        }
+    }
+
+    /// `VICTORY_NAN_EXACT` likewise: a run with it on has a key of its
+    /// own, one without it (or with a value that is not on) the key it
+    /// had before the switch was there. Its record names it, so its key
+    /// is not that of another set-only switch set to `1`, alone or beside
+    /// the launcher's.
+    #[test]
+    fn the_nan_rule_alone_is_in_the_key() {
+        let key = |v: &str| set_only_value("VICTORY_NAN_EXACT", std::ffi::OsStr::new(v));
+        assert_eq!(key("1").as_deref(), Some(&b"VICTORY_NAN_EXACT=1"[..]));
+        assert_eq!(key("on"), key("1"));
+        for none in ["0", "off", "", "2", "count"] {
+            assert_eq!(key(none), None, "{none}");
+        }
+        let with = |set: &[(&str, &str)]| {
+            base_with(KeyMode::Output, "build", 6, |n| {
+                set.iter().find(|s| s.0 == n).map(|s| std::ffi::OsString::from(s.1))
+            })
+        };
+        let unset = with(&[]);
+        assert_ne!(with(&[("VICTORY_NAN_EXACT", "1")]), unset);
+        assert_eq!(with(&[("VICTORY_NAN_EXACT", "on")]), with(&[("VICTORY_NAN_EXACT", "1")]));
+        assert_eq!(with(&[("VICTORY_NAN_EXACT", "0")]), unset);
+        for other in ["VICTORY_TEXTURE_FEEDBACK", "VICTORY_CACHE_ROOMS", "VICTORY_CUBE_ARRAYS"] {
+            assert_ne!(with(&[("VICTORY_NAN_EXACT", "1")]), with(&[(other, "1")]), "{other}");
+            // Beside the launcher's texture marks.
+            let marks = ("VICTORY_TEXTURE_FEEDBACK", "1");
+            if other != marks.0 {
+                assert_ne!(with(&[marks, ("VICTORY_NAN_EXACT", "1")]), with(&[marks, (other, "1")]), "{other}");
+            }
+        }
+        // A run with it off has the launcher run's key.
+        let launcher = [("VICTORY_TEXTURE_FEEDBACK", "1"), ("VICTORY_CACHE_ROOMS", "1")];
+        let mut off = launcher.to_vec();
+        off.push(("VICTORY_NAN_EXACT", "0"));
+        assert_eq!(with(&off), with(&launcher));
+        let mut on = launcher.to_vec();
+        on.push(("VICTORY_NAN_EXACT", "1"));
+        assert_ne!(with(&on), with(&launcher));
     }
 
     fn walk(dir: &std::path::Path) -> Vec<PathBuf> {
