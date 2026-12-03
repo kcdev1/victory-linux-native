@@ -336,6 +336,7 @@ VICTORY_BIN=target/diag/victory tools/linux/victory-sandbox.sh
 | `VICTORY_DUMP_TARGETS=1` | with the two above, saves every render target of those frames |
 | `VICTORY_CAPTURE_SHADER=<hash>` | captures the frame a pipeline with that shader is first bound in, and the next |
 | `VICTORY_CARD_STAMPS=1` | times the title's work and VIctory's own on the card, per queue |
+| `VICTORY_CARD_STAMPS=parts` | as `=1`, and times each list of every send apart (stand-ins, uploads, preludes, title parts, the check); stamps between lists may drain the card on NVIDIA |
 | `VICTORY_PIPELINE_WAIT_MS=24` | the per-frame wait for background pipeline creation (default 500 ms) |
 | `VICTORY_SKIP_PIPELINES=<hash>,...` | omits draws and dispatches whose pipeline holds a listed 16-digit shader hash |
 | `VICTORY_SHADER_SAVE=<dir>` | saves each shader container the title passes, for `victory shader-info --disasm` |

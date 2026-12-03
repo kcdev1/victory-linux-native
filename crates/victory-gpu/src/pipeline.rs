@@ -260,6 +260,8 @@ impl Shader {
                     KEPT[3].fetch_add(t.host.dxil.len() as u64, std::sync::atomic::Ordering::Relaxed);
                     // With `VICTORY_NAN_EXACT`: counted for its 5 s line.
                     crate::nan_exact::program();
+                    // With `VICTORY_FEEDBACK_MESH`: a mesh program that marks.
+                    crate::feedback_mesh::program(self.stage, &t.host.root_uavs);
                     // With `VICTORY_CUBE_ARRAYS`: its cube array accesses.
                     self.cube_reads.store(
                         crate::cube_arrays::translated(&self.container, &self.hash, self.stage),

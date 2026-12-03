@@ -662,6 +662,12 @@ mod card_tests {
                     let at = crate::host::gather_offset(piece, span.skew, lo);
                     assert_eq!(at, lo - (whole & !15), "{start:#x} {from} {to} piece {i}");
                     assert!(at + (hi - lo) <= slot, "{start:#x} {from} {to} piece {i}");
+                    // With `VICTORY_CARD_GATHER_LOCAL`, a slot read lies in
+                    // the bytes the check list copied.
+                    for (rank, copied) in [(0u32, 1u32), (63, 64), (1023, 1024)] {
+                        let end = rank as usize * slot + at + (hi - lo);
+                        assert!(end as u64 <= crate::host::gather_copy_bytes(copied), "{start:#x} {from} {to} piece {i}");
+                    }
                 }
             }
         }

@@ -2643,6 +2643,8 @@ impl State {
                         once!("a shader marks the textures it reads and the host has no buffer for the marks: the draw is dropped");
                         return false;
                     }
+                    // With `VICTORY_FEEDBACK_MESH`: counted for its 5 s line.
+                    crate::feedback_mesh::bound(stage.shader.stage);
                     // SAFETY: an open list; the buffer lives as long as the
                     // process.
                     unsafe {
@@ -5411,6 +5413,7 @@ impl State {
     /// names none), and a line in the frame's listing that names it.
     #[cfg(feature = "diagnostics")]
     fn snapshot_after(&self, list: &HostList, how: &str) {
+        self.snapshot_uavs_after(list, how);
         if !crate::capture::after_now() {
             return;
         }
@@ -5432,6 +5435,58 @@ impl State {
             }
             if let Some(line) = crate::capture::snapshot(list, t as This, &format!("{why}, target {i}")) {
                 list.note_op(|| format!("{line} (target {i})"));
+            }
+        }
+    }
+
+    /// `VICTORY_DUMP_AFTER_UAVS` (`crate::capture::snapshot_uav`): right
+    /// after a draw (`how`: its kind) of a captured frame, or of the frame
+    /// a sighting dumps the targets of, with a stage the switch names, a
+    /// copy of each texture that stage binds for unordered access through
+    /// its tables (those whose label the switch gives, all when it gives
+    /// none; each texture once a draw), and a line in the frame's listing
+    /// that names it: what a pass that writes its targets in place left
+    /// in them. A view of a buffer, or of a texture with no host copy
+    /// made, is passed over.
+    #[cfg(feature = "diagnostics")]
+    fn snapshot_uavs_after(&self, list: &HostList, how: &str) {
+        if !crate::capture::after_uavs_now() {
+            return;
+        }
+        let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else {
+            return;
+        };
+        let mut taken: Vec<usize> = Vec::new();
+        for stage in &p.stages {
+            let Some(wanted) = crate::capture::after_uavs_shader(&stage.shader.hash) else {
+                continue;
+            };
+            // The list as the listing names it (`HostList::note_op`).
+            let why =
+                format!("{how} {} ({}) in list {:#x}", p.name, stage.shader.hash, std::ptr::from_ref(list) as usize);
+            for u in &stage.translated().used {
+                if u.kind != ResourceType::Uav || u.root != RootType::Table {
+                    continue;
+                }
+                let label = format!("s{}+{}", u.slot, u.table_offset_dwords);
+                if !wanted.is_empty() && !wanted.contains(&label) {
+                    continue;
+                }
+                let Some(Root::Table(table)) = self.roots_ref(false).get(usize::from(u.slot)) else {
+                    continue;
+                };
+                let Some(View::Unordered(resource, ..)) =
+                    crate::descriptor::view(table + u64::from(u.table_offset_dwords) * 4)
+                else {
+                    continue;
+                };
+                if taken.contains(&resource) || crate::resource::host_copy_made(resource as This).is_none() {
+                    continue;
+                }
+                taken.push(resource);
+                if let Some(line) = crate::capture::snapshot_uav(list, resource as This, &format!("{why}, uav {label}")) {
+                    list.note_op(|| format!("{line} (uav {label})"));
+                }
             }
         }
     }

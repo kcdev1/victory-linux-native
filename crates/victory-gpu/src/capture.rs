@@ -1186,6 +1186,114 @@ pub(crate) fn after_shader(hash: &str) -> Option<&'static [usize]> {
     after_list().iter().find(|w| hash.starts_with(w.0.as_str())).map(|w| w.1.as_slice())
 }
 
+/// `VICTORY_DUMP_AFTER_UAVS=<hash>[:<label>...],...` (16-digit shader
+/// hashes or prefixes, each with the labels `s<slot>+<dword>` of the table
+/// entries to copy, as the frame's listing names them, all when none are
+/// given: `b3fab6a7f39d1a6a:s1+88:s1+120`): in a captured frame
+/// (`VICTORY_CAPTURE_FRAMES`) or the frame a sighting dumps the targets of
+/// (F10, `crate::sighting`), right after each draw with a stage these
+/// name, a copy of each 2D texture that stage binds for unordered access
+/// through its tables, as that draw left it ([`snapshot_uav`]). Dumped as
+/// `VICTORY_DUMP_AFTER`'s snapshots are, under the same names, in the
+/// same room a frame ([`AFTER_BYTES`]) and after the same wait.
+///
+/// For passes that write their targets in place and have no render target
+/// (the title's tiled weathering rewrites the G-buffer's colour, material
+/// and normal textures tile type by tile type; hair resolve; the decal
+/// resolves): `VICTORY_DUMP_AFTER` has nothing to copy there, and the
+/// frame's end shows only what the last of them left. Naming two
+/// consecutive passes brackets the second. Needs `VICTORY_CAPTURE`.
+/// Unset: nothing is looked at.
+/// shortcut: draws only (the four kinds `VICTORY_DUMP_AFTER` takes), not
+/// dispatches; a depth texture's unordered access is its colour twin's,
+/// which is not copied (a line says so).
+fn after_uavs_list() -> &'static [(String, Vec<String>)] {
+    static LIST: std::sync::OnceLock<Vec<(String, Vec<String>)>> = std::sync::OnceLock::new();
+    LIST.get_or_init(|| {
+        if folder().is_none() {
+            return Vec::new();
+        }
+        let list = parse_after_uavs(&std::env::var("VICTORY_DUMP_AFTER_UAVS").unwrap_or_default());
+        if !list.is_empty() {
+            tracing::info!(
+                programs = list.len(),
+                room_mib = AFTER_BYTES >> 20,
+                "textures written in place are copied after the draws of the programs named (VICTORY_DUMP_AFTER_UAVS), in captured frames and the frames an F10 sighting dumps: {}",
+                list.iter()
+                    .map(|(hash, labels)| if labels.is_empty() { format!("{hash} (all)") } else { format!("{hash} ({})", labels.join(" ")) })
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            );
+        }
+        list
+    })
+}
+
+/// [`after_uavs_list`]'s entries: a hash (lower case) and table labels,
+/// none for all. An entry with a label that is not `s<slot>+<dword>` is
+/// left out.
+fn parse_after_uavs(value: &str) -> Vec<(String, Vec<String>)> {
+    let label = |w: &str| -> Option<String> {
+        let (slot, dword) = w.trim().strip_prefix('s')?.split_once('+')?;
+        let (slot, dword) = (slot.parse::<u8>().ok()?, dword.parse::<u32>().ok()?);
+        Some(format!("s{slot}+{dword}"))
+    };
+    parse_hashes(value)
+        .into_iter()
+        .filter_map(|entry| {
+            let mut words = entry.split(':');
+            let hash = words.next()?.trim().to_owned();
+            let labels: Option<Vec<String>> = words.map(label).collect();
+            (!hash.is_empty()).then_some((hash, labels?))
+        })
+        .collect()
+}
+
+/// Whether `VICTORY_DUMP_AFTER_UAVS` names any shader and the frame being
+/// built is captured or is the one a sighting dumps the targets of.
+pub(crate) fn after_uavs_now() -> bool {
+    if after_uavs_list().is_empty() {
+        return false;
+    }
+    let frame = crate::queue::presented() + 1;
+    listed(frame) || crate::sighting::dumping(frame)
+}
+
+/// Whether `VICTORY_DUMP_AFTER_UAVS` names shader `hash`: the labels of
+/// the table entries to copy (empty: all).
+pub(crate) fn after_uavs_shader(hash: &str) -> Option<&'static [String]> {
+    after_uavs_list().iter().find(|w| hash.starts_with(w.0.as_str())).map(|w| w.1.as_slice())
+}
+
+/// `VICTORY_DUMP_AFTER_UAVS`: snapshots taken and not taken since the
+/// start, and what the last line ([`after_uavs_line`]) said of them.
+static AFTER_UAVS: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+const UAVS_TAKEN: usize = 0;
+const UAVS_NOT_TAKEN: usize = 1;
+
+/// The counters' line, at a present after which they moved (`None`
+/// otherwise: a run that takes no snapshot says nothing).
+fn after_uavs_line() -> Option<String> {
+    use std::sync::atomic::Ordering::Relaxed;
+    let now = [AFTER_UAVS[UAVS_TAKEN].load(Relaxed), AFTER_UAVS[UAVS_NOT_TAKEN].load(Relaxed)];
+    let before = [AFTER_UAVS[2].swap(now[0], Relaxed), AFTER_UAVS[3].swap(now[1], Relaxed)];
+    after_uavs_text(now, before)
+}
+
+/// [`after_uavs_line`]'s text for counters `now` (taken, not taken) that
+/// were `before` at the last line.
+fn after_uavs_text(now: [u64; 2], before: [u64; 2]) -> Option<String> {
+    (now != before).then(|| {
+        format!(
+            "VICTORY_DUMP_AFTER_UAVS: textures written in place copied after their draw {} (since the start {}), not copied {} (since the start {}: no room left in the frame, no host copy, not a plain 2D texture, a depth texture's twin)",
+            now[0].saturating_sub(before[0]),
+            now[0],
+            now[1].saturating_sub(before[1]),
+            now[1]
+        )
+    })
+}
+
 /// The card memory a frame's snapshots take at most (each a whole render
 /// target until it is dumped): 48 MiB, a frame's lighting and G-buffer
 /// targets at 960x540 with room to spare.
@@ -1222,9 +1330,30 @@ static SNAPSHOTS: std::sync::Mutex<Vec<Snapshot>> = std::sync::Mutex::new(Vec::n
 /// snapshot's file name and step, if one was taken; a line in the log when
 /// none could be.
 pub(crate) fn snapshot(list: &crate::host::HostList, resource: crate::object::This, why: &str) -> Option<String> {
+    snapshot_as(list, resource, why, false)
+}
+
+/// `VICTORY_DUMP_AFTER_UAVS`: as [`snapshot`], of a texture the draw wrote
+/// in place through an unordered access view. Its host copy goes to the
+/// copy-source state and back to unordered access through the list's own
+/// states (`crate::list::ensure_state`, as [`card_texture_copy`] moves
+/// one): the draw's preparation left it in unordered access there
+/// (`crate::draw`, `readable_on`). Counted ([`AFTER_UAVS`]).
+pub(crate) fn snapshot_uav(list: &crate::host::HostList, resource: crate::object::This, why: &str) -> Option<String> {
+    use std::sync::atomic::Ordering::Relaxed;
+    let line = snapshot_as(list, resource, why, true);
+    AFTER_UAVS[if line.is_some() { UAVS_TAKEN } else { UAVS_NOT_TAKEN }].fetch_add(1, Relaxed);
+    line
+}
+
+/// [`snapshot`] (`in_place` false) and [`snapshot_uav`] (true).
+fn snapshot_as(list: &crate::host::HostList, resource: crate::object::This, why: &str, in_place: bool) -> Option<String> {
+    const UNORDERED_ACCESS: u32 = 0x8;
+    const COPY_SOURCE: u32 = 0x800;
+    let switch = if in_place { "VICTORY_DUMP_AFTER_UAVS" } else { "VICTORY_DUMP_AFTER" };
     let frame = crate::queue::presented() + 1;
     let not_taken = |reason: &str| -> Option<String> {
-        tracing::info!(frame, ?resource, "VICTORY_DUMP_AFTER: no snapshot of {resource:?} for [{why}]: {reason}");
+        tracing::info!(frame, ?resource, "{switch}: no snapshot of {resource:?} for [{why}]: {reason}");
         None
     };
     let Some(host) = crate::host::host() else {
@@ -1237,6 +1366,12 @@ pub(crate) fn snapshot(list: &crate::host::HostList, resource: crate::object::Th
     let d = unsafe { texture.GetDesc() };
     if d.SampleDesc.Count > 1 || d.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D {
         return not_taken("multisampled or not a 2D texture");
+    }
+    // Unordered access to a depth texture goes to its colour twin
+    // (`HostList::twin_use`): the texture found here is not what the draw
+    // wrote, and the list does not hold it in unordered access.
+    if in_place && crate::host::legal_state(texture, UNORDERED_ACCESS) & UNORDERED_ACCESS == 0 {
+        return not_taken("its host copy takes no unordered access (a depth texture: the draw wrote its colour twin)");
     }
     let mut desc = d;
     desc.Flags = D3D12_RESOURCE_FLAG_NONE;
@@ -1252,7 +1387,7 @@ pub(crate) fn snapshot(list: &crate::host::HostList, resource: crate::object::Th
             tracing::info!(
                 frame,
                 most_mib = AFTER_BYTES >> 20,
-                "VICTORY_DUMP_AFTER: frame {frame} has more snapshots than fit; the rest are not taken"
+                "{switch}: frame {frame} has more snapshots than fit; the rest are not taken"
             );
         }
         return None;
@@ -1273,14 +1408,26 @@ pub(crate) fn snapshot(list: &crate::host::HostList, resource: crate::object::Th
         (Err(e), _) => return not_taken(&format!("the copy was not made ({e})")),
         (Ok(()), None) => return not_taken("the copy was not made"),
     };
-    // SAFETY: an open list with the texture in the state the draw just
-    // set; the list keeps the copy until it is reset, after its last
-    // submission ran.
-    unsafe {
-        let l = &list.list;
-        l.ResourceBarrier(&[crate::host::transition(texture, target, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
-        l.CopyResource(&copy, texture);
-        l.ResourceBarrier(&[crate::host::transition(texture, D3D12_RESOURCE_STATE_COPY_SOURCE, target)]);
+    if in_place {
+        // Through the states the list keeps of the texture: whatever the
+        // draw's preparation left it in there, to the copy source, and
+        // back to unordered access, which the next draw of the pass asks
+        // for again (no barrier then).
+        crate::list::ensure_state(list, resource, COPY_SOURCE);
+        // SAFETY: an open list and a live texture in the copy-source
+        // state; the list keeps the copy until it is reset.
+        unsafe { list.list.CopyResource(&copy, texture) };
+        crate::list::ensure_state(list, resource, UNORDERED_ACCESS);
+    } else {
+        // SAFETY: an open list with the texture in the state the draw just
+        // set; the list keeps the copy until it is reset, after its last
+        // submission ran.
+        unsafe {
+            let l = &list.list;
+            l.ResourceBarrier(&[crate::host::transition(texture, target, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+            l.CopyResource(&copy, texture);
+            l.ResourceBarrier(&[crate::host::transition(texture, D3D12_RESOURCE_STATE_COPY_SOURCE, target)]);
+        }
     }
     list.keep(&copy);
     let submitted = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
@@ -1340,6 +1487,9 @@ fn after_due(snaps: &[(u64, u64)], frame: u64, finished: u64) -> Vec<Due> {
 /// At the present of frame `frame` (every present): saves the snapshots
 /// [`after_due`] names and lets go of their copies.
 pub(crate) fn dump_after(frame: u64) {
+    if let Some(line) = after_uavs_line() {
+        tracing::info!(frame, "{line}");
+    }
     dump_buffers(frame);
     let (due, dropped): (Vec<Snapshot>, Vec<Snapshot>) = {
         let mut snaps = SNAPSHOTS.lock().unwrap_or_else(|e| e.into_inner());
@@ -3477,6 +3627,35 @@ mod tests {
         );
         assert!(super::parse_after("").is_empty());
         assert!(super::parse_after(":1").is_empty());
+    }
+
+    /// `VICTORY_DUMP_AFTER_UAVS` entries: a hash with the labels of the
+    /// table entries to copy as the listing writes them, none for all; an
+    /// entry with a label of another shape is left out, and nothing named
+    /// names nothing.
+    #[test]
+    fn after_uavs_entries_name_table_entries() {
+        assert_eq!(
+            super::parse_after_uavs("B3FAB6A7F39D1A6A:s1+88: S1+120 ,144249440a4b420e, 9e34:1, 9e35:s1+x, 9e36:s300+8"),
+            vec![
+                ("b3fab6a7f39d1a6a".to_owned(), vec!["s1+88".to_owned(), "s1+120".to_owned()]),
+                ("144249440a4b420e".to_owned(), vec![]),
+            ]
+        );
+        assert!(super::parse_after_uavs("").is_empty());
+        assert!(super::parse_after_uavs(":s1+88").is_empty());
+    }
+
+    /// The counters' line of `VICTORY_DUMP_AFTER_UAVS`: only at a present
+    /// after which a count moved, with what moved and the totals.
+    #[test]
+    fn after_uavs_line_says_what_moved() {
+        assert_eq!(super::after_uavs_text([0, 0], [0, 0]), None);
+        assert_eq!(super::after_uavs_text([6, 1], [6, 1]), None);
+        let line = super::after_uavs_text([12, 3], [6, 1]).unwrap_or_default();
+        assert!(line.starts_with("VICTORY_DUMP_AFTER_UAVS: "), "{line}");
+        assert!(line.contains("copied after their draw 6 (since the start 12)"), "{line}");
+        assert!(line.contains("not copied 2 (since the start 3:"), "{line}");
     }
 
     /// `VICTORY_DUMP_AFTER_BUFFERS`: each binding's bytes lie on 256 in

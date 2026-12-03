@@ -230,6 +230,11 @@ args+=(
     # heaps cover every index shaders clamp to (SAMPLER_PAD).
     # VICTORY_FILL_NO_WAIT stays off: it faulted the card.
     --setenv VICTORY_GATHER_KEEP "${VICTORY_GATHER_KEEP:-1}"
+    # The gather of changed pieces writes card memory and the copy engine moves
+    # the used slots to PC memory (its shader stores into PC memory cost Series X
+    # 200-350 ms a frame): Series X diner ~560 -> ~272 ms a frame, Series S
+    # unchanged, the same bytes copied back (2026-12-03). 0 turns it off.
+    --setenv VICTORY_CARD_GATHER_LOCAL "${VICTORY_CARD_GATHER_LOCAL:-1}"
     --setenv VICTORY_UNDER_WRITES_RUNS "${VICTORY_UNDER_WRITES_RUNS:-100000}"
     --setenv VICTORY_UNDER_WRITES_WORDS "${VICTORY_UNDER_WRITES_WORDS:-1}"
     --setenv VICTORY_SAMPLER_PAD "${VICTORY_SAMPLER_PAD:-1}"
@@ -240,6 +245,11 @@ args+=(
     # go while read, made small rather than left null. The first run after
     # a new build compiles the feedback shaders once (about 130 s).
     --setenv VICTORY_TEXTURE_FEEDBACK "${VICTORY_TEXTURE_FEEDBACK:-1}"
+    # Mesh programs mark the textures they pick by index too (the title's
+    # tint palettes), so the rules above see them read: the cell wall's black
+    # person-shaped decal was dark in 4 of 12 runs without it, 0 of 10 with it
+    # (2026-12-02, Series S and X; cost inside the run-to-run spread). 0 turns it off.
+    --setenv VICTORY_FEEDBACK_MESH "${VICTORY_FEEDBACK_MESH:-1}"
     --setenv VICTORY_SEEN_FIRST "${VICTORY_SEEN_FIRST:-1}"
     --setenv VICTORY_SEEN_KEEP "${VICTORY_SEEN_KEEP:-1}"
     --setenv VICTORY_SEEN_SIZE "${VICTORY_SEEN_SIZE:-1}"

@@ -984,6 +984,14 @@ pub fn card_hash_wide(now: &[u8], lo: u32, hi: u32) -> [u32; 4] {
 ///         out.Store4(slot * 65600u + (at - lo), now.Load4(at));
 /// }
 /// ```
+///
+/// `out` may also be a buffer in the card's memory that the host then
+/// copies to PC memory (its `VICTORY_CARD_GATHER_LOCAL`), and `slots` may
+/// then be below the host's 1,024: only the slots it copies. The copy
+/// loop's `Load4` and `Store4` declare alignment 4; dxil-spirv (the build
+/// of 2026-12) makes each one `uvec4` access through a buffer address
+/// declared `Aligned 4` whatever the DXIL alignment says (16 gives the same
+/// SPIR-V), so declaring 16 here changes nothing on vkd3d-proton.
 pub fn card_gather_cs() -> Vec<u8> {
     let mut s = Shader::new(false);
     s.threads = Some([CARD_GATHER_THREADS, 1, 1]);

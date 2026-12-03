@@ -1384,6 +1384,8 @@ pub(crate) fn probe_view_limit() {
         let feedback = texture_feedback_switch();
         let feedback = if feedback != 0 && !crate::feedback::init(host) { 0 } else { feedback };
         victory_shader::emit::set_texture_feedback(feedback);
+        // `VICTORY_FEEDBACK_MESH`: its startup line, beside the marks'.
+        crate::feedback_mesh::on();
         match victory_shader::emit::view_layout() {
             Some(l) => tracing::info!(
                 title_slots = l.title_slots,
@@ -1403,7 +1405,8 @@ pub(crate) fn probe_view_limit() {
 /// the view indices of the textures they read
 /// (`victory_shader::emit::set_texture_feedback`): `1` all but mesh
 /// programs, `2` those that already have a UAV; unset or anything else,
-/// none (0).
+/// none (0). Mesh programs too with `VICTORY_FEEDBACK_MESH=1`
+/// (`crate::feedback_mesh`).
 pub(crate) fn texture_feedback_switch() -> u8 {
     match std::env::var("VICTORY_TEXTURE_FEEDBACK").as_deref() {
         Ok("1") => 1,

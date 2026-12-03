@@ -208,7 +208,7 @@ const SET_SWITCHES: [&str; 31] = [
 /// `output` mode key ([`KeyMode::Output`]) of a run without them is the
 /// key it was before they were added, so a filled cache stays good for
 /// such runs. For switches whose default leaves the output unchanged.
-const SET_ONLY_SWITCHES: [&str; 11] = [
+const SET_ONLY_SWITCHES: [&str; 12] = [
     // Marks of the textures programs read by heap index
     // (`descriptor::host::texture_feedback_switch`).
     "VICTORY_TEXTURE_FEEDBACK",
@@ -235,6 +235,11 @@ const SET_ONLY_SWITCHES: [&str; 11] = [
     // values change no output, so the key holds it only while on (with
     // its name, [`set_only_value`]).
     "VICTORY_NAN_EXACT",
+    // `1` or `on`: mesh programs mark the textures they pick from the view
+    // heap too (`victory_shader::feedback_mesh`, with
+    // `VICTORY_TEXTURE_FEEDBACK`); the other values change no output, so
+    // the key holds it only while on (with its name, [`set_only_value`]).
+    "VICTORY_FEEDBACK_MESH",
     // The other gathers (with `VICTORY_HOST_RT=probes`): a named record
     // per program its entries splice, `primary=3592426e3e9142d8`,
     // `alpha=36f04a4ed0ad1d9b`
@@ -296,6 +301,11 @@ fn set_only_value(name: &str, value: &std::ffi::OsStr) -> Option<Vec<u8>> {
         // record is no other's.
         let on = victory_shader::nan_exact::parse(Some(&value.to_string_lossy())).unwrap_or(false);
         return on.then(|| b"VICTORY_NAN_EXACT=1".to_vec());
+    }
+    if name == "VICTORY_FEEDBACK_MESH" {
+        // With its name, as the two above.
+        let on = victory_shader::feedback_mesh::parse(Some(&value.to_string_lossy())).unwrap_or(false);
+        return on.then(|| b"VICTORY_FEEDBACK_MESH=1".to_vec());
     }
     if name == victory_shader::splice::GATHERS_SWITCH {
         return victory_shader::splice::gathers_key(&value.to_string_lossy());
@@ -2482,6 +2492,49 @@ mod tests {
         let mut on = launcher.to_vec();
         on.push(("VICTORY_NAN_EXACT", "1"));
         assert_ne!(with(&on), with(&launcher));
+    }
+
+    /// `VICTORY_FEEDBACK_MESH` likewise: a run with it on has a key of
+    /// its own, one without it (or with a value that is not on) the key it
+    /// had before the switch was there. Its record names it, so its key
+    /// is not that of another set-only switch set to `1`, alone or beside
+    /// the launcher's.
+    #[test]
+    fn the_mesh_feedback_rule_alone_is_in_the_key() {
+        const NAME: &str = "VICTORY_FEEDBACK_MESH";
+        assert!(SET_ONLY_SWITCHES.contains(&NAME));
+        let key = |v: &str| set_only_value(NAME, std::ffi::OsStr::new(v));
+        assert_eq!(key("1").as_deref(), Some(&b"VICTORY_FEEDBACK_MESH=1"[..]));
+        assert_eq!(key("on"), key("1"));
+        for none in ["0", "off", "", "2", "count"] {
+            assert_eq!(key(none), None, "{none}");
+        }
+        for mode in [KeyMode::Output, KeyMode::Build] {
+            let with = |set: &[(&str, &str)]| {
+                base_with(mode, "build", 6, |n| set.iter().find(|s| s.0 == n).map(|s| std::ffi::OsString::from(s.1)))
+            };
+            let unset = with(&[]);
+            assert_ne!(with(&[(NAME, "1")]), unset);
+            assert_eq!(with(&[(NAME, "on")]), with(&[(NAME, "1")]));
+            assert_eq!(with(&[(NAME, "0")]), unset);
+            let marks = ("VICTORY_TEXTURE_FEEDBACK", "1");
+            for other in ["VICTORY_TEXTURE_FEEDBACK", "VICTORY_CACHE_ROOMS", "VICTORY_CUBE_ARRAYS", "VICTORY_NAN_EXACT"] {
+                assert_ne!(with(&[(NAME, "1")]), with(&[(other, "1")]), "{other}");
+                // Beside the launcher's texture marks.
+                if other != marks.0 {
+                    assert_ne!(with(&[marks, (NAME, "1")]), with(&[marks, (other, "1")]), "{other}");
+                }
+            }
+            // A run with it off has the launcher run's key; on, its own.
+            let launcher = [marks, ("VICTORY_CACHE_ROOMS", "1")];
+            let mut off = launcher.to_vec();
+            off.push((NAME, "0"));
+            assert_eq!(with(&off), with(&launcher));
+            let mut on = launcher.to_vec();
+            on.push((NAME, "1"));
+            assert_ne!(with(&on), with(&launcher));
+            assert_ne!(with(&on), with(&[marks, (NAME, "1")]));
+        }
     }
 
     fn walk(dir: &std::path::Path) -> Vec<PathBuf> {

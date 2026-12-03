@@ -54,6 +54,7 @@ mod draw_probe;
 pub mod dxgi;
 pub mod fence;
 mod feedback;
+mod feedback_mesh;
 mod filled;
 mod fps_overlay;
 #[cfg(feature = "diagnostics")]

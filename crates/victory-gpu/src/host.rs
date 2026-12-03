@@ -1627,6 +1627,10 @@ pub(crate) struct HostList {
     uploads_ahead: OnceLock<Option<Prelude>>,
     /// The pipelines the list binds, for reports of slow submissions.
     pipelines: Mutex<std::collections::BTreeSet<String>>,
+    /// The first of them since its reset, for the card stamps' listing of
+    /// a send by list (`VICTORY_CARD_STAMPS=parts`, `crate::card_stamp`).
+    #[cfg(feature = "diagnostics")]
+    first_pipeline: Mutex<Option<std::sync::Arc<str>>>,
     /// The work its indirect executions may still do (`indirect`): a
     /// shader-writable word, zeroed when the list is submitted, and after
     /// it what the clamp notes (`CLAMP_WORDS`) and tallies
@@ -3003,6 +3007,11 @@ struct CardWork {
     /// Gather buffers not in use (PC memory, mapped): a plan takes one and
     /// gives it back in `Host::card_done`.
     gathers: Vec<(ID3D12Resource, usize)>,
+    /// With [`card_gather_local`]: where the gather writes its slots, in
+    /// the card's memory ([`GATHER_SLOTS`] of them), for the check list to
+    /// copy to the plan's gather buffer. One for all plans (see
+    /// [`card_gather_local`]).
+    gather_local: Option<ID3D12Resource>,
     /// Readback buffers for skinning constants that were filled on the card.
     preskin_buffers: Vec<(ID3D12Resource, usize, usize)>,
     /// With [`card_hash_check`]: the wide compare's pipeline (on `root`)
@@ -3424,8 +3433,16 @@ struct CardPlan {
     /// With [`card_gather`]: where the check list put the flagged pieces
     /// (buffer, mapping): a flagged piece is in the slot of its rank among
     /// the plan's flagged results ([`gather_ranks`]), if below
-    /// [`GATHER_SLOTS`].
+    /// `gather_slots`.
     gathered: Option<(ID3D12Resource, usize)>,
+    /// The gather slots the CPU may read: [`GATHER_SLOTS`] with a gather
+    /// into PC memory, those the check list copied with
+    /// [`card_gather_local`] (0 with `=store`), 0 without a gather. A piece
+    /// ranked at or past them is fetched, as one past [`GATHER_SLOTS`].
+    gather_slots: u32,
+    /// With [`card_gather_local`]: the plan's [`gather_site`] and the slots
+    /// its check list copied, for [`gather_landed`].
+    gather_local: Option<(u64, u32)>,
     /// With [`relay`]: the number of the send that took this plan's
     /// ranges up (`crate::shadow::card_dirty`): its gathered bytes hold
     /// that send and the ones before it, no later one.
@@ -3552,6 +3569,245 @@ fn gather_keep() -> bool {
 /// notes ([`gather_keep`]).
 static GATHER_KEPT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+/// Where the gather ([`card_gather`]) writes, `VICTORY_CARD_GATHER_LOCAL`
+/// (off by default; only with the gather on).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum GatherLocal {
+    /// The slots are PC memory, written by the gather's shader stores.
+    Off,
+    /// `=1`: the gather writes its slots into a buffer in the card's
+    /// memory, and the check list then copies the slots a plan may use to
+    /// the plan's PC-memory gather buffer with `CopyBufferRegion`
+    /// ([`GatherSizes`] says how many; pieces ranked past them are fetched,
+    /// as pieces past [`GATHER_SLOTS`] are).
+    Copy,
+    /// `=store` (diagnostics, to tell where the time goes): the gather
+    /// stores every slot into the card's memory, nothing is copied, and
+    /// the CPU reads no slot: every flagged piece is fetched.
+    StoreOnly,
+}
+
+/// Why: the gather's shader stores into PC memory (CUSTOM heap,
+/// write-back, L0) ran at about 0.4 GB/s on the Series X diner (200-308 ms
+/// of check lists a frame for ~120 MB; `VICTORY_CARD_GATHER=0`: 4 ms),
+/// while copies to PC memory ran at 10+ GB/s elsewhere (the relay's fetch,
+/// on a copy queue; this copy is on the direct queue, not measured).
+/// dxil-spirv makes the store one `uvec4` store through a buffer address
+/// declared `Aligned 4`, whatever alignment the DXIL declares, so the
+/// stores cannot be widened from our side.
+///
+/// The scratch ([`CardWork::gather_local`]) is one buffer for every plan:
+/// only check lists use it, one a submission, pushed last
+/// ([`Host::submit`]), so two plans' check lists are always in different
+/// `ExecuteCommandLists` calls on the one queue, which complete one after
+/// the other; each list takes the scratch from COMMON and leaves it there
+/// (as `VICTORY_CARD_LOCAL_RESULTS`).
+///
+/// Not done: copies sized on the card (`SetPredication` covers
+/// `CopyBufferRegion` in D3D12, but whether vkd3d-proton predicates
+/// copies, which `VK_EXT_conditional_rendering` does not cover, is not
+/// known).
+fn card_gather_local() -> GatherLocal {
+    static ON: OnceLock<GatherLocal> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let mode = match std::env::var("VICTORY_CARD_GATHER_LOCAL").as_deref() {
+            Ok("1") => GatherLocal::Copy,
+            Ok("store") => GatherLocal::StoreOnly,
+            _ => GatherLocal::Off,
+        };
+        if mode == GatherLocal::Off {
+            return mode;
+        }
+        if !card_gather() {
+            tracing::info!("VICTORY_CARD_GATHER_LOCAL is set, but there is no gather (VICTORY_CARD_GATHER=0 or Windows): left off");
+            return GatherLocal::Off;
+        }
+        match mode {
+            GatherLocal::Copy => tracing::info!(
+                fixed = ?gather_local_fixed(),
+                "the gather writes its slots to the card's memory and the check list copies the slots a plan may use \
+                 to PC memory (CopyBufferRegion); pieces ranked past them are fetched (VICTORY_CARD_GATHER_LOCAL=1, \
+                 fixed slots a plan VICTORY_CARD_GATHER_LOCAL_SLOTS)"
+            ),
+            _ => tracing::info!(
+                "the gather writes its slots to the card's memory and nothing is copied: every flagged piece is \
+                 fetched (VICTORY_CARD_GATHER_LOCAL=store, diagnostics)"
+            ),
+        }
+        mode
+    })
+}
+
+/// `VICTORY_CARD_GATHER_LOCAL_SLOTS=N`: with [`GatherLocal::Copy`], copy N
+/// slots a plan (at most what it could fill) instead of the estimate of
+/// [`GatherSizes`] (`0`: none, the scan alone, every flagged piece
+/// fetched). For measuring.
+fn gather_local_fixed() -> Option<u32> {
+    static N: OnceLock<Option<u32>> = OnceLock::new();
+    *N.get_or_init(|| std::env::var("VICTORY_CARD_GATHER_LOCAL_SLOTS").ok().and_then(|v| v.trim().parse().ok()))
+}
+
+/// Since the last frame line, with [`card_gather_local`]: when check lists
+/// were recorded, plans with a gather into the card's memory, slots
+/// copied, bytes copied, plans at a site with no estimate of its own
+/// ([`GatherSizes::cap`]); when plans whose slots were read landed, their
+/// slots copied, slots used (pieces gathered), flagged results ranked past
+/// the copied slots (within [`GATHER_SLOTS`]: fetched, or claimed by a
+/// later flight), and landings with any of those.
+static GATHER_LOCAL: [std::sync::atomic::AtomicU64; 8] = [const { std::sync::atomic::AtomicU64::new(0) }; 8];
+
+/// The flagged counts a site keeps ([`GatherSizes`]).
+const GATHER_WINDOW: usize = 8;
+/// The landings of any site kept, for sites with none of their own.
+const GATHER_RECENT: usize = 32;
+/// Sites kept before they are all dropped.
+const GATHER_SITES: usize = 1024;
+
+/// A plan's site for [`GatherSizes`]: its compared ranges in order, each as
+/// (copy, pieces). Not where in the copy a range starts: ranges that move
+/// from frame to frame (rings, streamed buffers) keep their site. Two
+/// plans sharing a site share an estimate, which costs copies or fetches,
+/// never correctness.
+fn gather_site(ranges: impl Iterator<Item = (u64, u32)>) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    let mut n = 0u32;
+    for r in ranges {
+        r.hash(&mut h);
+        n += 1;
+    }
+    n.hash(&mut h);
+    h.finish()
+}
+
+/// Slots to copy for at most `m` flagged results: a margin over the most
+/// seen, as a slot too few costs a fetch, its list and a wait behind later
+/// flights (about 20 ms, cardC), and a slot too many about 6.5 us of copy
+/// (65,600 bytes at 10 GB/s).
+fn gather_margin(m: u32) -> u32 {
+    (u64::from(m) + u64::from(m / 4) + 16).next_multiple_of(8).min(u64::from(u32::MAX & !7)) as u32
+}
+
+/// Where a plan's copied slot count came from ([`GatherSizes::cap`]).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum GatherEstimate {
+    /// `VICTORY_CARD_GATHER_LOCAL_SLOTS`.
+    Fixed,
+    /// The site's own landings.
+    Site,
+    /// Recent landings of any site.
+    Recent,
+    /// Nothing landed yet: every slot the plan could fill.
+    Bound,
+}
+
+/// The flagged counts of a site's last landings ([`GatherSizes`]).
+#[derive(Clone, Default, Debug)]
+struct GatherSite {
+    last: [u32; GATHER_WINDOW],
+    filled: usize,
+    next: usize,
+}
+
+/// How many slots a plan's check list copies ([`GatherLocal::Copy`]): from
+/// the flagged counts of the last landings at the plan's site
+/// ([`gather_site`]). The counts are exact whatever was copied (the
+/// compare flags every piece; the CPU ranks them all), so a site whose
+/// count rose past its copy learns it at its next landing.
+#[derive(Default, Debug)]
+struct GatherSizes {
+    sites: std::collections::HashMap<u64, GatherSite>,
+    recent: std::collections::VecDeque<u32>,
+    /// Times the sites were dropped for being too many.
+    clears: u64,
+}
+
+impl GatherSizes {
+    /// The slots to copy for a plan at `site` whose ranks are below `bound`
+    /// (its compared results, at most [`GATHER_SLOTS`]):
+    /// - `fixed`: that, at most `bound`;
+    /// - a site with landings: [`gather_margin`] of their most, or 0 once
+    ///   [`GATHER_WINDOW`] of them flagged nothing;
+    /// - else the margin of the most of the last [`GATHER_RECENT`] landings
+    ///   of any site, or `bound` before any landed.
+    ///
+    /// Never above `bound`.
+    fn cap(&self, site: u64, bound: u32, fixed: Option<u32>) -> (u32, GatherEstimate) {
+        let bound = bound.min(GATHER_SLOTS);
+        if let Some(n) = fixed {
+            return (n.min(bound), GatherEstimate::Fixed);
+        }
+        if let Some(s) = self.sites.get(&site).filter(|s| s.filled > 0) {
+            let most = s.last[..s.filled].iter().copied().max().unwrap_or(0);
+            let cap = if most == 0 && s.filled == GATHER_WINDOW { 0 } else { gather_margin(most) };
+            return (cap.min(bound), GatherEstimate::Site);
+        }
+        match self.recent.iter().copied().max() {
+            Some(most) => (gather_margin(most).min(bound), GatherEstimate::Recent),
+            None => (bound, GatherEstimate::Bound),
+        }
+    }
+
+    /// A plan at `site` landed with `flagged` flagged results.
+    fn landed(&mut self, site: u64, flagged: u32) {
+        if self.sites.len() >= GATHER_SITES && !self.sites.contains_key(&site) {
+            self.sites.clear();
+            self.clears += 1;
+        }
+        let s = self.sites.entry(site).or_default();
+        s.last[s.next] = flagged;
+        s.next = (s.next + 1) % GATHER_WINDOW;
+        s.filled = (s.filled + 1).min(GATHER_WINDOW);
+        if self.recent.len() == GATHER_RECENT {
+            self.recent.pop_front();
+        }
+        self.recent.push_back(flagged);
+    }
+}
+
+/// [`GatherSizes`] of every plan, apart from [`CARD_WORK`] so the relay's
+/// thread updates it without taking that lock again (taken after
+/// [`CARD_WORK`] where both are held, never before).
+static GATHER_SIZES: std::sync::LazyLock<Mutex<GatherSizes>> = std::sync::LazyLock::new(|| Mutex::new(GatherSizes::default()));
+
+/// Of a plan's `flagged` results with `slots` slots copied: (ranked within
+/// them: gathered; ranked past them but within [`GATHER_SLOTS`]; ranked
+/// past [`GATHER_SLOTS`]). With `slots` = [`GATHER_SLOTS`] the middle one is
+/// 0, as without [`card_gather_local`].
+fn gather_split(flagged: u32, slots: u32) -> (u32, u32, u32) {
+    let slots = slots.min(GATHER_SLOTS);
+    let gathered = flagged.min(slots);
+    (gathered, flagged.min(GATHER_SLOTS) - gathered, flagged.saturating_sub(GATHER_SLOTS))
+}
+
+/// Gather slot `rank`, if the plan's slots read hold it (`slots`, 0 for
+/// none).
+fn slot_within(rank: u32, slots: u32) -> Option<u32> {
+    (rank < slots).then_some(rank)
+}
+
+/// The bytes the check list copies for `slots` slots: from the start of
+/// both buffers, every byte of every slot below `slots`.
+pub(crate) fn gather_copy_bytes(slots: u32) -> u64 {
+    u64::from(slots) * u64::from(victory_shader::emit::ours::CARD_GATHER_SLOT)
+}
+
+/// Counts a landed plan's gather ([`GATHER_LOCAL`] 4-7) and feeds its site's
+/// estimate, with [`card_gather_local`]: `flagged` its flagged results (the
+/// rank after the last), `read` whether its slots were read (else it was
+/// older than the notes kept and fetched everything: only the estimate
+/// learns from it).
+fn gather_landed(sizes: &mut GatherSizes, site: u64, flagged: u32, copied: u32, read: bool) {
+    sizes.landed(site, flagged);
+    if read {
+        let (gathered, past, _) = gather_split(flagged, copied);
+        GATHER_LOCAL[4].fetch_add(u64::from(copied), Ordering::Relaxed);
+        GATHER_LOCAL[5].fetch_add(u64::from(gathered), Ordering::Relaxed);
+        GATHER_LOCAL[6].fetch_add(u64::from(past), Ordering::Relaxed);
+        GATHER_LOCAL[7].fetch_add(u64::from(past > 0), Ordering::Relaxed);
+    }
+}
+
 /// The gather slot of each of a plan's results (from its first dword on,
 /// `differs` being the compare's results): the rank of a flagged one among
 /// the plan's flagged ones before it, as the gather counts them
@@ -3580,14 +3836,15 @@ fn ranks_of(results: &[u32]) -> Vec<u32> {
 
 /// The slot of a plan's gather buffer where piece `p` of range `r` lies, if
 /// the gather copied it there: the range was compared, the piece flagged,
-/// and its rank ([`gather_ranks`]) has a slot.
+/// and its rank ([`gather_ranks`]) has a slot the plan reads
+/// (`plan.gather_slots`).
 fn gather_slot(plan: &CardPlan, ranks: &[u32], r: &CardRange, p: u32) -> Option<u32> {
     plan.gathered.as_ref()?;
     if !r.compared {
         return None;
     }
     let slot = *ranks.get((r.at.checked_sub(plan.base)? + p) as usize)?;
-    (slot < GATHER_SLOTS).then_some(slot)
+    slot_within(slot, plan.gather_slots)
 }
 
 /// The offset in a gather slot of byte `lo` of the copy, for piece `piece`
@@ -4775,30 +5032,36 @@ fn landable(line: &[Option<u64>], completed: u64) -> usize {
 /// slots when available. Results arrive in compare order. An absent result
 /// means the piece was not compared and must be taken too, without using up
 /// a gather slot. If two ranges hold parts of the same piece, a flag under
-/// either range covers both: the compare hashed the whole piece.
+/// either range covers both: the compare hashed the whole piece. A flagged
+/// result has a slot if its rank is below `slots` (the plan's
+/// `gather_slots`, 0 when its gather is not read). Also the plan's flagged
+/// results, the rank after the last ([`GatherSizes`]).
 fn relay_card_slots(
     results: impl Iterator<Item = ((usize, u32), Option<u32>)>,
-    gather: bool,
-) -> std::collections::HashMap<(usize, u32), Option<u32>> {
-    let mut slots = std::collections::HashMap::new();
+    slots: u32,
+) -> (std::collections::HashMap<(usize, u32), Option<u32>>, u32) {
+    let mut taken = std::collections::HashMap::new();
     let mut rank = 0;
     for (piece, result) in results {
         match result {
             Some(0) => continue,
             Some(_) => {
-                if gather && rank < GATHER_SLOTS {
-                    slots.insert(piece, Some(rank));
-                } else {
-                    slots.entry(piece).or_insert(None);
+                match slot_within(rank, slots) {
+                    Some(slot) => {
+                        taken.insert(piece, Some(slot));
+                    }
+                    None => {
+                        taken.entry(piece).or_insert(None);
+                    }
                 }
                 rank += 1;
             }
             None => {
-                slots.entry(piece).or_insert(None);
+                taken.entry(piece).or_insert(None);
             }
         }
     }
-    slots
+    (taken, rank)
 }
 
 /// Take the bytes of this range that no newer flight claimed. Keep the
@@ -6538,6 +6801,176 @@ mod order_tests {
 }
 
 #[cfg(test)]
+mod gather_local_tests {
+    use super::{
+        GATHER_RECENT, GATHER_SITES, GATHER_SLOTS, GATHER_WINDOW, GatherEstimate, GatherSizes, gather_copy_bytes,
+        gather_margin, gather_site, gather_split, slot_within,
+    };
+
+    #[test]
+    fn a_slot_is_read_only_below_the_slots_copied() {
+        assert_eq!(slot_within(0, 64), Some(0));
+        assert_eq!(slot_within(63, 64), Some(63));
+        assert_eq!(slot_within(64, 64), None);
+        assert_eq!(slot_within(0, 0), None);
+        assert_eq!(slot_within(u32::MAX, GATHER_SLOTS), None);
+        assert_eq!(slot_within(u32::MAX, u32::MAX), None);
+    }
+
+    /// Before any landing a plan copies every slot it could fill; then the
+    /// most of recent landings anywhere, with the margin; a site with its
+    /// own landings, the most of those.
+    #[test]
+    fn the_estimate_starts_at_the_bound_then_learns() {
+        let mut sizes = GatherSizes::default();
+        assert_eq!(sizes.cap(1, 300, None), (300, GatherEstimate::Bound));
+        assert_eq!(sizes.cap(1, 5000, None), (GATHER_SLOTS, GatherEstimate::Bound));
+        sizes.landed(2, 40);
+        assert_eq!(sizes.cap(1, 300, None), (gather_margin(40), GatherEstimate::Recent));
+        sizes.landed(1, 100);
+        sizes.landed(1, 60);
+        assert_eq!(sizes.cap(1, 1000, None), (gather_margin(100), GatherEstimate::Site));
+        // Never above what the plan could fill.
+        assert_eq!(sizes.cap(1, 3, None), (3, GatherEstimate::Site));
+        assert_eq!(sizes.cap(1, 0, None), (0, GatherEstimate::Site));
+    }
+
+    #[test]
+    fn the_margin_is_a_quarter_and_16_rounded_up_to_8() {
+        assert_eq!(gather_margin(0), 16);
+        assert_eq!(gather_margin(1), 24);
+        assert_eq!(gather_margin(60), 96);
+        assert_eq!(gather_margin(100), 144);
+        assert!((0..5000).all(|m| gather_margin(m) >= m + 16 && gather_margin(m) % 8 == 0));
+        assert_eq!(gather_margin(u32::MAX), u32::MAX & !7);
+    }
+
+    /// A big landing leaves the window after [`GATHER_WINDOW`] newer ones.
+    #[test]
+    fn a_big_landing_ages_out() {
+        let mut sizes = GatherSizes::default();
+        sizes.landed(7, 900);
+        for _ in 0..GATHER_WINDOW - 1 {
+            sizes.landed(7, 10);
+        }
+        assert_eq!(sizes.cap(7, GATHER_SLOTS, None).0, GATHER_SLOTS.min(gather_margin(900)));
+        sizes.landed(7, 10);
+        assert_eq!(sizes.cap(7, GATHER_SLOTS, None).0, gather_margin(10));
+    }
+
+    /// A site that flagged nothing in a full window copies nothing; one
+    /// that flagged nothing in fewer landings copies the margin.
+    #[test]
+    fn a_quiet_site_copies_nothing_once_its_window_is_full() {
+        let mut sizes = GatherSizes::default();
+        for n in 0..GATHER_WINDOW {
+            assert_eq!(sizes.cap(3, 500, None).0, if n == 0 { 500 } else { gather_margin(0) }, "{n}");
+            sizes.landed(3, 0);
+        }
+        assert_eq!(sizes.cap(3, 500, None), (0, GatherEstimate::Site));
+        sizes.landed(3, 2);
+        assert_eq!(sizes.cap(3, 500, None).0, gather_margin(2));
+    }
+
+    #[test]
+    fn the_fixed_count_overrides_the_estimate() {
+        let mut sizes = GatherSizes::default();
+        sizes.landed(1, 500);
+        assert_eq!(sizes.cap(1, 1000, Some(64)), (64, GatherEstimate::Fixed));
+        assert_eq!(sizes.cap(1, 10, Some(64)), (10, GatherEstimate::Fixed));
+        assert_eq!(sizes.cap(1, 1000, Some(0)), (0, GatherEstimate::Fixed));
+        assert_eq!(sizes.cap(1, 5000, Some(5000)), (GATHER_SLOTS, GatherEstimate::Fixed));
+    }
+
+    /// Never above the bound or [`GATHER_SLOTS`], for any history.
+    #[test]
+    fn the_cap_stays_within_its_bounds() {
+        let mut sizes = GatherSizes::default();
+        for (i, flagged) in [0u32, 1, 7, 8, 100, 1023, 1024, 4000, 0, 0].into_iter().enumerate() {
+            sizes.landed(i as u64 % 3, flagged);
+            for bound in [0u32, 1, 5, 7, 8, 9, 64, 1024, 5000] {
+                for site in 0..4 {
+                    let (cap, _) = sizes.cap(site, bound, None);
+                    assert!(cap <= bound.min(GATHER_SLOTS), "{site} {bound} {cap}");
+                }
+            }
+        }
+    }
+
+    /// The recent landings of any site are the last [`GATHER_RECENT`].
+    #[test]
+    fn sites_without_landings_take_the_recent_ones() {
+        let mut sizes = GatherSizes::default();
+        sizes.landed(1, 700);
+        for site in 0..GATHER_RECENT as u64 - 1 {
+            sizes.landed(100 + site, 20);
+        }
+        assert_eq!(sizes.cap(9, GATHER_SLOTS, None), (gather_margin(700).min(GATHER_SLOTS), GatherEstimate::Recent));
+        sizes.landed(200, 20);
+        assert_eq!(sizes.cap(9, GATHER_SLOTS, None), (gather_margin(20), GatherEstimate::Recent));
+    }
+
+    /// Past [`GATHER_SITES`] sites, all are dropped (and counted); the
+    /// recent landings stay.
+    #[test]
+    fn too_many_sites_are_dropped() {
+        let mut sizes = GatherSizes::default();
+        for site in 0..GATHER_SITES as u64 {
+            sizes.landed(site, 5);
+        }
+        assert_eq!((sizes.sites.len(), sizes.clears), (GATHER_SITES, 0));
+        sizes.landed(3, 6);
+        assert_eq!((sizes.sites.len(), sizes.clears), (GATHER_SITES, 0));
+        sizes.landed(GATHER_SITES as u64, 6);
+        assert_eq!((sizes.sites.len(), sizes.clears), (1, 1));
+        assert_eq!(sizes.cap(3, 500, None).1, GatherEstimate::Recent);
+    }
+
+    /// A site is its ranges in order, each (copy, pieces), not where they
+    /// start.
+    #[test]
+    fn a_site_is_its_ranges_in_order() {
+        let a = [(1u64, 10u32), (2, 3)];
+        assert_eq!(gather_site(a.into_iter()), gather_site(a.into_iter()));
+        assert_ne!(gather_site(a.into_iter()), gather_site(a.into_iter().rev()));
+        assert_ne!(gather_site(a.into_iter()), gather_site([(1u64, 10u32), (2, 4)].into_iter()));
+        assert_ne!(gather_site(a.into_iter()), gather_site([(1u64, 10u32), (3, 3)].into_iter()));
+        assert_ne!(gather_site(a.into_iter()), gather_site([(1u64, 10u32)].into_iter()));
+    }
+
+    #[test]
+    fn flagged_results_split_by_where_their_rank_falls() {
+        assert_eq!(gather_split(100, 64), (64, 36, 0));
+        assert_eq!(gather_split(2000, 1024), (1024, 0, 976));
+        assert_eq!(gather_split(2000, 64), (64, 960, 976));
+        assert_eq!(gather_split(10, 64), (10, 0, 0));
+        assert_eq!(gather_split(10, 0), (0, 10, 0));
+        assert_eq!(gather_split(0, 0), (0, 0, 0));
+        // Every slot copied: nothing past the copied ones, as before.
+        for flagged in [0, 1, 500, 1023, 1024, 1025, 9000] {
+            let (gathered, past, beyond) = gather_split(flagged, GATHER_SLOTS);
+            assert_eq!(past, 0);
+            assert_eq!(gathered + beyond, flagged);
+        }
+    }
+
+    /// The copy covers whole slots from the start, at most the scratch.
+    #[test]
+    fn the_copy_covers_the_slots_read() {
+        let slot = u64::from(victory_shader::emit::ours::CARD_GATHER_SLOT);
+        assert_eq!(gather_copy_bytes(0), 0);
+        assert_eq!(gather_copy_bytes(64), 64 * slot);
+        assert_eq!(gather_copy_bytes(GATHER_SLOTS), 67_174_400);
+        for cap in [1u32, 8, 64, 1024] {
+            for rank in [0, cap / 2, cap - 1] {
+                assert!(slot_within(rank, cap).is_some());
+                assert!(u64::from(rank + 1) * slot <= gather_copy_bytes(cap));
+            }
+        }
+    }
+}
+
+#[cfg(test)]
 mod relay_tests {
     use super::{GATHER_SLOTS, claim_card_range, landable, relay_card_slots};
 
@@ -6602,19 +7035,60 @@ mod relay_tests {
             ((b, 9), Some(1)),
             ((b, 12), None),
         ];
-        let slots = relay_card_slots(results.into_iter(), true);
+        let (slots, flagged) = relay_card_slots(results.into_iter(), GATHER_SLOTS);
         assert_eq!(slots, [((a, 3), Some(0)), ((b, 9), Some(1)), ((b, 12), None)].into());
-        let slots = relay_card_slots(results.into_iter(), false);
+        assert_eq!(flagged, 2);
+        let (slots, flagged) = relay_card_slots(results.into_iter(), 0);
         assert_eq!(slots, [((a, 3), None), ((b, 9), None), ((b, 12), None)].into());
+        assert_eq!(flagged, 2);
     }
 
     #[test]
     fn a_piece_flagged_beyond_the_gather_uses_an_earlier_slot_if_it_has_one() {
         let results = (0..GATHER_SLOTS + 1).map(|piece| ((1, piece), Some(1))).chain([((1, 0), Some(1))]);
-        let slots = relay_card_slots(results, true);
+        let (slots, flagged) = relay_card_slots(results, GATHER_SLOTS);
         assert_eq!(slots[&(1, 0)], Some(0));
         assert_eq!(slots[&(1, GATHER_SLOTS - 1)], Some(GATHER_SLOTS - 1));
         assert_eq!(slots[&(1, GATHER_SLOTS)], None);
+        assert_eq!(flagged, GATHER_SLOTS + 2);
+    }
+
+    /// With fewer slots copied (`card_gather_local`): ranks below them get
+    /// theirs, the rest none (fetched), and the flagged count is all of
+    /// them.
+    #[test]
+    fn ranks_at_or_past_the_copied_slots_have_none() {
+        let results = (0..6).map(|piece| ((1, piece), Some(1)));
+        let (slots, flagged) = relay_card_slots(results, 3);
+        assert_eq!(flagged, 6);
+        for piece in 0..3 {
+            assert_eq!(slots[&(1, piece)], Some(piece));
+        }
+        for piece in 3..6 {
+            assert_eq!(slots[&(1, piece)], None);
+        }
+    }
+
+    /// A piece flagged under two ranges keeps its slot from the first when
+    /// the second's rank is past the copied slots; past them under both, it
+    /// has none.
+    #[test]
+    fn a_piece_past_the_copied_slots_keeps_an_earlier_slot() {
+        let results = [((1, 0), Some(1)), ((1, 1), Some(1)), ((1, 2), Some(1)), ((1, 0), Some(1))];
+        let (slots, flagged) = relay_card_slots(results.into_iter(), 2);
+        assert_eq!(flagged, 4);
+        assert_eq!(slots[&(1, 0)], Some(0));
+        assert_eq!(slots[&(1, 1)], Some(1));
+        assert_eq!(slots[&(1, 2)], None);
+        let results = [((1, 0), Some(0)), ((1, 5), Some(1)), ((1, 6), Some(1)), ((1, 5), Some(1))];
+        let (slots, flagged) = relay_card_slots(results.into_iter(), 1);
+        assert_eq!(flagged, 3);
+        assert_eq!(slots[&(1, 5)], Some(0));
+        assert_eq!(slots[&(1, 6)], None);
+        let results = [((1, 0), Some(1)), ((1, 5), Some(1)), ((1, 6), Some(1)), ((1, 5), Some(1))];
+        let (slots, _) = relay_card_slots(results.into_iter(), 1);
+        assert_eq!(slots[&(1, 5)], None);
+        assert_eq!(slots[&(1, 6)], None);
     }
 }
 
@@ -7437,6 +7911,17 @@ fn cross_between(steps: &CrossSteps) -> Vec<(usize, Vec<CrossCopy>)> {
     out
 }
 
+/// [`cut_calls`] with each call's labels (`VICTORY_CARD_STAMPS=parts`,
+/// one per list in the same places; empty labels give each call none).
+fn labelled_calls<'a, T, L>(lists: &'a [T], labels: &'a [L], cuts: &[usize]) -> Vec<(&'a [T], &'a [L])> {
+    let calls = cut_calls(lists, cuts);
+    if labels.len() != lists.len() {
+        return calls.into_iter().map(|call| (call, &[][..])).collect();
+    }
+    let label_calls = cut_calls(labels, cuts);
+    calls.into_iter().zip(label_calls).collect()
+}
+
 /// `lists` in calls on the queue: one, or with `cuts` (places in `lists`,
 /// in order) a call up to each cut and one from the last on. The parts,
 /// none empty.
@@ -7480,6 +7965,22 @@ mod cross_tests {
             assert!(calls.iter().all(|c| !c.is_empty()), "{cuts:?}");
             assert_eq!(calls.concat(), lists, "{cuts:?}");
         }
+    }
+
+    /// `VICTORY_CARD_STAMPS=parts`: each call's labels are its lists'.
+    #[test]
+    fn calls_keep_their_lists_labels() {
+        use super::labelled_calls;
+        let lists = ["p0", "l0", "mend", "p1", "l1", "check"];
+        let labels = ["prelude", "part 1", "mend", "prelude", "part 2", "check"];
+        let calls = labelled_calls(&lists, &labels, &[2]);
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[0], (&lists[..2], &labels[..2]));
+        assert_eq!(calls[1], (&lists[2..], &labels[2..]));
+        // No labels (stamps off or `=1`): the same calls, none labelled.
+        let none: [&str; 0] = [];
+        let calls = labelled_calls(&lists, &none, &[2]);
+        assert_eq!(calls, [(&lists[..2], &none[..]), (&lists[2..], &none[..])]);
     }
 }
 
@@ -10060,6 +10561,8 @@ impl Host {
                 prelude,
                 uploads_ahead: OnceLock::new(),
                 pipelines: Mutex::default(),
+                #[cfg(feature = "diagnostics")]
+                first_pipeline: Mutex::default(),
                 budget: OnceLock::new(),
                 card_budget: OnceLock::new(),
                 indirect_args: Mutex::default(),
@@ -10102,11 +10605,17 @@ impl Host {
     /// `ExecuteCommandLists(lists)` on the host queue, for every send of
     /// ours there: with card stamps on (`crate::card_stamp`, diagnostics,
     /// `VICTORY_CARD_STAMPS=1`) a time stamp goes first and last in the
-    /// same call; off, just the call.
+    /// same call, and with `=parts` after every list too, `labels` saying
+    /// what each list is (none: by the send's kind); off, just the call.
     ///
     /// # Safety
     /// As `ExecuteCommandLists`.
-    unsafe fn send(&self, lists: &[Option<ID3D12CommandList>], what: crate::card_stamp::What) {
+    unsafe fn send(
+        &self,
+        lists: &[Option<ID3D12CommandList>],
+        what: crate::card_stamp::What,
+        labels: &[crate::card_stamp::Label],
+    ) {
         if crate::card_stamp::on()
             && let Some(clock) = self.card_clock()
         {
@@ -10114,7 +10623,7 @@ impl Host {
             // queue (every send is followed by one, `card_sent`).
             let next = || clock.state.lock().unwrap_or_else(|e| e.into_inner()).0 + 1;
             // SAFETY: the caller's.
-            unsafe { crate::card_stamp::send(&self.device, &self.queue, lists, what, next) };
+            unsafe { crate::card_stamp::send(&self.device, &self.queue, lists, what, labels, next) };
             return;
         }
         // SAFETY: the caller's.
@@ -10200,6 +10709,24 @@ impl Host {
             };
             #[cfg(windows)]
             let gather = None;
+            // Without it, the gather writes PC memory as before.
+            let gather_local = if gather.is_some() && card_gather_local() != GatherLocal::Off {
+                let size = gather_copy_bytes(GATHER_SLOTS);
+                let local = self.uav_buffer(size);
+                match &local {
+                    Some(buffer) => {
+                        name(buffer, || "card pieces gathered, on the card".into());
+                        tracing::info!(mb = size >> 20, "gather slots in the card's memory (VICTORY_CARD_GATHER_LOCAL)");
+                    }
+                    None => tracing::warn!(
+                        mb = size >> 20,
+                        "no buffer in the card's memory for the gather: it writes PC memory (VICTORY_CARD_GATHER_LOCAL)"
+                    ),
+                }
+                local
+            } else {
+                None
+            };
             let local_differs = if gather.is_some() && std::env::var_os("VICTORY_CARD_LOCAL_RESULTS").is_some_and(|v| v == "1") {
                 let local = self.uav_buffer(RESULTS);
                 if let Some(buffer) = &local {
@@ -10248,6 +10775,7 @@ impl Host {
                 out: 0,
                 gather,
                 gathers: Vec::new(),
+                gather_local,
                 preskin_buffers: Vec::new(),
                 wide,
             })
@@ -10594,7 +11122,7 @@ impl Host {
                         fill_copies(list, &f.shadow);
                     }
                     list.Close()?;
-                    self.send(&[Some(list.cast()?)], crate::card_stamp::What::one(crate::card_stamp::SYNC));
+                    self.send(&[Some(list.cast()?)], crate::card_stamp::What::one(crate::card_stamp::SYNC), &[]);
                     Ok(())
                 })()
             };
@@ -10626,7 +11154,7 @@ impl Host {
                     list.Reset(allocator, None)?;
                     cross_record(list, work, cross, &[]);
                     list.Close()?;
-                    self.send(&[Some(list.cast()?)], crate::card_stamp::What::one(crate::card_stamp::CARD_COPY));
+                    self.send(&[Some(list.cast()?)], crate::card_stamp::What::one(crate::card_stamp::CARD_COPY), &[]);
                     Ok(())
                 })()
             };
@@ -10714,7 +11242,7 @@ impl Host {
                         }
                     }
                     list.Close()?;
-                    self.send(&[Some(list.cast()?)], crate::card_stamp::What::one(crate::card_stamp::CARD_COPY));
+                    self.send(&[Some(list.cast()?)], crate::card_stamp::What::one(crate::card_stamp::CARD_COPY), &[]);
                     Ok(())
                 })()
             };
@@ -10742,6 +11270,8 @@ impl Host {
             lists: used,
             base: work.taken,
             gathered: None,
+            gather_slots: 0,
+            gather_local: None,
             sent_as,
         };
         // Each byte once, as the copy-back joins the declared ranges. The
@@ -10794,6 +11324,35 @@ impl Host {
                 name(&buffer, || "card pieces gathered".into());
                 Some((buffer, data as usize))
             });
+        }
+        // The slots the CPU reads, and with `card_gather_local` those the
+        // gather fills in the card's memory and the check list copies (the
+        // scratch, its states and the copy go together: a plan with a
+        // gather buffer and the scratch made).
+        let mut shader_slots = GATHER_SLOTS;
+        if plan.gathered.is_some() {
+            plan.gather_slots = GATHER_SLOTS;
+            if work.gather_local.is_some() {
+                let bound = (at - plan.base).min(GATHER_SLOTS);
+                let site = gather_site(plan.ranges.iter().filter(|r| r.compared).map(|r| (r.shadow.id(), r.span.pieces)));
+                let copied = if card_gather_local() == GatherLocal::StoreOnly {
+                    // Every slot stored on the card, none read.
+                    shader_slots = bound;
+                    0
+                } else {
+                    let (cap, how) = GATHER_SIZES.lock().unwrap_or_else(|e| e.into_inner()).cap(site, bound, gather_local_fixed());
+                    if matches!(how, GatherEstimate::Recent | GatherEstimate::Bound) {
+                        GATHER_LOCAL[3].fetch_add(1, Ordering::Relaxed);
+                    }
+                    shader_slots = cap;
+                    cap
+                };
+                plan.gather_slots = copied;
+                plan.gather_local = Some((site, copied));
+                GATHER_LOCAL[0].fetch_add(1, Ordering::Relaxed);
+                GATHER_LOCAL[1].fetch_add(u64::from(copied), Ordering::Relaxed);
+                GATHER_LOCAL[2].fetch_add(gather_copy_bytes(copied), Ordering::Relaxed);
+            }
         }
         if plan.ranges.iter().any(|r| r.compared) {
             let Some(check) = work.check.pop().or_else(|| self.make_prelude()) else {
@@ -10869,7 +11428,14 @@ impl Host {
                     // The flagged pieces, to PC memory (`card_gather`),
                     // once the compare's results are written.
                     if let (Some((groot, gpso)), Some((gathered, _))) = (&work.gather, &plan.gathered) {
-                        list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER {
+                        // With `card_gather_local`, the slots go to the
+                        // scratch in the card's memory first: from COMMON
+                        // (where the last check list left it, in an
+                        // earlier `ExecuteCommandLists` call) to unordered
+                        // access, with the barrier that makes the
+                        // compare's flags visible.
+                        let scratch = work.gather_local.as_ref();
+                        let uav_all = D3D12_RESOURCE_BARRIER {
                             Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
                             Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
                             Anonymous: D3D12_RESOURCE_BARRIER_0 {
@@ -10877,22 +11443,54 @@ impl Host {
                                     pResource: std::mem::ManuallyDrop::new(None),
                                 }),
                             },
-                        }]);
+                        };
+                        match scratch {
+                            Some(scratch) => list.ResourceBarrier(&[
+                                uav_all,
+                                transition(scratch, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
+                            ]),
+                            None => list.ResourceBarrier(&[uav_all]),
+                        }
+                        let out = scratch.unwrap_or(gathered);
                         list.SetComputeRootSignature(groot);
                         list.SetPipelineState(gpso);
                         list.SetComputeRootUnorderedAccessView(2, differs.GetGPUVirtualAddress());
-                        list.SetComputeRootUnorderedAccessView(3, gathered.GetGPUVirtualAddress());
+                        list.SetComputeRootUnorderedAccessView(3, out.GetGPUVirtualAddress());
                         for r in plan.ranges.iter().filter(|r| r.compared) {
                             let Some((_, Some(_), size)) = r.shadow.card_sides() else {
                                 continue;
                             };
                             let constants =
-                                [r.span.first, r.span.skew, size as u32, r.span.pieces, r.at * 4, plan.base * 4, GATHER_SLOTS, 0];
+                                [r.span.first, r.span.skew, size as u32, r.span.pieces, r.at * 4, plan.base * 4, shader_slots, 0];
                             list.SetComputeRoot32BitConstants(0, 8, constants.as_ptr().cast(), 0);
                             list.SetComputeRootShaderResourceView(1, r.shadow.buffer.GetGPUVirtualAddress());
                             if crate::launches::ours_sent([r.span.pieces, 1, 1], "card gather") {
                                 list.Dispatch(r.span.pieces, 1, 1);
                             }
+                        }
+                        if let Some(scratch) = scratch {
+                            // The transition completes the gather's stores
+                            // and makes them visible to the copy. The PC
+                            // buffer (a CUSTOM heap buffer, in COMMON) is
+                            // promoted to COPY_DEST and decays at the end of
+                            // the call; the CPU reads it after the plan's
+                            // fence. Slots at or past `copied` hold an
+                            // earlier plan's bytes, which nothing reads
+                            // (`plan.gather_slots`).
+                            list.ResourceBarrier(&[transition(
+                                scratch,
+                                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                                D3D12_RESOURCE_STATE_COPY_SOURCE,
+                            )]);
+                            let copied = plan.gather_local.map_or(0, |(_, copied)| copied);
+                            if copied > 0 {
+                                list.CopyBufferRegion(gathered, 0, scratch, 0, gather_copy_bytes(copied));
+                            }
+                            list.ResourceBarrier(&[transition(
+                                scratch,
+                                D3D12_RESOURCE_STATE_COPY_SOURCE,
+                                D3D12_RESOURCE_STATE_COMMON,
+                            )]);
                         }
                     }
                     if work.local_differs.is_some() {
@@ -11042,6 +11640,10 @@ impl Host {
         // offsets, where their bytes are, and the send their plan's bytes
         // hold.
         let mut gathered: Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize, usize, u64)> = Vec::new();
+        // With `card_gather_local`, each plan's (site, flagged results,
+        // slots copied, slots read), for its estimate: taken in before any
+        // return below, so a landing that fetched nothing teaches it too.
+        let mut landings: Vec<(u64, u32, u32, bool)> = Vec::new();
         let mut total = 0u64;
         if let Some((differs, dwords)) = differs {
             // SAFETY: the mapping of the results. The compares of these
@@ -11067,7 +11669,10 @@ impl Host {
                         ((copy, r.span.first + p), result)
                     })
                 });
-                let slots = relay_card_slots(results, gather.is_some());
+                let (slots, flagged) = relay_card_slots(results, if gather.is_some() { plan.gather_slots } else { 0 });
+                if let Some((site, copied)) = plan.gather_local {
+                    landings.push((site, flagged, copied, gather.is_some()));
+                }
                 for r in &plan.ranges {
                     let copy = std::sync::Arc::as_ptr(&r.shadow) as usize;
                     let writes = writes_of(r.shadow.id());
@@ -11131,6 +11736,12 @@ impl Host {
                 if let Some(wide) = wide {
                     card_hash_check_of(&plan.ranges, differs, wide);
                 }
+            }
+        }
+        if !landings.is_empty() {
+            let mut sizes = GATHER_SIZES.lock().unwrap_or_else(|e| e.into_inner());
+            for (site, flagged, copied, read) in landings {
+                gather_landed(&mut sizes, site, flagged, copied, read);
             }
         }
         if !gathered.is_empty() {
@@ -11219,7 +11830,7 @@ impl Host {
                 // In the order of the queue: the sends of title bytes so
                 // far are ahead of this fetch, every later one behind it.
                 let order = QUEUE_ORDER.lock().unwrap_or_else(|e| e.into_inner());
-                self.send(&lists, crate::card_stamp::What::one(crate::card_stamp::RELAY_FETCH));
+                self.send(&lists, crate::card_stamp::What::one(crate::card_stamp::RELAY_FETCH), &[]);
                 let after = *order;
                 drop(order);
                 self.card_sent();
@@ -11429,6 +12040,11 @@ impl Host {
         // offsets, and where their bytes are in PC memory.
         let mut gathered: Vec<(usize, usize, usize, usize)> = Vec::new();
         let ranks = gather_ranks(plan, differs);
+        if let Some((site, copied)) = plan.gather_local {
+            // Every flagged result has a rank, whatever was copied.
+            let flagged = ranks.iter().filter(|&&r| r != u32::MAX).count() as u32;
+            gather_landed(&mut GATHER_SIZES.lock().unwrap_or_else(|e| e.into_inner()), site, flagged, copied, true);
+        }
         let mut total = 0u64;
         for (i, r) in plan.ranges.iter().enumerate() {
             for p in 0..r.span.pieces {
@@ -11493,7 +12109,7 @@ impl Host {
                         list.CopyBufferRegion(fetched, at, &plan.ranges[i].shadow.buffer, lo as u64, (hi - lo) as u64);
                     }
                     list.Close()?;
-                    self.send(&[Some(list.cast()?)], crate::card_stamp::What::one(crate::card_stamp::FETCH));
+                    self.send(&[Some(list.cast()?)], crate::card_stamp::What::one(crate::card_stamp::FETCH), &[]);
                     self.card_sent();
                     *submitted += 1;
                     self.queue.Signal(&self.fence, *submitted)?;
@@ -12223,6 +12839,15 @@ impl Host {
         let mut batch = Batch::default();
         // Of `lists`, the preludes (for card stamps, `crate::card_stamp`).
         let mut preludes = 0;
+        // With `VICTORY_CARD_STAMPS=parts`: what each of `lists` is, in the
+        // same places (else empty).
+        let by_list = crate::card_stamp::parts();
+        let mut labels: Vec<crate::card_stamp::Label> = Vec::new();
+        let mut label = |l: crate::card_stamp::Label| {
+            if by_list {
+                labels.push(l);
+            }
+        };
         // With `settle_order`: the submission's budgets, spent by the stale
         // check below and by its fills.
         let mut order = (settle_order() != 0).then(|| Order::new(runs));
@@ -12287,18 +12912,24 @@ impl Host {
             firsts.push(lists.len());
             if let Some(standins) = standins.take() {
                 lists.push(Some(standins));
+                label(crate::card_stamp::Label::StandIn);
             }
             if let Some(ahead) = ahead.take() {
                 lists.push(Some(ahead));
+                label(crate::card_stamp::Label::Upload);
             }
             // A list named twice in one submission: its own prelude already
             // holds the first run's barriers.
             let again = runs[..i].iter().any(|l| std::ptr::eq(*l, *list));
             if let Some(prelude) = list.prelude(again) {
                 lists.push(Some(prelude));
+                label(crate::card_stamp::Label::Prelude);
                 preludes += 1;
             }
             lists.push(list.list.cast().ok());
+            if by_list {
+                label(crate::card_stamp::Label::Part((i + 1).min(usize::from(u16::MAX)) as u16, list.first_pipeline()));
+            }
             // Its copies run before the lists after it (and its own second
             // run): their preludes leave out the uploads they would undo.
             if crate::filled::on() {
@@ -12376,6 +13007,9 @@ impl Host {
                     continue;
                 };
                 lists.insert(at, Some(list));
+                if by_list {
+                    labels.insert(at, crate::card_stamp::Label::Mend);
+                }
                 cuts.iter_mut().for_each(|cut| *cut += 1);
                 cuts.push(at);
             }
@@ -12386,8 +13020,16 @@ impl Host {
         let copied: Vec<crate::shadow::Owner> = card_copies.iter().flat_map(CardCopyDone::copied).collect();
         drop(card_copies);
         let checks = card.as_ref().is_some_and(|c| c.check.is_some());
+        // One check list a submission, last, so in the last of its
+        // `ExecuteCommandLists` calls (also with the timing groups and the
+        // cuts of `VICTORY_CROSS_COPY_OWN`): two plans' check lists never
+        // share a call, which the scratches they share rely on
+        // (`VICTORY_CARD_LOCAL_RESULTS`, `card_gather_local`).
         if let Some(check) = card.as_ref().and_then(|c| c.check.clone()) {
             lists.push(Some(check));
+            if by_list {
+                labels.push(crate::card_stamp::Label::Check);
+            }
         }
         let what = crate::card_stamp::What::submission(holder == HOLD_PRESENT, runs.len(), preludes, usize::from(checks));
         let prepared = std::time::Instant::now();
@@ -12395,8 +13037,8 @@ impl Host {
             *submitted += 1;
             // SAFETY: closed lists; the fence is ours.
             let signalled = unsafe {
-                for call in cut_calls(&lists, &cuts) {
-                    self.send(call, what);
+                for (call, labels) in labelled_calls(&lists, &labels, &cuts) {
+                    self.send(call, what, labels);
                 }
                 self.queue.Signal(&self.fence, *submitted)
             };
@@ -12428,20 +13070,21 @@ impl Host {
             return Some((submitted, sent));
         }
         // Diagnostics: each list on its own, timed (`VICTORY_GPU_TIMING`).
+        // With their labels (`VICTORY_CARD_STAMPS=parts`; else empty).
         #[cfg(feature = "diagnostics")]
-        let groups: Vec<&[Option<ID3D12CommandList>]> = if timing() {
+        let groups: Vec<(&[Option<ID3D12CommandList>], &[crate::card_stamp::Label])> = if timing() {
             firsts
                 .iter()
                 .zip(firsts.iter().skip(1).chain([&lists.len()]))
-                .map(|(&a, &b)| &lists[a..b])
+                .map(|(&a, &b)| (&lists[a..b], labels.get(a..b).unwrap_or(&[])))
                 .collect()
         } else {
-            vec![&lists[..]]
+            vec![(&lists[..], &labels[..])]
         };
         #[cfg(not(feature = "diagnostics"))]
-        let groups = [&lists[..]];
+        let groups = [(&lists[..], &labels[..])];
         submitting(2, runs.len());
-        for (i, group) in groups.iter().enumerate() {
+        for (i, &(group, group_labels)) in groups.iter().enumerate() {
             *submitted += 1;
             let started = std::time::Instant::now();
             #[cfg(feature = "diagnostics")]
@@ -12465,8 +13108,8 @@ impl Host {
             // SAFETY: closed lists; the fence and event are ours.
             unsafe {
                 // (No cuts in the timing run, whose groups are one list each.)
-                for call in cut_calls(group, &cuts) {
-                    self.send(call, what);
+                for (call, labels) in labelled_calls(group, group_labels, &cuts) {
+                    self.send(call, what, labels);
                 }
                 self.card_sent();
                 working(false);
@@ -12946,6 +13589,8 @@ impl HostList {
         self.twins.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.plane_late.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.pipelines.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        #[cfg(feature = "diagnostics")]
+        let _ = self.first_pipeline.lock().unwrap_or_else(|e| e.into_inner()).take();
         #[cfg(feature = "diagnostics")]
         self.notes.lock().unwrap_or_else(|e| e.into_inner()).clear();
         #[cfg(feature = "diagnostics")]
@@ -13552,7 +14197,26 @@ impl HostList {
     pub(crate) fn used_pipeline(&self, name: &str) {
         let mut pipelines = self.pipelines.lock().unwrap_or_else(|e| e.into_inner());
         if !pipelines.contains(name) {
+            // The first since the reset, kept apart (diagnostics; once a
+            // recording).
+            #[cfg(feature = "diagnostics")]
+            if pipelines.is_empty() {
+                *self.first_pipeline.lock().unwrap_or_else(|e| e.into_inner()) = Some(name.into());
+            }
             pipelines.insert(name.to_owned());
+        }
+    }
+
+    /// The first pipeline the list bound since its reset, if any
+    /// (diagnostics; none without).
+    fn first_pipeline(&self) -> Option<std::sync::Arc<str>> {
+        #[cfg(feature = "diagnostics")]
+        {
+            self.first_pipeline.lock().unwrap_or_else(|e| e.into_inner()).clone()
+        }
+        #[cfg(not(feature = "diagnostics"))]
+        {
+            None
         }
     }
 
@@ -16474,6 +17138,9 @@ impl Meter {
             if let Some(line) = crate::nan_exact::line() {
                 tracing::info!("{line}");
             }
+            if let Some(line) = crate::feedback_mesh::line() {
+                tracing::info!("{line}");
+            }
             if let Some(line) = crate::sighting::line() {
                 tracing::info!("{line}");
             }
@@ -16683,7 +17350,7 @@ impl Meter {
                      (these counts are of piece parts: a piece, or each part of it no later flight claimed): {:.0} \
                      taken from the gather ({:.1} MB; VICTORY_CARD_GATHER {}); of the fetched, {:.0} of ranges not \
                      compared and {:.0} flagged ones the gather did not hold; those flagged ones as pieces, by why: \
-                     {:.0} past the gather's {GATHER_SLOTS} slots, {:.0} of a plan older than the notes kept, {:.0} \
+                     {:.0} past the gather's {GATHER_SLOTS} slots (or the slots copied, VICTORY_CARD_GATHER_LOCAL), {:.0} of a plan older than the notes kept, {:.0} \
                      of a plan without a gather; landings with no plans that kept the notes {:.1} \
                      (VICTORY_GATHER_KEEP); kept for them ahead of textures {} MB (VICTORY_CARD_RESERVE); \
                      not put on the card since the start: {}",
@@ -16711,6 +17378,31 @@ impl Meter {
                     crate::vram::reserve() >> 20,
                     crate::shadow::card_refusals()
                 );
+                if card_gather_local() != GatherLocal::Off {
+                    let g = GATHER_LOCAL.each_ref().map(|n| n.swap(0, Ordering::Relaxed));
+                    let per = |n: u64| n as f64 / long_frames;
+                    let (sites, clears) = {
+                        let sizes = GATHER_SIZES.lock().unwrap_or_else(|e| e.into_inner());
+                        (sizes.sites.len(), sizes.clears)
+                    };
+                    tracing::info!(
+                        "gather into the card's memory (VICTORY_CARD_GATHER_LOCAL), per frame since the last such \
+                         line; as check lists were recorded: {:.1} plans, {:.0} slots copied ({:.1} MB), {:.1} plans \
+                         at a site with no estimate of its own; as plans whose slots were read landed (other \
+                         flights with the relay): {:.0} slots copied, {:.0} used ({:.0} %), {:.1} flagged results \
+                         ranked past the copied slots (fetched, or a later flight's), {:.2} landings with any; \
+                         sites {sites}, dropped {clears} times",
+                        per(g[0]),
+                        per(g[1]),
+                        per(g[2]) / 1e6,
+                        per(g[3]),
+                        per(g[4]),
+                        per(g[5]),
+                        if g[4] > 0 { g[5] as f64 * 100.0 / g[4] as f64 } else { 0.0 },
+                        per(g[6]),
+                        per(g[7]),
+                    );
+                }
                 if crate::gpu_write::exact_copies() || crate::preskin::enabled() {
                     let [unchanged, recovered] = crate::gpu_write::EXACT_STATS.each_ref().map(|n| n.swap(0, Ordering::Relaxed));
                     tracing::info!(unchanged, recovered, "exact GPU copy-back bytes since the last report");

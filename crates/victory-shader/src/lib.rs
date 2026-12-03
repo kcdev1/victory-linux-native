@@ -15,6 +15,7 @@ pub mod cube_arrays;
 pub mod dxbc;
 pub mod dxil;
 pub mod emit;
+pub mod feedback_mesh;
 pub mod georecord;
 pub mod gfx10;
 #[cfg(unix)]

@@ -317,7 +317,8 @@ pub fn view_remap() -> bool {
 /// already have a UAV (they store, or they read title memory by address
 /// and so note missing pages in `u<SLOT_FAULTS>`). A UAV in a pixel
 /// program costs it the host's early depth test; mode 2 adds the mark
-/// only where that cost is already paid.
+/// only where that cost is already paid. Mesh programs mark in modes 1
+/// and 2 with `VICTORY_FEEDBACK_MESH=1` ([`crate::feedback_mesh`]).
 static TEXTURE_FEEDBACK: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 
 /// See [`TEXTURE_FEEDBACK`]; set before the first shader is translated,

@@ -10670,22 +10670,28 @@ impl<'a> Lower<'a> {
     /// program picks from the view heap at an index a scalar load computes
     /// (a `ResourceHeap` parameter, as [`Self::slot_stride`] tests): one in
     /// a table the host knows without it. Not in mesh programs (no wave
-    /// size there), not for `image_get_resinfo` and `image_get_lod` (no
-    /// texel read) nor stores and atomics. Lanes that do not run the read
-    /// do not mark, nor helper lanes; of the rest, one lane per wave and
-    /// index loads the bit's dword and sets the bit if it is clear. Fails
-    /// only before any code is made, so the program's blocks stay whole.
+    /// size there) unless `VICTORY_FEEDBACK_MESH` is on
+    /// ([`crate::feedback_mesh`]), not for `image_get_resinfo` and
+    /// `image_get_lod` (no texel read) nor stores and atomics. Lanes that
+    /// do not run the read do not mark, nor helper lanes; of the rest, one
+    /// lane per wave and index loads the bit's dword and sets the bit if it
+    /// is clear (in a mesh program every lane that runs the read does: no
+    /// wave operation there). Fails only before any code is made, so the
+    /// program's blocks stay whole.
     fn mark_seen(&mut self, inst: &Inst, b: usize, i: usize) -> Result<(), Why> {
         use super::shader::{Fed, SEEN_BITS, SLOT_SEEN, count_feedback, texture_feedback};
         let mode = texture_feedback();
-        if mode == 0 || self.s.mesh.is_some() {
+        let mesh = self.s.mesh.is_some();
+        if mode == 0 || mesh && !crate::feedback_mesh::on() {
             return Ok(());
         }
         let name = inst.name();
         let reads = ["image_sample", "image_gather", "image_load", "image_msaa_load"]
             .iter()
             .any(|p| name.starts_with(p));
-        if !reads || mode == 2 && !self.has_uav {
+        // Mode 2 spares a pixel program the early depth test a UAV costs
+        // it; a mesh program has none to lose.
+        if !reads || mode == 2 && !self.has_uav && !mesh {
             return Ok(());
         }
         let (load, first) = match self.descriptors.get(&((b, i), false)).copied() {
@@ -10742,22 +10748,32 @@ impl<'a> Lower<'a> {
         }
         let running = self.begin_guarded(guard);
         let c = self.cur;
-        self.s.flags |= flags::WAVE_OPS;
-        let i1t = self.s.t.i1;
-        let lead = self.s.op(c, "waveIsFirstLane", Attr::NoUnwind, i1t, 110, &[]);
-        let writer = if uniform {
-            lead
-        } else {
-            // Each lane whose index differs from the first lane's writes
-            // too. Two such lanes with one index both write: the bit comes
+        let writing = if mesh {
+            // `VICTORY_FEEDBACK_MESH`: no wave operation in a mesh program
+            // (its lanes are the group's threads, of no wave the code
+            // knows the size of). Every lane that runs the read looks at
+            // the bit; those that find it clear all set it, and it comes
             // out the same.
-            let first_index = self
-                .s
-                .op(c, "waveReadLaneFirst.i32", Attr::NoUnwind, i32t, 118, &[index]);
-            let other = self.s.m.cmp(c, pred::NE, index, first_index);
-            self.s.m.bin(c, Bin::Or, other, lead)
+            crate::feedback_mesh::marked();
+            None
+        } else {
+            self.s.flags |= flags::WAVE_OPS;
+            let i1t = self.s.t.i1;
+            let lead = self.s.op(c, "waveIsFirstLane", Attr::NoUnwind, i1t, 110, &[]);
+            let writer = if uniform {
+                lead
+            } else {
+                // Each lane whose index differs from the first lane's writes
+                // too. Two such lanes with one index both write: the bit comes
+                // out the same.
+                let first_index = self
+                    .s
+                    .op(c, "waveReadLaneFirst.i32", Attr::NoUnwind, i32t, 118, &[index]);
+                let other = self.s.m.cmp(c, pred::NE, index, first_index);
+                self.s.m.bin(c, Bin::Or, other, lead)
+            };
+            self.begin_guarded(Some(writer))
         };
-        let writing = self.begin_guarded(Some(writer));
         let c = self.cur;
         let h = self.s.root_uav_handle(SLOT_SEEN);
         let (iu, mask, align) = (self.s.m.undef(i32t), self.s.m.i8(1), k(self, 4));
@@ -13879,6 +13895,7 @@ mod tests {
             ("seen-ps", sampled(HwStage::Ps, Some(1), false, false)),
             ("seen-uav-cs", sampled(HwStage::Cs, Some(2), false, true)),
             ("seen-waterfall-cs", heap_waterfall(Some(1))),
+            ("seen-ms", mesh_sampled(Some(1), Some(true))),
         ] {
             let mut roots = Vec::new();
             for &slot in &l.root_srvs {
@@ -13936,6 +13953,57 @@ mod tests {
         let with_uav = sampled(HwStage::Cs, Some(2), false, true);
         assert_eq!(marks(&with_uav), [2, 1, 1, 0], "{:?}", with_uav.ops);
         assert!(with_uav.root_uavs.contains(&super::super::shader::SLOT_SEEN));
+    }
+
+    /// [`sampled`] in a mesh program with `VICTORY_FEEDBACK_MESH` as `rule`
+    /// (`None`: unset).
+    fn mesh_sampled(mode: Option<u8>, rule: Option<bool>) -> Lowered {
+        crate::feedback_mesh::TEST_ON.set(rule);
+        let l = std::panic::catch_unwind(|| sampled(HwStage::Ms, mode, false, false));
+        crate::feedback_mesh::TEST_ON.set(None);
+        l.unwrap_or_else(|e| std::panic::resume_unwind(e))
+    }
+
+    /// `VICTORY_FEEDBACK_MESH`: with texture feedback on (either mode), a
+    /// mesh program marks the texture it picks from the view heap, every
+    /// lane that runs the read and with no wave operation; with the switch
+    /// unset or off, or texture feedback off, the output is as before,
+    /// byte for byte.
+    #[test]
+    fn a_mesh_program_marks_with_feedback_mesh() {
+        use super::super::shader::SLOT_SEEN;
+        let unset = mesh_sampled(None, None);
+        for (mode, rule) in [(Some(1), None), (Some(1), Some(false)), (Some(2), Some(false)), (None, Some(true)), (Some(0), Some(true))] {
+            let same = mesh_sampled(mode, rule);
+            assert_eq!(same.dxil, unset.dxil, "{mode:?} {rule:?}");
+            assert_eq!(marks(&same), [0; 4], "{mode:?} {rule:?}: {:?}", same.ops);
+            assert!(!same.root_uavs.contains(&SLOT_SEEN), "{mode:?} {rule:?}");
+        }
+        for mode in [1, 2] {
+            let before = crate::feedback_mesh::marks();
+            let on = mesh_sampled(Some(mode), Some(true));
+            assert!(crate::feedback_mesh::marks() > before, "mode {mode}");
+            // The mark's dword load and its OR; no first lane of a wave,
+            // no helper lanes.
+            assert_eq!(marks(&on), [1, 0, 1, 0], "mode {mode}: {:?}", on.ops);
+            assert_eq!(on.root_uavs, [SLOT_SEEN], "mode {mode}");
+            assert_eq!(on.wave_ops, unset.wave_ops, "mode {mode}");
+            assert_ne!(on.dxil, unset.dxil, "mode {mode}");
+            // Without the mark's ops the program's ops are as before.
+            let mut left = on.ops.clone();
+            for a in ["binary.i32", "rawBufferLoad.f32", "atomicBinOp.i32", "createHandleFromBinding", "annotateHandle"] {
+                let at = left.iter().rposition(|o| o == a).unwrap_or_else(|| panic!("{a}"));
+                left.remove(at);
+            }
+            assert_eq!(left, unset.ops, "mode {mode}");
+        }
+        // The other stages' marks are theirs whatever the switch says.
+        for stage in [HwStage::Cs, HwStage::Ps] {
+            crate::feedback_mesh::TEST_ON.set(Some(true));
+            let with = sampled(stage, Some(1), false, false);
+            crate::feedback_mesh::TEST_ON.set(None);
+            assert_eq!(with.dxil, sampled(stage, Some(1), false, false).dxil, "{stage:?}");
+        }
     }
 
     /// `resource::tests::WATERFALL_INDEXED_WAVE32` with the view heap at s0
