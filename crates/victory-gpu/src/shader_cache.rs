@@ -208,7 +208,7 @@ const SET_SWITCHES: [&str; 31] = [
 /// `output` mode key ([`KeyMode::Output`]) of a run without them is the
 /// key it was before they were added, so a filled cache stays good for
 /// such runs. For switches whose default leaves the output unchanged.
-const SET_ONLY_SWITCHES: [&str; 12] = [
+const SET_ONLY_SWITCHES: [&str; 13] = [
     // Marks of the textures programs read by heap index
     // (`descriptor::host::texture_feedback_switch`).
     "VICTORY_TEXTURE_FEEDBACK",
@@ -254,6 +254,11 @@ const SET_ONLY_SWITCHES: [&str; 12] = [
     // changes an output, so the key holds that entry alone, with the
     // switch's name ([`set_only_value`]).
     "VICTORY_HOST_RT_REFLECT",
+    // `1`: a lane loop's branch block in its own region, a console wave64
+    // program on 32-lane hosts (`emit::lower::fix_lane_loops`; programs
+    // `VICTORY_WAVE32_ALLOW` lists always have it); other values change no
+    // output, so the key holds it only at `1`, with its name.
+    "VICTORY_WAVE_LANE_LOOPS",
     // `shadows`, `laser` (with `VICTORY_HOST_RT=probes`): the lamp shadow
     // tracer's and the laser's traversals as host ray queries
     // (`victory_shader::splice::lamps`). Listed here for the key file; the
@@ -319,6 +324,9 @@ fn set_only_value(name: &str, value: &std::ffi::OsStr) -> Option<Vec<u8>> {
             .filter(|n| victory_shader::splice::ic_names(Some(&value), n))
             .collect();
         return (!named.is_empty()).then(|| format!("VICTORY_HOST_RT_REFLECT={}", named.join(",")).into_bytes());
+    }
+    if name == "VICTORY_WAVE_LANE_LOOPS" {
+        return (value == "1").then(|| b"VICTORY_WAVE_LANE_LOOPS=1".to_vec());
     }
     if name == victory_shader::splice::lamps::SWITCH {
         // (its records are the programs' own: [`lamps_records`])

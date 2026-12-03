@@ -75,7 +75,13 @@ pub const TRANSLATOR_BUILD: &str = env!("VICTORY_TRANSLATOR_BUILD");
 /// whole count past the stage's iteration cap, up to 65,535 trips, if it is
 /// not nested (`emit::trips`; `PS_IntegrateEnvBRDF` a467d848ace5810d took 512
 /// of its 1,024 samples).
-pub const TRANSLATOR_VERSION: u32 = 8;
+/// 9: `GpuParticleUpdate:CS_Visibility` (369cbe906ea72764) and
+/// `vfx_triangleClip:CS_CollectTriangles_Meshlets` (6b82bc7d22016cb5) are on the default
+/// `VICTORY_WAVE32_ALLOW` list, emitted for waves of 32 (an RTX 3080 refused them): a listed
+/// program's lane region whose LDS stays with one host wave (one thread, or atomics and reads
+/// of other dwords: `emit::lower::lds_private_region`) and the allocation idiom on an LDS
+/// counter (`ds_add_rtn_u32`). No other program's default output changes.
+pub const TRANSLATOR_VERSION: u32 = 9;
 
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
 pub enum ShaderError {

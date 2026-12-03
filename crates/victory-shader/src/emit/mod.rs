@@ -533,7 +533,11 @@ fn emit_forms(
                         Some(p),
                     ];
                     if let Some(base) = bases.into_iter().flatten().next() {
-                        let again = widen(c, native, base, why, wide_listed && !allow::loops_allowed());
+                        // (`<hash>:loops`: neither; `<hash>:exits`: loops' own branches too,
+                        // where the other exit tests are shared)
+                        let latch = wide_listed && !allow::loops_allowed();
+                        let no_loops = latch && !allow::exits_allowed();
+                        let again = widen(c, native, base, why, no_loops, latch);
                         report("wave-wide branches", &again);
                         if done(&again) {
                             return again.map(|(shader, _)| shader);
@@ -595,7 +599,7 @@ fn emit_forms(
                 && what == lower::LANE_MASK
                 && std::env::var_os("VICTORY_WAVE_WIDE").is_none_or(|v| v != "0") =>
         {
-            let again = widen(c, native, p, std::env::var_os("VICTORY_WAVE_WHY").is_some(), false);
+            let again = widen(c, native, p, std::env::var_os("VICTORY_WAVE_WHY").is_some(), false, false);
             match again {
                 Ok(_) => again,
                 Err(_) => emit_program(c, native, p, st, io, res),
@@ -627,14 +631,17 @@ fn emit_forms(
 /// it translates or a branch cannot be widened. Only where a thread group is one console
 /// wave: with several, the waves of a group would decide differently and a barrier inside
 /// such a branch would wait for threads that never come. `no_loops`: refused where a branch it
-/// would take wave-wide decides a loop ([`loop_marks`]), or stands in a loop the two host waves
-/// may leave apart ([`loops_left_together`], unless `VICTORY_WAVE_LATCH=0`).
+/// would take wave-wide decides a loop ([`loop_marks`]). `latch`: refused where such a branch
+/// stands in a loop the two host waves may leave apart ([`loops_left_together`], unless
+/// `VICTORY_WAVE_LATCH=0`); a loop's own branch taken wave-wide is left together (the halves
+/// exchange its test).
 fn widen(
     c: &Container,
     native: &NativeProgram,
     p: &ir::Program,
     why: bool,
     no_loops: bool,
+    latch: bool,
 ) -> Result<(HostShader, Option<u32>), ShaderError> {
     const NOT: ShaderError = ShaderError::Unsupported {
         offset: 0,
@@ -642,7 +649,7 @@ fn widen(
     };
     const LOOP: ShaderError = ShaderError::Unsupported {
         offset: 0,
-        what: "a loop's branch taken wave-wide (VICTORY_WAVE_WIDE=1 or <hash>:loops)",
+        what: "a loop's branch taken wave-wide (VICTORY_WAVE_WIDE=1, <hash>:exits or <hash>:loops)",
     };
     const LATCH: &str =
         "a wave-wide branch in a loop left on a value the host waves may not share (VICTORY_WAVE_LATCH=0 or <hash>:loops)";
@@ -680,23 +687,6 @@ fn widen(
         let st = structure::structure_wide(p, &wide)?;
         let io = io::raise(p, native)?;
         let res = resource::track(p, &native.layout, native.stage, Some(&st))?;
-        if no_loops && allow::latch_check_on() && !wide.is_empty() {
-            // what each host wave reads for itself, as the lowering will take it
-            let mut own = own_bits::find(p, &st, false).alike;
-            own.extend(res.waterfall.reads.iter().copied());
-            // (`VICTORY_FIRSTLANE_OWN=1`: also the first-lane reads where not every lane runs)
-            let firstlane_own: Vec<bool> = if std::env::var_os("VICTORY_FIRSTLANE_OWN").is_some_and(|v| v == "1") {
-                lower::all_lane_blocks(&st).map_or(vec![true; p.blocks.len()], |all| all.iter().map(|a| !a).collect())
-            } else {
-                vec![false; p.blocks.len()]
-            };
-            if let Err((at, what)) = loops_left_together(p, &st, &wide, &own, &firstlane_own) {
-                if why {
-                    eprintln!("WAVE64-WIDE{tag} refused, a loop around [{}] is left on {what} at {at:#x}", named(&wide));
-                }
-                return Err(ShaderError::Unsupported { offset: at, what: LATCH });
-            }
-        }
         lower::take_needs();
         let r = emit_program(c, native, p, &st, &io, &res);
         let needs = lower::take_needs();
@@ -706,6 +696,25 @@ fn widen(
                 if lower::needs_every_lane(what) || *what == lower::LANE_MASK && !needs.is_empty())
             || matches!(&r, Ok((_, Some(64)))) && !needs.is_empty();
         if !stuck {
+            // (asked of the branches it ends with: a loop's exit test taken lane by lane on the
+            // way there may be among them by then)
+            if latch && allow::latch_check_on() && !wide.is_empty() {
+                // what each host wave reads for itself, as the lowering will take it
+                let mut own = own_bits::find(p, &st, false).alike;
+                own.extend(res.waterfall.reads.iter().copied());
+                // (`VICTORY_FIRSTLANE_OWN=1`: also the first-lane reads where not every lane runs)
+                let firstlane_own: Vec<bool> = if std::env::var_os("VICTORY_FIRSTLANE_OWN").is_some_and(|v| v == "1") {
+                    lower::all_lane_blocks(&st).map_or(vec![true; p.blocks.len()], |all| all.iter().map(|a| !a).collect())
+                } else {
+                    vec![false; p.blocks.len()]
+                };
+                if let Err((at, what)) = loops_left_together(p, &st, &wide, &own, &firstlane_own) {
+                    if why {
+                        eprintln!("WAVE64-WIDE{tag} refused, a loop around [{}] is left on {what} at {at:#x}", named(&wide));
+                    }
+                    return Err(ShaderError::Unsupported { offset: at, what: LATCH });
+                }
+            }
             if why {
                 eprintln!("WAVE64-WIDE{tag} {} branches taken wave-wide: [{}]", wide.len(), named(&wide));
             }
@@ -777,11 +786,12 @@ fn loop_marks(p: &ir::Program) -> Vec<Option<&'static str>> {
 
 /// Whether every loop of `p` that holds a branch of `wide` (taken wave-wide, so the two host
 /// waves of a console wave meet at group barriers inside it) is left by both host waves in the
-/// same round. `wide` never holds such a loop's own exit tests here (`BACK`, `EXIT`: refused
-/// before), so each must be a scalar branch, and what it reads must be a value both host waves
-/// hold. The lowering gives them alike what the console wave holds once: EXEC and lane masks
-/// read as data, the SCC of a mask operation, `v_readlane` and `v_readfirstlane` (the halves
-/// exchange them, or the value is the same in every lane, `lower`'s `uniform`), or it refuses.
+/// same round. Its exit tests in `wide` (`BACK`, `EXIT`: only for `<hash>:exits`) the halves
+/// take together, exchanging their test; every other must be a scalar branch, and what it reads
+/// must be a value both host waves hold. The lowering gives them alike what the console wave
+/// holds once: EXEC and lane masks read as data, the SCC of a mask operation, `v_readlane` and
+/// `v_readfirstlane` (the halves exchange them, or the value is the same in every lane,
+/// `lower`'s `uniform`), or it refuses.
 /// Not all of them: `own` are the values each host wave reads for itself, the VGPRs a loop over
 /// a wave OR's own bits holds alike in a host wave (`own_bits`) and a waterfall loop's reads,
 /// and every first-lane read in a block of `firstlane_own` (`VICTORY_FIRSTLANE_OWN=1`). The

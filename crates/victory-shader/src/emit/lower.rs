@@ -370,6 +370,9 @@ struct Lower<'a> {
     def_block: HashMap<Value, usize>,
     /// IR block being lowered.
     cur_ir: usize,
+    /// `VICTORY_WAVE_WHY`: the group barriers that wait for the group, by IR block (`usize::MAX`
+    /// for the entry's own) and what put them there ([`barrier_places`]).
+    barrier_log: Vec<(usize, &'static str)>,
     /// Whole-wave sections by block and start index.
     sections: HashMap<usize, HashMap<usize, super::wave::Section>>,
     /// Values written in a section that code outside it reads.
@@ -509,16 +512,48 @@ fn lane_regions(st: &Structured) -> Option<Vec<(usize, Vec<bool>)>> {
         // blocks reachable from the lane branch that do not post-dominate it
         let mut seen = vec![false; n];
         let mut stack: Vec<usize> = succ[d].clone();
+        let mut again = false;
         while let Some(b) = stack.pop() {
+            again |= b == d;
             if seen[b] || pdom[d][b / 64] >> (b % 64) & 1 == 1 {
                 continue;
             }
             seen[b] = true;
             stack.extend(succ[b].iter().copied());
         }
+        // and the branch's own block where the lanes that stay come back to it (a loop whose
+        // lanes leave one by one at that branch): in the rounds after the first only those run
+        // it. (Without this, a lane loop of one block, or one left at its first block, counts
+        // as code every lane runs, and its exchanges and group barriers stand in a loop the two
+        // host waves may leave in different rounds: [`fix_lane_loops`].)
+        if again && fix_lane_loops() {
+            seen[d] = true;
+        }
         regions.push((d, seen));
     }
     Some(regions)
+}
+
+/// Whether a lane branch's own block is in its region where the lanes that stay in a loop come
+/// back to it ([`lane_regions`]): always for a program `VICTORY_WAVE32_ALLOW` lists (its
+/// meetings and `<hash>:exits` latch check are only sound so), else with
+/// `VICTORY_WAVE_LANE_LOOPS=1`. Off by default for the others for now: on, 10 programs of the
+/// title that translate exactly in waves of 32 today (their exchanges then stand in such a
+/// block: `firevbuffer:CS_EntityFireClassify`, `GpuParticleUpdate:CS_UpdateAttachMeshParticles`
+/// ...) move to the approximate per-half-wave forms, which a card run has to weigh first. (The
+/// default list's programs translate to the same bytes either way.)
+fn fix_lane_loops() -> bool {
+    super::allow::allowed() || lane_loops_switch()
+}
+
+/// `VICTORY_WAVE_LANE_LOOPS=1` ([`fix_lane_loops`]).
+fn lane_loops_switch() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_LANE_LOOPS.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_WAVE_LANE_LOOPS").is_some_and(|v| v == "1"))
 }
 
 /// The per-lane branches (by block) whose regions hold a block of `needs` (blocks where two
@@ -675,8 +710,10 @@ pub(super) fn wave_local(p: &Program, st: &Structured) -> Result<(), (usize, &'s
     };
     // One instruction outside a section: the kind of what it writes, and whether it is a
     // first lane's reservation.
+    let listed = super::allow::allowed();
     let step = |inst: &Inst, kind: &HashMap<Value, Wave>, firsts: &mut HashSet<Value>| -> Result<(Wave, bool), Why> {
         let name = inst.name();
+        let lds_reserve = listed && name == "ds_add_rtn_u32";
         let val = |op: &Operand| match *op {
             Operand::Vector { reg, .. } => inst.read(Reg::V(reg)),
             Operand::Scalar { code, .. } if code != NULL => inst.read(Reg::S(code)),
@@ -694,6 +731,8 @@ pub(super) fn wave_local(p: &Program, st: &Structured) -> Result<(), (usize, &'s
             Fields::Buffer { data, .. } if name.contains("_atomic_") || name.contains("_store_") => {
                 data.iter().copied().collect()
             }
+            // (an LDS counter's reservation, in a program `VICTORY_WAVE32_ALLOW` lists)
+            Fields::Ds { data, .. } if lds_reserve => data.clone(),
             _ => Vec::new(),
         };
         let kinds: Vec<Wave> = ops.iter().map(|o| of(kind, val(o))).collect();
@@ -780,6 +819,14 @@ pub(super) fn wave_local(p: &Program, st: &Structured) -> Result<(), (usize, &'s
             }
             ("v_lshl_add_u32", [Wave::Prefix, Wave::Plain, c]) if !wild(*c) => {
                 if *c == Wave::Base { Wave::Base } else { Wave::Prefix }
+            }
+            // the same on an LDS counter (a listed program's: `ds_add_rtn_u32`)
+            (_, [Wave::Total(Op::AddU)]) if lds_reserve => {
+                if !first_mask(firsts, inst.read(Reg::S(EXEC))) {
+                    return Err(TOTAL);
+                }
+                reserved = true;
+                Wave::Base
             }
             // the reservation: the first lane adds its wave's total to a shared counter
             (_, [Wave::Total(op)]) if name.contains("_atomic_") => {
@@ -925,6 +972,100 @@ pub(super) fn wave_local(p: &Program, st: &Structured) -> Result<(), (usize, &'s
     pass(&mut kind, &mut firsts, true)
 }
 
+/// Per IR block (`usize::MAX`: the entry's own) and kind of group barrier ([`barrier_places`]):
+/// how many, and the branches that decide whether and how often a thread gets there.
+pub(super) type BarrierPlace = (usize, &'static str, usize, Vec<usize>);
+
+/// Where a console wave64 program lowered for host waves of 32 waits for its group (`log`: IR
+/// block, what put the barrier there), per block and kind: `once` (no branches)
+/// where no branch decides whether or how often a thread runs the block (it post-dominates the
+/// entry and lies in no loop), else the branches that do (its control dependences, followed
+/// back), scalar ones too. Every thread of the group reaches such a barrier equally often only
+/// when those branches go the same way in all its host waves. (Printed with `VICTORY_WAVE_WHY`.)
+fn barrier_places(p: &Program, st: &Structured, log: &[(usize, &'static str)]) -> Vec<BarrierPlace> {
+    let n = st.exits.len();
+    let succ: Vec<Vec<usize>> = st
+        .exits
+        .iter()
+        .map(|e| match *e {
+            LaneExit::Jump(t) => vec![t],
+            LaneExit::Branch { taken, not_taken, .. } => vec![taken, not_taken],
+            LaneExit::End | LaneExit::Indirect => Vec::new(),
+        })
+        .collect();
+    // post-dominators, as sets (a virtual exit after every End)
+    let mut pdom: Vec<Vec<bool>> =
+        (0..n).map(|b| if succ[b].is_empty() { (0..n).map(|x| x == b).collect() } else { vec![true; n] }).collect();
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for b in (0..n).rev().filter(|&b| !succ[b].is_empty()) {
+            let mut v: Vec<bool> = (0..n).map(|x| succ[b].iter().all(|&t| pdom[t][x])).collect();
+            v[b] = true;
+            if v != pdom[b] {
+                pdom[b] = v;
+                changed = true;
+            }
+        }
+    }
+    // `x` depends on the branch `d` when it post-dominates a way out of `d` but not `d` itself
+    // (a loop's own exit test included)
+    let depends = |x: usize, d: usize| {
+        matches!(st.exits[d], LaneExit::Branch { .. })
+            && succ[d].iter().any(|&t| pdom[t][x])
+            && !(d != x && pdom[d][x])
+    };
+    let name = |d: usize| {
+        let (at, branch) = p.blocks[d].insts.last().map_or((0, "?"), |i| (i.machine.offset, i.name()));
+        let kind = match st.exits[d] {
+            LaneExit::Branch { .. } if st.wide.contains(&d) => "wide",
+            LaneExit::Branch { when, .. } if st.bools.support(when).iter().all(|a| matches!(a, Atom::Uniform(_))) => {
+                "scalar"
+            }
+            _ => "lane",
+        };
+        format!("B{d}@{at:#x}({branch},{kind})")
+    };
+    let mut places: Vec<BarrierPlace> = Vec::new();
+    for &(b, what) in log {
+        if places.iter().any(|p| (p.0, p.1) == (b, what)) {
+            continue;
+        }
+        let times = log.iter().filter(|l| **l == (b, what)).count();
+        if b >= n {
+            places.push((usize::MAX, what, times, Vec::new()));
+            continue;
+        }
+        // the branches it depends on, followed back
+        let mut under = vec![false; n];
+        let mut todo = vec![b];
+        while let Some(x) = todo.pop() {
+            let new: Vec<usize> = (0..n).filter(|&d| !under[d] && depends(x, d)).collect();
+            for d in new {
+                under[d] = true;
+                todo.push(d);
+            }
+        }
+        places.push((b, what, times, (0..n).filter(|&d| under[d]).collect()));
+    }
+    if std::env::var_os("VICTORY_WAVE_WHY").is_some() {
+        for (b, what, times, under) in &places {
+            let Some(block) = p.blocks.get(*b) else {
+                eprintln!("WAVE64-BARRIER {what} x{times} entry: once");
+                continue;
+            };
+            let at = block.insts.first().map_or(0, |i| i.machine.offset);
+            if under.is_empty() {
+                eprintln!("WAVE64-BARRIER {what} x{times} B{b}@{at:#x}: once");
+            } else {
+                let under: Vec<String> = under.iter().map(|&d| name(d)).collect();
+                eprintln!("WAVE64-BARRIER {what} x{times} B{b}@{at:#x}: under [{}]", under.join(", "));
+            }
+        }
+    }
+    places
+}
+
 /// The mode of a group barrier the translation adds (host waves meeting):
 /// a wait for the group with a shared-memory fence; the fence alone with
 /// `VICTORY_GROUP_SYNC=0` ([`super::group_sync`]).
@@ -945,9 +1086,15 @@ fn meeting_mode() -> u32 {
 /// start of an all-lane block entered from one. Accesses in all-lane blocks get their own
 /// barrier as before. What that cannot order is a write and a read inside one region (blocks
 /// joined without an all-lane block between them): refused, unless the region only raises an
-/// LDS flag ([`lds_flag_region`]) in a program `VICTORY_WAVE32_ALLOW` lists.
+/// LDS flag ([`lds_flag_region`]) or keeps its LDS to itself ([`lds_private_region`]) in a
+/// program `VICTORY_WAVE32_ALLOW` lists. `threads`: the thread group's size.
 /// shortcut: two writes in one region are taken not to hit the same dword from both halves.
-fn lds_meetings(p: &crate::ir::Program, st: &Structured, all: &[bool]) -> Option<Vec<(bool, bool)>> {
+fn lds_meetings(
+    p: &crate::ir::Program,
+    st: &Structured,
+    all: &[bool],
+    threads: [u32; 3],
+) -> Option<Vec<(bool, bool)>> {
     let n = st.exits.len();
     let succ = |b: usize| -> Vec<usize> {
         match st.exits[b] {
@@ -996,7 +1143,8 @@ fn lds_meetings(p: &crate::ir::Program, st: &Structured, all: &[bool]) -> Option
     let flags = super::allow::allowed() && super::allow::lds_flags_on();
     for r in (0..n).filter(|&r| reads[r] && writes[r]).collect::<Vec<_>>() {
         let blocks: Vec<usize> = (0..n).filter(|&b| !all[b] && find(&mut region, b) == r).collect();
-        if !(flags && lds_flag_region(p, st, &blocks)) {
+        let flag = flags && lds_flag_region(p, st, &blocks);
+        if !(flag || super::allow::allowed() && lds_private_region(p, st, &blocks, threads)) {
             return None;
         }
     }
@@ -1013,6 +1161,200 @@ fn lds_meetings(p: &crate::ir::Program, st: &Structured, all: &[bool]) -> Option
         }
     }
     Some(meet)
+}
+
+/// Whether a lane-branch region of [`lds_meetings`] (`blocks`) that reads and writes LDS
+/// keeps the console's order when its console wave runs as two host waves that meet only at its
+/// edges, because no access in it can see what the other host wave does there:
+/// - one thread of the group runs it: every block of it is reached only by the lanes of a
+///   `v_cmp_eq_u32` (`_i32`) of a constant with the thread's index (the group's `x`, the program's
+///   own v0, in a group of `[x, 1, 1]`). That thread is in one host wave, which runs its
+///   accesses in order; or
+/// - its writes are all LDS atomics (`ds_add`, `ds_or`, `ds_max`...: with or without the old
+///   value back; one operation per dword, add and subtract counting as one) at constant
+///   addresses, and its reads (`ds_read_b32`) are of other dwords: at a constant address none
+///   of those writes, or at an address made by `v_and_b32` with a constant below 2^31 (or
+///   `v_lshrrev_b32` by a constant over 0) plus an offset past every dword written; each
+///   address made under the access's own EXEC (else lanes outside it hold another). No read
+///   sees an atomic of the region, so none can miss one; the atomics themselves add up the
+///   same in any order (what one returns is the counter as the atomics before it in some order
+///   left it: lanes may get other slots than on the console, as with the console's own waves,
+///   never the same slot twice).
+fn lds_private_region(p: &Program, st: &Structured, blocks: &[usize], threads: [u32; 3]) -> bool {
+    // where each value is written
+    let mut def: HashMap<Value, (usize, usize)> = HashMap::new();
+    for (b, block) in p.blocks.iter().enumerate() {
+        for (i, inst) in block.insts.iter().enumerate() {
+            for &(_, v) in &inst.writes {
+                def.insert(v, (b, i));
+            }
+        }
+    }
+    let inst_of = |v: Option<Value>| v.and_then(|v| def.get(&v)).map(|&(b, i)| &p.blocks[b].insts[i]);
+    let constant = |op: &Operand, inst: &Inst| -> Option<u32> {
+        match *op {
+            Operand::Const(c @ 128..=192) => Some(u32::from(c) - 128),
+            Operand::Const(c @ 193..=208) => Some((192 - i32::from(c)) as u32),
+            Operand::Literal(x) => Some(x),
+            Operand::Scalar { code, .. } if code != NULL => {
+                // an SGPR `s_mov_b32` set to a constant
+                let m = inst_of(inst.read(Reg::S(code)))?;
+                match &m.fields {
+                    Fields::Sop { src, .. } if m.name() == "s_mov_b32" => match *src.first()? {
+                        Operand::Const(c @ 128..=192) => Some(u32::from(c) - 128),
+                        Operand::Literal(x) => Some(x),
+                        _ => None,
+                    },
+                    _ => None,
+                }
+            }
+            _ => None,
+        }
+    };
+    // Whether `m` ran under the same EXEC as `at` (both dwords the same value): only then did
+    // every lane `at` runs in get what `m` wrote. Lanes outside a narrower EXEC keep the
+    // register's old value, which the IR does not count as a definition (a `v_mov_b32` under a
+    // narrower EXEC, its join gone with `ir::without_skips`, stands for every lane).
+    // (Or under the EXEC the program started with: every lane ran it. A mask saved with
+    // `s_mov` and put back is the value it copies.)
+    let input = |r: Reg| p.inputs.iter().find(|i| i.0 == r).map(|i| i.1);
+    let copied = |mut v: Value| {
+        for _ in 0..16 {
+            let Some(&(b, i)) = def.get(&v) else { break };
+            let m = &p.blocks[b].insts[i];
+            let Fields::Sop { dst: Some(Operand::Scalar { code: d, .. }), src, .. } = &m.fields else { break };
+            let Some(&Operand::Scalar { code: from, .. }) = src.first() else { break };
+            if !matches!(m.name(), "s_mov_b32" | "s_mov_b64") {
+                break;
+            }
+            let Some(k) = (0..2u8).find(|&k| m.write(Reg::S(d + k)) == Some(v)) else { break };
+            let Some(r) = m.read(Reg::S(from + k)) else { break };
+            v = r;
+        }
+        v
+    };
+    let same_exec = |m: &Inst, at: &Inst| {
+        let exec = |i: &Inst, k: u8| i.read(Reg::S(EXEC + k)).map(copied);
+        (0..2).all(|k| exec(m, k).is_some() && exec(m, k) == exec(at, k))
+            || (0..2).all(|k| exec(m, k).is_some() && exec(m, k) == input(Reg::S(EXEC + k)))
+    };
+    // the constant a VGPR holds in every lane `at` runs in: a `v_mov_b32` of one, under its EXEC
+    let vconst = |v: Option<Value>, at: &Inst| -> Option<u32> {
+        let m = inst_of(v)?;
+        let Fields::Valu(valu) = &m.fields else { return None };
+        if m.name() != "v_mov_b32" || valu.dpp.is_some() || valu.sdwa.is_some() || !same_exec(m, at) {
+            return None;
+        }
+        constant(valu.src.first()?, m)
+    };
+    // One thread: the lane masks no more than one thread of the group is in.
+    let index = p.inputs.iter().find(|i| i.0 == Reg::V(0)).map(|i| i.1);
+    if threads[1] == 1 && threads[2] == 1 && index.is_some() {
+        let mut single: Vec<Bool> = Vec::new();
+        for inst in p.blocks.iter().flat_map(|b| &b.insts) {
+            let name = inst.name();
+            if !matches!(name, "v_cmp_eq_u32" | "v_cmp_eq_i32") {
+                continue;
+            }
+            let Fields::Valu(v) = &inst.fields else { continue };
+            if v.dpp.is_some() || v.sdwa.is_some() || v.src.len() != 2 {
+                continue;
+            }
+            let is_index =
+                |op: &Operand| matches!(*op, Operand::Vector { reg, .. } if inst.read(Reg::V(reg)) == index);
+            let pair = (constant(&v.src[0], inst).is_some() && is_index(&v.src[1]))
+                || (constant(&v.src[1], inst).is_some() && is_index(&v.src[0]));
+            if !pair {
+                continue;
+            }
+            // the mask it writes (its low dword)
+            let dst = match v.dst {
+                Some(Operand::Scalar { code, .. }) => inst.write(Reg::S(code)),
+                _ => inst.write(Reg::S(crate::ir::VCC)),
+            };
+            if let Some(&m) = dst.and_then(|d| st.masks.get(&d)) {
+                single.push(m);
+            }
+        }
+        let one = |b: usize| {
+            st.reach.get(b).is_some_and(|&r| single.iter().any(|&m| !st.bools.meet(&[(r, true), (m, false)])))
+        };
+        if !st.bools.overflowed() && blocks.iter().all(|&b| one(b)) {
+            if std::env::var_os("VICTORY_WAVE_WHY").is_some() {
+                eprintln!("WAVE64-LDS-PRIVATE blocks={} one thread", blocks.len());
+            }
+            return true;
+        }
+    }
+    // Atomics only, and reads elsewhere.
+    let mut written: Vec<(u32, String)> = Vec::new();
+    let mut reads: Vec<(Option<u32>, u32)> = Vec::new(); // (constant address, or None: bounded), offset
+    for &b in blocks {
+        for inst in &p.blocks[b].insts {
+            let name = inst.name();
+            let Fields::Ds { addr, offset0, offset1, gds, .. } = &inst.fields else {
+                if name.starts_with("ds_") {
+                    return false;
+                }
+                continue;
+            };
+            if name.starts_with("ds_swizzle") || name.contains("permute") {
+                continue;
+            }
+            if *gds {
+                return false;
+            }
+            let offset = u32::from(*offset0) | u32::from(*offset1) << 8;
+            let Some(Operand::Vector { reg, .. }) = *addr else { return false };
+            let a = inst.read(Reg::V(reg));
+            // (a 32-bit LDS atomic, with or without the old value back, by the operation it
+            // does: an add and a subtract give the same in either order)
+            let op = match name.replace("_rtn", "").as_str() {
+                "ds_add_u32" | "ds_sub_u32" => Some("add"),
+                o @ ("ds_or_b32" | "ds_and_b32" | "ds_xor_b32" | "ds_min_u32" | "ds_max_u32" | "ds_min_i32"
+                | "ds_max_i32") => Some(o),
+                _ => None,
+            }
+            .map(str::to_owned);
+            if let Some(op) = op {
+                let Some(k) = vconst(a, inst) else { return false };
+                written.push((k.wrapping_add(offset), op));
+            } else if name == "ds_read_b32" {
+                match vconst(a, inst) {
+                    Some(k) => reads.push((Some(k.wrapping_add(offset)), offset)),
+                    None => {
+                        // an address below 2^31: masked or shifted down
+                        let Some(m) = inst_of(a) else { return false };
+                        let Fields::Valu(valu) = &m.fields else { return false };
+                        let k = |o: &Operand| constant(o, m);
+                        let bounded = match m.name() {
+                            "v_and_b32" => valu.src.iter().any(|o| k(o).is_some_and(|k| k < 1 << 31)),
+                            "v_lshrrev_b32" => valu.src.first().is_some_and(|o| k(o).is_some_and(|k| k & 31 > 0)),
+                            _ => false,
+                        };
+                        if !bounded || valu.dpp.is_some() || valu.sdwa.is_some() || !same_exec(m, inst) {
+                            return false;
+                        }
+                        reads.push((None, offset));
+                    }
+                }
+            } else {
+                return false;
+            }
+        }
+    }
+    // (one operation per dword: an add and a maximum, say, give another value in another order)
+    let one_op = written.iter().all(|(at, op)| written.iter().all(|(a, o)| a != at || o == op));
+    let ok = one_op
+        && reads.iter().all(|&(at, offset)| match at {
+            Some(at) => written.iter().all(|w| w.0.abs_diff(at) >= 4),
+            None => written.iter().all(|w| w.0.saturating_add(4) <= offset),
+        });
+    if std::env::var_os("VICTORY_WAVE_WHY").is_some() {
+        let at: Vec<u32> = written.iter().map(|w| w.0).collect();
+        eprintln!("WAVE64-LDS-PRIVATE blocks={} atomics at {at:?} reads {reads:?}: {ok}", blocks.len());
+    }
+    ok
 }
 
 /// Whether a lane-branch region of [`lds_meetings`] (`blocks`) that reads and writes LDS
@@ -1283,6 +1625,13 @@ thread_local! {
     static LOCAL_WAVES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// See [`with_local_waves_any`].
     static LOCAL_ANY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// The group barriers of the last console wave64 program lowered for waves of 32
+    /// ([`barrier_places`]).
+    #[cfg(test)]
+    pub(super) static TEST_BARRIERS: std::cell::RefCell<Option<Vec<BarrierPlace>>> = const { std::cell::RefCell::new(None) };
+    /// See [`fix_lane_loops`].
+    #[cfg(test)]
+    pub(super) static TEST_LANE_LOOPS: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
 /// As [`with_local_waves`], with every other use of a lane mask as a number
@@ -2109,7 +2458,7 @@ impl<'a> Lower<'a> {
                             })
                         });
                         let mut lds_ok = !(s.lds_dwords > 0 && group > 32) || ok;
-                        if !lds_ok && let Some(meet) = lds_meetings(p, x.st, &all) {
+                        if !lds_ok && let Some(meet) = lds_meetings(p, x.st, &all, cs.threads) {
                             lds_meet = Some((all.clone(), meet));
                             lds_ok = true;
                         }
@@ -2163,7 +2512,7 @@ impl<'a> Lower<'a> {
                         why.push("LDS in a group over 32");
                         match all_lane_blocks(x.st) {
                             None => why.push("an indirect exit"),
-                            Some(all) if lds_meetings(p, x.st, &all).is_none() => {
+                            Some(all) if lds_meetings(p, x.st, &all, cs.threads).is_none() => {
                                 why.push("an LDS read and write in one lane-branch region")
                             }
                             Some(_) => {}
@@ -2375,6 +2724,7 @@ impl<'a> Lower<'a> {
                 })
                 .collect(),
             cur_ir: 0,
+            barrier_log: Vec::new(),
             sections: HashMap::new(),
             section_out: HashSet::new(),
             code_table: None,
@@ -3050,6 +3400,14 @@ impl<'a> Lower<'a> {
         let root_uavs = self.s.root_uavs.iter().map(|r| r.0).collect();
         let cmp_samplers = self.s.cmp_samplers;
         let wave_size = self.s.wave_size;
+        if (cfg!(test) || std::env::var_os("VICTORY_WAVE_WHY").is_some())
+            && wave_size == Some(32)
+            && self.x.native.wave64
+        {
+            let _places = barrier_places(self.x.p, self.x.st, &self.barrier_log);
+            #[cfg(test)]
+            TEST_BARRIERS.set(Some(_places));
+        }
         // A cycle entered other than through one block: the host's DXIL to
         // SPIR-V translation would recurse round it until its stack ran out
         // (`bitcode/loops.rs`). Its latches are made single in `finish`.
@@ -4632,6 +4990,8 @@ impl<'a> Lower<'a> {
 
     /// A group barrier with an LDS fence in `block`.
     fn group_sync(&mut self, block: usize) {
+        let at = if block == self.s.entry { usize::MAX } else { self.cur_ir };
+        self.barrier_log.push((at, "exchange"));
         let mode = self.s.m.i32(meeting_mode());
         let void = self.s.t.void;
         self.s.op(block, "barrier", Attr::NoDuplicate, void, 80, &[mode]);
@@ -5850,6 +6210,7 @@ impl<'a> Lower<'a> {
         {
             // the two host waves of a console wave meet before each LDS access: what the other
             // half wrote is visible, and what it still reads is not overwritten
+            self.barrier_log.push((b, "lds"));
             let mode = self.s.m.i32(meeting_mode());
             let void = self.s.t.void;
             self.s.op(self.cur, "barrier", Attr::NoDuplicate, void, 80, &[mode]);
@@ -5895,6 +6256,8 @@ impl<'a> Lower<'a> {
                 };
                 if !waits {
                     mode &= !1;
+                } else {
+                    self.barrier_log.push((b, "title"));
                 }
                 let mode = self.s.m.i32(mode);
                 let void = self.s.t.void;
@@ -5938,6 +6301,7 @@ impl<'a> Lower<'a> {
     /// The two host waves of a console wave meet (a group barrier with a shared-memory
     /// fence): LDS writes before are seen by reads after.
     fn lds_meeting(&mut self) {
+        self.barrier_log.push((self.cur_ir, "meet"));
         let mode = self.s.m.i32(meeting_mode());
         let void = self.s.t.void;
         self.s.op(self.cur, "barrier", Attr::NoDuplicate, void, 80, &[mode]);

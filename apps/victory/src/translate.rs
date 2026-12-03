@@ -1115,7 +1115,12 @@ pub fn fill_cache(
                                 (Outcome::Checked, _) => c.checked += 1,
                                 (Outcome::Retried, _) => c.retried += 1,
                                 (Outcome::Replaced, _) => c.replaced += 1,
-                                (Outcome::Changed, _) => c.changed += 1,
+                                (Outcome::Changed, _) => {
+                                    c.changed += 1;
+                                    // (by the hash a run's log names it by)
+                                    let hash = blake3::hash(container).to_hex();
+                                    println!("changed      {}", &hash[..16]);
+                                }
                             }
                             if let Some(e) = filled.error {
                                 // By reason: "GFX10 code at 0x2dbc: ..." without the offset.
